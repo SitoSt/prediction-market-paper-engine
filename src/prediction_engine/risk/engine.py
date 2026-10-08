@@ -2,18 +2,25 @@
 
 The engine is bound to a single paper run. The kill switch can only be cleared
 by constructing a fresh engine for a new run; there is no mid-run un-trip.
-``evaluate`` reads only its arguments and engine state and never calls the
-clock, so identical inputs at the same ``now`` produce identical decisions.
+``evaluate`` reads only its arguments and engine state (``evaluate`` may mutate
+that state by tripping the kill switch), so the same state plus the same input
+always produce the same output. It never calls the clock.
+
+All money arithmetic runs under ``RISK_DECIMAL_CONTEXT`` (50 digits), never the
+caller's ambient ``decimal`` context.
 """
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_EVEN, Context, Decimal, InvalidOperation, localcontext
 
 from prediction_engine.config import RiskLimits
 from prediction_engine.domain import Market, OrderIntent, ReferencePrice
-from prediction_engine.venues.polymarket import FeeAdapter, UnknownFee
+from prediction_engine.venues.polymarket import FeeAdapter, FeeSchedule, UnknownFee
 
 from .models import BookObservation, PortfolioSnapshot, RiskDecision, RiskReason
+
+RISK_DECIMAL_CONTEXT = Context(prec=50, rounding=ROUND_HALF_EVEN)
 
 
 def _decimal_limit(value: float) -> Decimal:
@@ -22,7 +29,7 @@ def _decimal_limit(value: float) -> Decimal:
 
 
 def _age_seconds(delta: timedelta) -> Decimal:
-    """Elapsed time as an exact Decimal, free of the caller's Decimal context."""
+    """Elapsed time as an exact Decimal, rounded to ``RISK_DECIMAL_CONTEXT``."""
     microseconds = delta.days * 86_400_000_000 + delta.seconds * 1_000_000 + delta.microseconds
     return Decimal(microseconds) / Decimal(1_000_000)
 
@@ -49,17 +56,20 @@ class RiskEngine:
 
     Check order (first failure wins): kill switch, daily loss, drawdown, market
     rules, market status, fee schedule, feed connection, book synchronization,
-    feed staleness, provider data age, required reference data, bankroll
-    conversion, latency, net edge, per-order size, per-market exposure,
-    aggregate exposure, spread, liquidity, and slippage.
+    feed staleness (receipt age, including future-dated receipts), provider
+    data age (including future-dated books), required reference data, latency,
+    net edge, bankroll conversion, per-order size, per-market exposure,
+    aggregate exposure, crossed book, spread width, liquidity (minimum depth
+    and order quantity), and walk slippage.
 
     Boundary semantics: order/exposure/edge/spread/slippage/latency/data-age
     limits allow a value exactly at the limit and reject only when it is
     exceeded; daily-loss and drawdown limits trip the circuit breaker when the
-    loss reaches the configured maximum ("greater or equal").
+    loss reaches the configured maximum ("greater or equal"); any negative book
+    spread (best ask below best bid) is rejected as ``crossed_book``.
     """
 
-    def __init__(self, *, limits: RiskLimits, latency_ms: int = 500):
+    def __init__(self, *, limits: RiskLimits, latency_ms: int, fee_resolver: Callable[[Market], FeeSchedule | UnknownFee] | None = None):
         if latency_ms < 0:
             raise ValueError("latency_ms must be non-negative")
         self._max_order_eur = _decimal_limit(limits.max_order_eur)
@@ -71,8 +81,9 @@ class RiskEngine:
         self._minimum_net_edge = _decimal_limit(limits.minimum_net_edge)
         self._max_spread = _decimal_limit(limits.max_spread)
         self._max_slippage = _decimal_limit(limits.max_slippage)
+        self._min_book_depth = _decimal_limit(limits.min_book_depth)
         self._max_latency = timedelta(milliseconds=latency_ms)
-        self._fee_adapter = FeeAdapter()
+        self._resolve_fee = fee_resolver or FeeAdapter().schedule
         self._tripped: RiskReason | None = None
         self._reference_at: dict[str, datetime] = {}
 
@@ -98,25 +109,28 @@ class RiskEngine:
         portfolio: PortfolioSnapshot,
         now: datetime,
     ) -> RiskDecision:
-        self._check_inputs(intent, market, book)
-        rejection = (
-            self._kill_switch(intent, now)
-            or self._circuit_breakers(intent, portfolio, now)
-            or self._market_validity(intent, market, now)
-            or self._fees(intent, market, now)
-            or self._feed(intent, book, now)
-            or self._reference(intent, market, now)
-            or self._latency(intent, now)
-            or self._edge(intent, now)
-            or self._sizing(intent, portfolio, now)
-            or self._execution_quality(intent, book, now)
-        )
-        if rejection is not None:
-            return rejection
-        return RiskDecision(intent_id=intent.intent_id, market_id=intent.market_id, allowed=True, evaluated_at=now)
+        self._check_inputs(intent, market, book, now)
+        with localcontext(RISK_DECIMAL_CONTEXT):
+            rejection = (
+                self._kill_switch(intent, now)
+                or self._circuit_breakers(intent, portfolio, now)
+                or self._market_validity(intent, market, now)
+                or self._fees(intent, market, now)
+                or self._feed(intent, book, now)
+                or self._reference(intent, market, now)
+                or self._latency(intent, now)
+                or self._edge(intent, now)
+                or self._sizing(intent, portfolio, now)
+                or self._execution_quality(intent, book, now)
+            )
+            if rejection is not None:
+                return rejection
+            return RiskDecision(intent_id=intent.intent_id, market_id=intent.market_id, allowed=True, evaluated_at=now)
 
     @staticmethod
-    def _check_inputs(intent: OrderIntent, market: Market, book: BookObservation) -> None:
+    def _check_inputs(intent: OrderIntent, market: Market, book: BookObservation, now: datetime) -> None:
+        if now.tzinfo is None or now.tzinfo.utcoffset(now) is None:
+            raise ValueError("now must be timezone-aware")
         if market.market_id != intent.market_id:
             raise ValueError(f"market {market.market_id} does not match intent market {intent.market_id}")
         if book.market_id != intent.market_id:
@@ -169,7 +183,7 @@ class RiskEngine:
         return None
 
     def _fees(self, intent: OrderIntent, market: Market, now: datetime) -> RiskDecision | None:
-        fee = self._fee_adapter.schedule(market)
+        fee = self._resolve_fee(market)
         if isinstance(fee, UnknownFee):
             return self._reject(intent, now, RiskReason.UNKNOWN_FEE, fee.reason)
         return None
@@ -181,6 +195,8 @@ class RiskEngine:
             return self._reject(intent, now, RiskReason.FEED_UNSYNCED, "no fresh book snapshot since (re)connect")
         if book.received_timestamp is None:
             return self._reject(intent, now, RiskReason.FEED_STALE, "book update has no receipt timestamp")
+        if book.received_timestamp > now:
+            return self._reject(intent, now, RiskReason.FEED_STALE, "book update is dated in the future")
         received_age = _age_seconds(now - book.received_timestamp)
         if received_age > self._max_data_age:
             return self._reject(
@@ -189,6 +205,8 @@ class RiskEngine:
             )
         if book.provider_timestamp is None:
             return self._reject(intent, now, RiskReason.DATA_AGE_EXCEEDED, "book update has no provider timestamp")
+        if book.provider_timestamp > now:
+            return self._reject(intent, now, RiskReason.DATA_AGE_EXCEEDED, "book data is dated in the future")
         provider_age = _age_seconds(now - book.provider_timestamp)
         if provider_age > self._max_data_age:
             return self._reject(
@@ -206,6 +224,8 @@ class RiskEngine:
                 intent, now, RiskReason.REFERENCE_STALE,
                 f"reference price for {market.asset or 'the market asset'} is required but not available",
             )
+        if observed > now:
+            return self._reject(intent, now, RiskReason.REFERENCE_STALE, "the reference price is dated in the future")
         age = _age_seconds(now - observed)
         if age > self._max_data_age:
             return self._reject(
@@ -268,11 +288,17 @@ class RiskEngine:
 
     def _execution_quality(self, intent: OrderIntent, book: BookObservation, now: datetime) -> RiskDecision | None:
         snapshot = book.snapshot
-        assert snapshot is not None
+        if snapshot is None:
+            return self._reject(intent, now, RiskReason.FEED_UNSYNCED, "no book snapshot to price the intent")
         if snapshot.bids and snapshot.asks:
             best_bid = max(snapshot.bids)
             best_ask = min(snapshot.asks)
             spread = best_ask - best_bid
+            if spread < 0:
+                return self._reject(
+                    intent, now, RiskReason.CROSSED_BOOK,
+                    f"book is crossed (best ask {best_ask} below best bid {best_bid})",
+                )
             if spread > self._max_spread:
                 return self._reject(
                     intent, now, RiskReason.EXCESSIVE_SPREAD,
@@ -290,10 +316,11 @@ class RiskEngine:
             best = best_bid
 
         depth = sum(size for _, size in available)
-        if depth < intent.quantity:
+        required = max(self._min_book_depth, intent.quantity)
+        if depth < required:
             return self._reject(
                 intent, now, RiskReason.INSUFFICIENT_LIQUIDITY,
-                f"available depth {depth} is below order quantity {intent.quantity}",
+                f"available depth {depth} is below the required {required}",
             )
 
         filled = Decimal(0)

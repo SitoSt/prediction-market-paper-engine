@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 
 class StrictModel(BaseModel):
@@ -42,6 +42,13 @@ class RiskLimits(StrictModel):
     minimum_net_edge: float = Field(default=0.02, ge=0)
     max_spread: float = Field(default=0.05, ge=0)
     max_slippage: float = Field(default=0.02, ge=0)
+    min_book_depth: float = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def validate_exposure_hierarchy(self):
+        if self.max_market_exposure_eur > self.max_aggregate_exposure_eur:
+            raise ValueError("max_market_exposure_eur must not exceed max_aggregate_exposure_eur")
+        return self
 
 
 class AppConfig(StrictModel):
@@ -93,7 +100,7 @@ def load_config(path: Path | None) -> AppConfig:
         "reference_feed": {"timeout_seconds", "reconnect_initial_seconds", "reconnect_max_seconds", "api_key", "api_secret", "api_passphrase"},
         "strategy": {"complete_set_enabled", "momentum_enabled", "momentum_window_seconds", "momentum_threshold_bps", "minimum_net_edge"},
         "paper": {"paper_bankrolls_eur"},
-        "risk": {"max_order_eur", "max_market_exposure_eur", "max_aggregate_exposure_eur", "max_daily_loss_eur", "max_drawdown_eur", "max_data_age_seconds", "minimum_net_edge", "max_spread", "max_slippage"},
+        "risk": {"max_order_eur", "max_market_exposure_eur", "max_aggregate_exposure_eur", "max_daily_loss_eur", "max_drawdown_eur", "max_data_age_seconds", "minimum_net_edge", "max_spread", "max_slippage", "min_book_depth"},
     }
     flattened: dict = {}
     for key, value in raw.items():

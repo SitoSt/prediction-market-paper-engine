@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from prediction_engine.config import AppConfig, load_config
+from prediction_engine.config import AppConfig, RiskLimits, load_config
 
 
 def test_defaults_are_paper_with_supported_assets_and_bankrolls():
@@ -39,19 +39,26 @@ def test_risk_limits_cover_every_configurable_gate():
     assert risk.minimum_net_edge == 0.02
     assert risk.max_spread == 0.05
     assert risk.max_slippage == 0.02
+    assert risk.min_book_depth == 0
 
 
 def test_risk_toml_accepts_new_limits_and_rejects_unknown_keys(tmp_path: Path):
     config_file = tmp_path / "risk.toml"
-    config_file.write_text("[risk]\nmax_drawdown_eur = 7.5\nmax_spread = 0.03\n")
+    config_file.write_text("[risk]\nmax_drawdown_eur = 7.5\nmax_spread = 0.03\nmin_book_depth = 10\n")
     config = load_config(config_file)
     assert config.risk.max_drawdown_eur == 7.5
     assert config.risk.max_spread == 0.03
+    assert config.risk.min_book_depth == 10
 
     bad = tmp_path / "bad-risk.toml"
     bad.write_text("[risk]\nmax_order_euros = 10\n")
     with pytest.raises(ValueError, match="unknown key"):
         load_config(bad)
+
+
+def test_risk_market_exposure_may_not_exceed_aggregate():
+    with pytest.raises(ValidationError):
+        RiskLimits(max_market_exposure_eur=50, max_aggregate_exposure_eur=40)
 
 
 @pytest.mark.parametrize("value", ["live", "LIVE", "production"])

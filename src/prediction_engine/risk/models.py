@@ -34,6 +34,7 @@ class RiskReason(str, Enum):
     PER_ORDER_LIMIT_EXCEEDED = "per_order_limit_exceeded"
     PER_MARKET_LIMIT_EXCEEDED = "per_market_limit_exceeded"
     AGGREGATE_LIMIT_EXCEEDED = "aggregate_limit_exceeded"
+    CROSSED_BOOK = "crossed_book"
     EXCESSIVE_SPREAD = "excessive_spread"
     INSUFFICIENT_LIQUIDITY = "insufficient_liquidity"
     EXCESSIVE_SLIPPAGE = "excessive_slippage"
@@ -63,6 +64,20 @@ class PortfolioSnapshot(DomainModel):
     into the EUR-denominated limits; when it is absent, zero or non-finite the
     engine rejects intents with ``INVALID_BANKROLL_CONVERSION`` instead of
     guessing a conversion.
+
+    Contract (defined here because the engine enforces it every evaluation):
+
+    - ``daily_loss_eur`` is the realized paper loss over the **current UTC
+      calendar day**, as of the ``now`` passed to the evaluation. The window
+      is owned by the caller: the engine compares the value to the limit and
+      never recomputes a calendar window.
+    - ``peak_equity_eur`` is the running maximum equity since the run started
+      and is **never reset mid-run**; the engine's drawdown check is
+      ``peak_equity_eur - equity_eur`` (clamped at zero).
+    - ``total_exposure_eur`` and ``market_exposure_eur`` MUST include
+      approved-but-unfilled intent exposure (pending orders). The engine is
+      stateless about fills, so the caller refreshes the snapshot between
+      evaluations with every pending approved intent already counted.
     """
 
     market_exposure_eur: dict[str, NonNegativeDecimal] = Field(default_factory=dict)
@@ -90,4 +105,6 @@ class RiskDecision(DomainModel):
             raise ValueError("an allowed decision carries no reason or trip")
         if not self.allowed and self.reason is None:
             raise ValueError("a rejected decision requires a reason")
+        if self.reason is RiskReason.KILL_SWITCH_TRIPPED and self.tripped_by is None:
+            raise ValueError("a kill-switch decision requires the reason that tripped it")
         return self
