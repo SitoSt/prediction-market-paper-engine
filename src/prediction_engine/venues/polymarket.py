@@ -178,6 +178,8 @@ def normalize_market_message(payload: Any, received: datetime, arrival_counter: 
     if not isinstance(payload, dict):
         return _event("malformed", {"raw": payload}, received)
     event_type = payload.get("event_type") or payload.get("type")
+    if not isinstance(event_type, str):
+        return _event("malformed", dict(payload), received)
     normalized_type = {
         "book": "book_snapshot",
         "price_change": "book_delta",

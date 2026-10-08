@@ -344,6 +344,28 @@ async def test_feed_survives_a_malformed_price_change_payload_and_keeps_processi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "malformed_payload",
+    [
+        {"event_type": ["book"]},
+        {"event_type": {"book": 1}},
+        {"type": ["price_change"]},
+    ],
+    ids=["event-type-list", "event-type-dict", "type-list"],
+)
+async def test_feed_survives_a_non_string_event_type_and_keeps_processing(malformed_payload):
+    connection = ScriptedConnection([json.dumps(malformed_payload), json.dumps(fixture("market_messages.json")[0])])
+    websocket = ScriptedWebSocket([connection])
+    market = Market(market_id="m", token_ids=["yes-token", "no-token"], outcomes=["Up", "Down"], title="BTC", rules="r", resolution_source="s", tick_size="0.01", minimum_size="1", status="open")
+    feed = MarketFeed(websocket, reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001)
+
+    events = [event async for event in feed.subscribe([market])]
+
+    assert [event.event_type for event in events] == ["connection_state", "malformed", "book_snapshot"]
+    assert events[1].raw_payload == malformed_payload
+
+
+@pytest.mark.asyncio
 async def test_feed_does_not_open_the_snapshot_gate_for_a_book_with_invalid_levels():
     invalid_book = {"event_type": "book", "market": "condition-1", "asset_id": "yes-token", "timestamp": "1782753357257", "bids": [{"price": "abc", "size": "5"}], "asks": []}
     delta = fixture("market_messages.json")[1]
