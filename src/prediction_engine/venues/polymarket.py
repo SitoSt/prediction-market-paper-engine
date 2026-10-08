@@ -142,7 +142,7 @@ class MarketFeed:
                         continue
                     try:
                         payload = json.loads(message)
-                    except (TypeError, json.JSONDecodeError, RecursionError):
+                    except (TypeError, ValueError, RecursionError):
                         payload = message
                     events = normalize_market_messages(payload, received, arrival_counter + 1)
                     arrival_counter += len(events)

@@ -441,6 +441,28 @@ async def test_feed_survives_a_deeply_nested_frame_and_keeps_processing():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frame",
+    [
+        "9" * 5000,
+        '{"event_type":"surprise","x":' + "9" * 5000 + "}",
+        "-" + "9" * 5000,
+    ],
+    ids=["raw-huge-int", "object-embedded-huge-int", "raw-negative-huge-int"],
+)
+async def test_feed_survives_a_frame_whose_integer_exceeds_the_digit_limit(frame):
+    connection = ScriptedConnection([frame, json.dumps(fixture("market_messages.json")[0])])
+    websocket = ScriptedWebSocket([connection])
+    market = Market(market_id="m", token_ids=["yes-token", "no-token"], outcomes=["Up", "Down"], title="BTC", rules="r", resolution_source="s", tick_size="0.01", minimum_size="1", status="open")
+    feed = MarketFeed(websocket, reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001)
+
+    events = [event async for event in feed.subscribe([market])]
+
+    assert [event.event_type for event in events] == ["connection_state", "malformed", "book_snapshot"]
+    assert events[1].raw_payload == {"raw": frame}
+
+
+@pytest.mark.asyncio
 async def test_discovery_skips_a_market_whose_token_ids_are_unparseable_nested_json():
     bad = five_minute_market(id="btc-bad", clobTokenIds="[" * 5000 + "]" * 5000)
     http = FixtureHttp([{"markets": [bad, five_minute_market()], "next_cursor": None}])
