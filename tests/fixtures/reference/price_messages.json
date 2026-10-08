@@ -1,0 +1,45 @@
+[
+  {
+    "topic": "prices.crypto",
+    "type": "subscribe",
+    "timestamp": 1791460798000,
+    "seq": 1,
+    "payload": {
+      "symbol": "btcusd",
+      "data": [
+        {"timestamp": 1791460797000, "value": "78803.76173179"},
+        {"timestamp": 1791460798000, "value": "78798.28703224"}
+      ]
+    }
+  },
+  {
+    "topic": "prices.crypto",
+    "type": "update",
+    "timestamp": 1791460800000,
+    "seq": 5,
+    "payload": {"symbol": "btcusd", "timestamp": 1791460800000, "value": "78794.15450441"}
+  },
+  {
+    "topic": "prices.crypto.twap",
+    "type": "subscribe",
+    "timestamp": 1791460798000,
+    "seq": 2,
+    "payload": {
+      "symbol": "btcusd",
+      "data": [{"timestamp": 1791460797000, "value": "78788.525642908795142144"}],
+      "windowSeconds": 60
+    }
+  },
+  {
+    "topic": "prices.crypto.twap",
+    "type": "update",
+    "timestamp": 1791460800000,
+    "seq": 3,
+    "payload": {
+      "symbol": "btcusd",
+      "timestamp": 1791460800000,
+      "value": "78803.715261094101516288",
+      "windowSeconds": 60
+    }
+  }
+]

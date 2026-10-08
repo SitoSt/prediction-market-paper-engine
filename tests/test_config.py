@@ -51,6 +51,36 @@ def test_reference_feed_credential_can_be_supplied_by_environment(monkeypatch):
     assert config.reference_feed.api_key.get_secret_value() == "environment-secret"
 
 
+def test_reference_feed_secret_and_passphrase_can_be_supplied_by_environment(monkeypatch):
+    monkeypatch.setenv("REFERENCE_FEED_API_SECRET", "environment-secret")
+    monkeypatch.setenv("REFERENCE_FEED_API_PASSPHRASE", "environment-passphrase")
+    config = load_config(None)
+    assert config.reference_feed.api_secret is not None
+    assert config.reference_feed.api_secret.get_secret_value() == "environment-secret"
+    assert config.reference_feed.api_passphrase is not None
+    assert config.reference_feed.api_passphrase.get_secret_value() == "environment-passphrase"
+
+
+def test_reference_feed_credentials_from_toml_are_redacted_from_repr(tmp_path: Path):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[reference_feed]\napi_key = "key-value"\napi_secret = "secret-value"\napi_passphrase = "passphrase-value"\n'
+    )
+    config = load_config(path)
+    assert config.reference_feed.api_secret.get_secret_value() == "secret-value"
+    assert config.reference_feed.api_passphrase.get_secret_value() == "passphrase-value"
+    for value in ("key-value", "secret-value", "passphrase-value"):
+        assert value not in repr(config)
+        assert value not in repr(config.reference_feed)
+
+
+def test_unknown_reference_feed_keys_are_rejected(tmp_path: Path):
+    path = tmp_path / "config.toml"
+    path.write_text("[reference_feed]\napi_signing_key = \"x\"\n")
+    with pytest.raises(ValueError, match="unknown key"):
+        load_config(path)
+
+
 def test_malformed_config_file_has_clear_error(tmp_path: Path):
     path = tmp_path / "broken.toml"
     path.write_text("[app\nmode = paper")

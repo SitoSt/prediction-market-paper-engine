@@ -8,6 +8,11 @@ from .market import Market
 from .opportunities import Opportunity
 from .orders import OrderIntent
 from .positions import Position
+from .reference import (
+    ReferenceFeedAvailability,
+    ReferenceFeedDiagnostic,
+    ReferencePrice,
+)
 from .runs import StrategyRun
 
-__all__ = ["ApplyResult", "BookDelta", "BookSnapshot", "BookState", "FeeSchedule", "Fill", "Market", "MarketEvent", "Opportunity", "OrderIntent", "Position", "StrategyRun"]
+__all__ = ["ApplyResult", "BookDelta", "BookSnapshot", "BookState", "FeeSchedule", "Fill", "Market", "MarketEvent", "Opportunity", "OrderIntent", "Position", "ReferenceFeedAvailability", "ReferenceFeedDiagnostic", "ReferencePrice", "StrategyRun"]

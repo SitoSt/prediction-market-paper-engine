@@ -19,6 +19,11 @@ class FeedSettings(StrictModel):
     api_key: SecretStr | None = None
 
 
+class ReferenceFeedSettings(FeedSettings):
+    api_secret: SecretStr | None = None
+    api_passphrase: SecretStr | None = None
+
+
 class StrategySettings(StrictModel):
     complete_set_enabled: bool = True
     momentum_enabled: bool = True
@@ -39,7 +44,7 @@ class AppConfig(StrictModel):
     assets: list[str] = Field(default_factory=lambda: ["BTC", "ETH", "SOL", "XRP", "DOGE", "HYPE", "BNB"])
     data_dir: Path = Path("data")
     feed: FeedSettings = Field(default_factory=FeedSettings)
-    reference_feed: FeedSettings = Field(default_factory=FeedSettings)
+    reference_feed: ReferenceFeedSettings = Field(default_factory=ReferenceFeedSettings)
     strategy: StrategySettings = Field(default_factory=StrategySettings)
     paper_bankrolls_eur: list[float] = Field(default_factory=lambda: [50, 100])
     risk: RiskLimits = Field(default_factory=RiskLimits)
@@ -80,7 +85,7 @@ def load_config(path: Path | None) -> AppConfig:
         "app": {"mode", "assets", "latency_ms"},
         "storage": {"data_dir"},
         "feed": {"timeout_seconds", "reconnect_initial_seconds", "reconnect_max_seconds", "api_key"},
-        "reference_feed": {"timeout_seconds", "reconnect_initial_seconds", "reconnect_max_seconds", "api_key"},
+        "reference_feed": {"timeout_seconds", "reconnect_initial_seconds", "reconnect_max_seconds", "api_key", "api_secret", "api_passphrase"},
         "strategy": {"complete_set_enabled", "momentum_enabled", "momentum_window_seconds", "momentum_threshold_bps", "minimum_net_edge"},
         "paper": {"paper_bankrolls_eur"},
         "risk": {"max_order_eur", "max_market_exposure_eur", "max_daily_loss_eur", "max_data_age_seconds"},
@@ -101,9 +106,14 @@ def load_config(path: Path | None) -> AppConfig:
         else:
             flattened[key] = value
     reference_settings = dict(flattened.get("reference_feed", {}))
-    environment_key = os.environ.get("REFERENCE_FEED_API_KEY")
-    if environment_key and "api_key" not in reference_settings:
-        reference_settings["api_key"] = environment_key
+    for environment_name, settings_key in (
+        ("REFERENCE_FEED_API_KEY", "api_key"),
+        ("REFERENCE_FEED_API_SECRET", "api_secret"),
+        ("REFERENCE_FEED_API_PASSPHRASE", "api_passphrase"),
+    ):
+        environment_value = os.environ.get(environment_name)
+        if environment_value and settings_key not in reference_settings:
+            reference_settings[settings_key] = environment_value
     if reference_settings:
         flattened["reference_feed"] = reference_settings
     try:
