@@ -43,6 +43,8 @@ AUTH_TIMEOUT_REASON = "authentication was not confirmed before timeout"
 AUTH_CLOSED_REASON = "connection closed before authentication completed"
 DISCONNECTED_REASON = "connection lost; reconnecting"
 CLOSED_REASON = "provider closed the connection"
+READ_TIMEOUT_REASON = "no data received before read timeout"
+PROVIDER_ERROR_REASON = "provider reported an error"
 
 REFERENCE_SYMBOL_MAP: dict[str, str] = {
     "BTC": "btcusd",
@@ -292,6 +294,12 @@ def _price_summary(price: ReferencePrice) -> dict[str, Any]:
     }
 
 
+async def _heartbeat(connection: WebSocketConnection, interval: float) -> None:
+    while True:
+        await asyncio.sleep(interval)
+        await connection.send("PING")
+
+
 class ReferencePriceFeed:
     """Authenticated PolyBolt spot and TWAP price stream.
 
@@ -309,7 +317,12 @@ class ReferencePriceFeed:
         reconnect_initial_seconds: float = 1,
         reconnect_max_seconds: float = 30,
         auth_timeout_seconds: float = 10,
+        read_timeout_seconds: float = 30,
+        heartbeat_seconds: float = 10,
         max_price_age_seconds: float = 30,
+        # Reject provider timestamps more than five minutes ahead of receipt so a
+        # future-dated stamp cannot wedge the ordering gate; tolerate normal skew.
+        max_future_skew_seconds: float = 300,
         max_diagnostics: int = 1000,
         url: str = REFERENCE_WS_URL,
         clock: Callable[[], datetime] = _utc_now,
@@ -319,7 +332,10 @@ class ReferencePriceFeed:
         self.reconnect_initial_seconds = reconnect_initial_seconds
         self.reconnect_max_seconds = reconnect_max_seconds
         self.auth_timeout_seconds = auth_timeout_seconds
+        self.read_timeout_seconds = read_timeout_seconds
+        self.heartbeat_seconds = heartbeat_seconds
         self.max_price_age_seconds = max_price_age_seconds
+        self.max_future_skew_seconds = max_future_skew_seconds
         self.url = url
         self._clock = clock
         self._diagnostics: deque[ReferenceFeedDiagnostic] = deque(maxlen=max_diagnostics)
@@ -343,22 +359,35 @@ class ReferencePriceFeed:
         delay = self.reconnect_initial_seconds
         while True:
             connection: WebSocketConnection | None = None
+            heartbeat: asyncio.Task[None] | None = None
             try:
                 connection = await self.transport.connect(self.url)
                 self._record(_diagnostic("connection_state", {"state": "connected"}, self._clock()))
                 if not await self._authenticate(connection):
                     return
+                # Ordering memory is per connection: after a reconnect the provider
+                # may replay historical snapshots or run a shifted clock, so
+                # pre-disconnect timestamps would wrongly reject the replay.
+                # Freshness and future-skew checks still bound every price.
+                self._last_accepted.clear()
                 await connection.send(_subscribe_frame(provider_symbols))
                 self._set_availability(True, None)
+                heartbeat = asyncio.create_task(_heartbeat(connection, self.heartbeat_seconds))
                 delay = self.reconnect_initial_seconds
                 while True:
-                    message = await connection.recv()
+                    async with asyncio.timeout(self.read_timeout_seconds):
+                        message = await connection.recv()
                     received = self._clock()
                     items = await self._frame_items(connection, message, received)
                     if items is None:
                         continue
                     for item in items:
                         if isinstance(item, ReferenceFeedDiagnostic):
+                            if item.event_type == "provider_error":
+                                # Post-auth provider errors concern the subscription;
+                                # availability stays down until a fresh connection
+                                # re-establishes it, even while prices keep flowing.
+                                self._set_availability(False, PROVIDER_ERROR_REASON)
                             self._record(item)
                             continue
                         rejected = self._gate_price(item)
@@ -371,12 +400,23 @@ class ReferencePriceFeed:
                 return
             except asyncio.CancelledError:
                 raise
-            except (ConnectionError, OSError, TimeoutError) as exc:
+            except TimeoutError:
+                self._set_availability(False, DISCONNECTED_REASON)
+                self._record(_diagnostic("connection_state", {"state": "disconnected"}, self._clock(), detail=READ_TIMEOUT_REASON))
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, self.reconnect_max_seconds)
+            except (ConnectionError, OSError) as exc:
                 self._set_availability(False, DISCONNECTED_REASON)
                 self._record(_diagnostic("connection_state", {"state": "disconnected"}, self._clock(), detail=str(exc)))
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, self.reconnect_max_seconds)
             finally:
+                if heartbeat is not None:
+                    heartbeat.cancel()
+                    try:
+                        await heartbeat
+                    except (asyncio.CancelledError, ConnectionError, OSError):
+                        pass
                 if connection is not None:
                     await connection.close()
 
@@ -385,29 +425,31 @@ class ReferencePriceFeed:
             return False
         await connection.send(_auth_frame(self.credentials))
         try:
-            while True:
-                async with asyncio.timeout(self.auth_timeout_seconds):
+            # One deadline covers the whole handshake so trickling junk frames
+            # cannot keep the auth window open forever.
+            async with asyncio.timeout(self.auth_timeout_seconds):
+                while True:
                     message = await connection.recv()
-                received = self._clock()
-                items = await self._frame_items(connection, message, received)
-                if items is None:
-                    continue
-                for item in items:
-                    if isinstance(item, ReferenceFeedDiagnostic):
-                        operation = item.payload.get("op")
-                        if operation == "authed":
-                            return True
-                        if operation == "auth_error" or operation == "error":
-                            self._set_availability(False, AUTH_REJECTED_REASON)
-                            self._record(_diagnostic("auth_rejected", item.payload, received, detail=AUTH_REJECTED_REASON))
-                            return False
-                        self._record(item)
-                    else:
-                        self._record(_diagnostic(
-                            "unknown_message",
-                            {"symbol": item.symbol, "reason": "price message received before authentication completed"},
-                            received,
-                        ))
+                    received = self._clock()
+                    items = await self._frame_items(connection, message, received)
+                    if items is None:
+                        continue
+                    for item in items:
+                        if isinstance(item, ReferenceFeedDiagnostic):
+                            operation = item.payload.get("op")
+                            if operation == "authed":
+                                return True
+                            if operation == "auth_error" or operation == "error":
+                                self._set_availability(False, AUTH_REJECTED_REASON)
+                                self._record(_diagnostic("auth_rejected", item.payload, received, detail=AUTH_REJECTED_REASON))
+                                return False
+                            self._record(item)
+                        else:
+                            self._record(_diagnostic(
+                                "unknown_message",
+                                {"symbol": item.symbol, "reason": "price message received before authentication completed"},
+                                received,
+                            ))
         except TimeoutError:
             self._set_availability(False, AUTH_TIMEOUT_REASON)
             self._record(_diagnostic("connection_state", {"state": "authentication_failed"}, self._clock(), detail=AUTH_TIMEOUT_REASON))
@@ -445,6 +487,17 @@ class ReferencePriceFeed:
             return [_diagnostic("malformed", {"raw": message}, received)]
 
     def _gate_price(self, price: ReferencePrice) -> ReferenceFeedDiagnostic | None:
+        future_seconds = (price.provider_timestamp - price.received_timestamp).total_seconds()
+        if future_seconds > self.max_future_skew_seconds:
+            return _diagnostic(
+                "future_price",
+                _price_summary(price),
+                price.received_timestamp,
+                detail=(
+                    f"{price.symbol} {price.value_kind} price is dated {future_seconds:g}s ahead of receipt "
+                    f"(limit {self.max_future_skew_seconds:g}s)"
+                ),
+            )
         age_seconds = (price.received_timestamp - price.provider_timestamp).total_seconds()
         if age_seconds > self.max_price_age_seconds:
             return _diagnostic(
@@ -484,10 +537,11 @@ class ReferencePriceFeed:
         secrets = self._secret_values()
         try:
             payload = _redact(diagnostic.payload, secrets)
-            detail = _redact(diagnostic.detail, secrets)
         except RecursionError:
             payload = {"error": "diagnostic payload omitted: nesting too deep"}
-            detail = diagnostic.detail
+        # Detail is a plain string, so its redaction cannot recurse and must not
+        # inherit the payload fallback, which would skip redaction entirely.
+        detail = _redact(diagnostic.detail, secrets)
         self._diagnostics.append(ReferenceFeedDiagnostic(
             event_type=diagnostic.event_type,
             detail=detail,

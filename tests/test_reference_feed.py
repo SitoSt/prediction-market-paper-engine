@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sys
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -517,6 +518,28 @@ async def test_feed_rejects_an_out_of_order_price_and_keeps_newer_ones():
 
 
 @pytest.mark.asyncio
+async def test_feed_rejects_a_future_dated_price_so_genuine_prices_are_not_wedged():
+    future = {
+        "topic": "prices.crypto",
+        "type": "update",
+        "payload": {"symbol": "btcusd", "timestamp": 32503680000000, "value": "78794.15"},
+    }
+    genuine = fixture("price_messages.json")[1]
+    connection = ScriptedConnection(
+        ['{"op":"authed","rid":"a1"}', json.dumps(future), json.dumps(genuine)]
+    )
+    reference_feed = feed_with(ScriptedWebSocket([connection]))
+
+    prices = await collect(reference_feed, ["BTC"])
+
+    assert [price.price for price in prices] == [Decimal("78794.15450441")]
+    future_diagnostics = [d for d in reference_feed.diagnostics if d.event_type == "future_price"]
+    assert len(future_diagnostics) == 1
+    assert "3000" in future_diagnostics[0].payload["provider_timestamp"]
+    assert not any(d.event_type in {"stale_price", "out_of_order_price"} for d in reference_feed.diagnostics)
+
+
+@pytest.mark.asyncio
 async def test_feed_retains_a_provider_error_and_keeps_streaming_prices():
     error = fixture("provider_error.json")
     fresh = fixture("price_messages.json")[1]
@@ -534,6 +557,28 @@ async def test_feed_retains_a_provider_error_and_keeps_streaming_prices():
 
 
 @pytest.mark.asyncio
+async def test_feed_downgrades_availability_after_a_post_auth_subscription_error():
+    error = fixture("provider_error.json")
+    fresh = fixture("price_messages.json")[1]
+    connection = ScriptedConnection(
+        ['{"op":"authed","rid":"a1"}', json.dumps(error), json.dumps(fresh)]
+    )
+    reference_feed = feed_with(ScriptedWebSocket([connection]))
+
+    prices = []
+    availability_with_price = None
+    async for item in reference_feed.subscribe(["BTC"]):
+        prices.append(item)
+        availability_with_price = reference_feed.availability
+
+    assert [item.price for item in prices] == [Decimal("78794.15450441")]
+    assert availability_with_price is not None
+    assert availability_with_price.available is False
+    assert availability_with_price.reason == "provider reported an error"
+    assert any(d.event_type == "provider_error" for d in reference_feed.diagnostics)
+
+
+@pytest.mark.asyncio
 async def test_feed_redacts_secrets_in_retained_diagnostics_and_repr():
     error = fixture("provider_error.json")
     connection = ScriptedConnection(['{"op":"authed","rid":"a1"}', json.dumps(error)])
@@ -548,6 +593,32 @@ async def test_feed_redacts_secrets_in_retained_diagnostics_and_repr():
         assert secret not in repr(reference_feed)
         assert all(secret not in repr(diagnostic) for diagnostic in reference_feed.diagnostics)
     assert "read-secret-value" not in repr(reference_feed.availability)
+
+
+def test_record_redacts_detail_even_when_payload_redaction_overflows_recursion():
+    nested: dict = {}
+    cursor = nested
+    for _ in range(500):
+        cursor["n"] = {}
+        cursor = cursor["n"]
+
+    reference_feed = feed_with(ScriptedWebSocket([]))
+    original_limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(250)
+    try:
+        reference_feed._record(ReferenceFeedDiagnostic(
+            event_type="deep_payload",
+            detail="failure with read-secret-value",
+            payload=nested,
+            observed_at=NOW,
+        ))
+    finally:
+        sys.setrecursionlimit(original_limit)
+
+    retained = reference_feed.diagnostics[-1]
+    assert retained.payload == {"error": "diagnostic payload omitted: nesting too deep"}
+    assert retained.detail == "failure with [redacted]"
+    assert "read-secret-value" not in repr(retained)
 
 
 @pytest.mark.asyncio
@@ -605,6 +676,62 @@ async def test_feed_reconnects_reauthenticates_and_resubscribes():
 
 
 @pytest.mark.asyncio
+async def test_feed_resets_the_ordering_gate_on_a_fresh_connection():
+    replay = {
+        "topic": "prices.crypto",
+        "type": "subscribe",
+        "payload": {"symbol": "btcusd", "data": [{"timestamp": 1791460799000, "value": "78800.5"}]},
+    }
+    first = ScriptedConnection(
+        ['{"op":"authed","rid":"a1"}', json.dumps(fixture("price_messages.json")[1])],
+        error=ConnectionError("dropped"),
+    )
+    second = ScriptedConnection(['{"op":"authed","rid":"a1"}', json.dumps(replay)])
+    websocket = ScriptedWebSocket([first, second])
+    reference_feed = feed_with(websocket)
+
+    prices = await collect(reference_feed, ["BTC"])
+
+    assert [price.price for price in prices] == [Decimal("78794.15450441"), Decimal("78800.5")]
+    assert [price.provider_timestamp for price in prices] == [
+        datetime(2026, 10, 8, 12, 0, 0, tzinfo=UTC),
+        datetime(2026, 10, 8, 11, 59, 59, tzinfo=UTC),
+    ]
+    assert not any(d.event_type == "out_of_order_price" for d in reference_feed.diagnostics)
+    assert websocket.calls == [REFERENCE_WS_URL, REFERENCE_WS_URL]
+
+
+@pytest.mark.asyncio
+async def test_feed_detects_a_stalled_connection_via_heartbeat_and_read_timeout():
+    class StalledConnection(ScriptedConnection):
+        async def recv(self):
+            if self.messages:
+                return self.messages.pop(0)
+            await asyncio.sleep(1.0)
+            raise StopAsyncIteration
+
+    stalled = StalledConnection(['{"op":"authed","rid":"a1"}'])
+    recovered = ScriptedConnection(
+        ['{"op":"authed","rid":"a1"}', json.dumps(fixture("price_messages.json")[1])]
+    )
+    websocket = ScriptedWebSocket([stalled, recovered])
+    reference_feed = feed_with(websocket, heartbeat_seconds=0.01, read_timeout_seconds=0.05)
+
+    prices = await collect(reference_feed, ["BTC"])
+
+    assert [price.price for price in prices] == [Decimal("78794.15450441")]
+    assert "PING" in stalled.sent
+    assert websocket.calls == [REFERENCE_WS_URL, REFERENCE_WS_URL]
+    read_timeouts = [
+        d for d in reference_feed.diagnostics
+        if d.event_type == "connection_state"
+        and d.payload.get("state") == "disconnected"
+        and d.detail == "no data received before read timeout"
+    ]
+    assert len(read_timeouts) == 1
+
+
+@pytest.mark.asyncio
 async def test_feed_reports_a_hanging_authentication_timeout_as_unavailable():
     class HangingConnection(ScriptedConnection):
         async def recv(self):
@@ -620,6 +747,25 @@ async def test_feed_reports_a_hanging_authentication_timeout_as_unavailable():
     assert reference_feed.availability.available is False
     assert reference_feed.availability.reason == "authentication was not confirmed before timeout"
     assert "connection_state" in diagnostic_types(reference_feed)
+
+
+@pytest.mark.asyncio
+async def test_feed_auth_timeout_covers_trickling_junk_frames():
+    class TricklingConnection(ScriptedConnection):
+        async def recv(self):
+            if self.messages:
+                await asyncio.sleep(0.006)
+                return self.messages.pop(0)
+            return await super().recv()
+
+    connection = TricklingConnection(["junk-frame"] * 30)
+    reference_feed = feed_with(ScriptedWebSocket([connection]), auth_timeout_seconds=0.05)
+
+    prices = await collect(reference_feed, ["BTC"])
+
+    assert prices == []
+    assert reference_feed.availability.available is False
+    assert reference_feed.availability.reason == "authentication was not confirmed before timeout"
 
 
 @pytest.mark.asyncio
