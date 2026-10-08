@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from .common import DomainModel, PositiveDecimal
+from .common import DomainModel, PositiveDecimal, TickSize
 from .fees import FeeSchedule
 
 
@@ -14,7 +14,7 @@ class Market(DomainModel):
     title: str = Field(min_length=1)
     rules: str
     resolution_source: str = Field(min_length=1)
-    tick_size: PositiveDecimal
+    tick_size: TickSize
     minimum_size: PositiveDecimal
     fee_schedule: FeeSchedule | None = None
     status: Literal["open", "closed", "resolved", "unknown"]

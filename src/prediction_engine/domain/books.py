@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator
 
-from .common import DomainModel, NonNegativeDecimal, PositiveDecimal
+from .common import DomainModel, NonNegativeDecimal, PositiveDecimal, ProbabilityPrice
 
 
 class ApplyResult(str, Enum):
@@ -16,8 +16,8 @@ class ApplyResult(str, Enum):
 class BookSnapshot(DomainModel):
     token_id: str = Field(min_length=1)
     sequence: int = Field(ge=0)
-    bids: dict[PositiveDecimal, PositiveDecimal] = Field(default_factory=dict)
-    asks: dict[PositiveDecimal, PositiveDecimal] = Field(default_factory=dict)
+    bids: dict[ProbabilityPrice, PositiveDecimal] = Field(default_factory=dict)
+    asks: dict[ProbabilityPrice, PositiveDecimal] = Field(default_factory=dict)
 
     @field_validator("bids", mode="after")
     @classmethod
@@ -34,7 +34,7 @@ class BookDelta(DomainModel):
     token_id: str = Field(min_length=1)
     sequence: int = Field(ge=0)
     side: Literal["bid", "ask"]
-    price: PositiveDecimal
+    price: ProbabilityPrice
     size: NonNegativeDecimal
 
 

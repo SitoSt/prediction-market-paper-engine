@@ -31,6 +31,26 @@ def test_snapshot_sorts_bids_descending_and_asks_ascending():
     assert list(snapshot.asks) == [Decimal("0.65"), Decimal("0.70")]
 
 
+@pytest.mark.parametrize("price", ["-0.01", "1.01"])
+def test_snapshot_rejects_prices_outside_binary_probability_range(price):
+    with pytest.raises(ValidationError):
+        BookSnapshot(token_id="yes", sequence=1, bids={price: "1"})
+
+
+@pytest.mark.parametrize("price", ["-0.01", "1.01"])
+def test_delta_rejects_prices_outside_binary_probability_range(price):
+    with pytest.raises(ValidationError):
+        BookDelta(token_id="yes", sequence=1, side="bid", price=price, size="1")
+
+
+@pytest.mark.parametrize("price", ["0", "1"])
+def test_book_prices_accept_binary_probability_boundaries(price):
+    snapshot = BookSnapshot(token_id="yes", sequence=1, bids={price: "1"})
+    delta = BookDelta(token_id="yes", sequence=2, side="ask", price=price, size="1")
+    assert list(snapshot.bids) == [Decimal(price)]
+    assert delta.price == Decimal(price)
+
+
 def test_snapshot_delta_update_and_zero_size_deletion():
     state = BookState()
     state.apply_snapshot(BookSnapshot(token_id="yes", sequence=4, bids={"0.4": "2"}, asks={"0.6": "3"}))
@@ -103,6 +123,17 @@ def test_market_requires_binary_outcomes_and_preserves_rules_and_fee_metadata():
         Market(market_id="m1", token_ids=["yes"], outcomes=["Yes"], title="bad", rules="", resolution_source="x", tick_size="0.01", minimum_size="1", status="open")
 
 
+@pytest.mark.parametrize("price", ["-0.01", "1.01"])
+def test_market_rejects_tick_size_outside_binary_price_range(price):
+    with pytest.raises(ValidationError):
+        Market(market_id="m1", token_ids=["yes", "no"], outcomes=["Yes", "No"], title="market", rules="rules", resolution_source="source", tick_size=price, minimum_size="1", status="open")
+
+
+def test_market_accepts_maximum_tick_size_boundary():
+    market = Market(market_id="m1", token_ids=["yes", "no"], outcomes=["Yes", "No"], title="market", rules="rules", resolution_source="source", tick_size="1", minimum_size="1", status="open")
+    assert market.tick_size == Decimal(1)
+
+
 def test_remaining_domain_contracts_use_decimal_and_utc_time():
     now = datetime(2026, 10, 8, 12, tzinfo=UTC)
     opportunity = Opportunity(opportunity_id="o1", market_id="m1", strategy="complete-set", observed_at=now, gross_edge="0.1", net_edge="0.08", size="2", causal_event_id="evt-1")
@@ -116,3 +147,31 @@ def test_remaining_domain_contracts_use_decimal_and_utc_time():
     assert Opportunity(opportunity_id="o2", market_id="m1", strategy="benchmark", observed_at=now, gross_edge="-0.1", net_edge="-0.2", size="0", causal_event_id="evt").net_edge == Decimal("-0.2")
     with pytest.raises(ValidationError):
         Opportunity(opportunity_id="bad", market_id="m1", strategy="x", observed_at=now, gross_edge="NaN", net_edge="0", size="1", causal_event_id="evt")
+
+
+@pytest.mark.parametrize("price", ["-0.01", "1.01"])
+def test_order_intent_rejects_limit_prices_outside_binary_probability_range(price):
+    now = datetime(2026, 10, 8, 12, tzinfo=UTC)
+    with pytest.raises(ValidationError):
+        OrderIntent(intent_id="i1", market_id="m1", token_id="yes", outcome="Yes", side="buy", quantity="1", limit_price=price, decision_at=now, expires_at=now)
+
+
+@pytest.mark.parametrize("price", ["0", "1"])
+def test_order_intent_accepts_binary_probability_price_boundaries(price):
+    now = datetime(2026, 10, 8, 12, tzinfo=UTC)
+    intent = OrderIntent(intent_id="i1", market_id="m1", token_id="yes", outcome="Yes", side="buy", quantity="1", limit_price=price, decision_at=now, expires_at=now)
+    assert intent.limit_price == Decimal(price)
+
+
+@pytest.mark.parametrize("price", ["-0.01", "1.01"])
+def test_fill_rejects_prices_outside_binary_probability_range(price):
+    now = datetime(2026, 10, 8, 12, tzinfo=UTC)
+    with pytest.raises(ValidationError):
+        Fill(fill_id="f1", intent_id="i1", market_id="m1", token_id="yes", quantity="1", price=price, fee="0", filled_at=now)
+
+
+@pytest.mark.parametrize("price", ["0", "1"])
+def test_fill_accepts_binary_probability_price_boundaries(price):
+    now = datetime(2026, 10, 8, 12, tzinfo=UTC)
+    fill = Fill(fill_id="f1", intent_id="i1", market_id="m1", token_id="yes", quantity="1", price=price, fee="0", filled_at=now)
+    assert fill.price == Decimal(price)

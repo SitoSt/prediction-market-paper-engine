@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from .common import DomainModel, PositiveDecimal
+from .common import DomainModel, PositiveDecimal, ProbabilityPrice
 
 
 class OrderIntent(DomainModel):
@@ -13,7 +13,7 @@ class OrderIntent(DomainModel):
     outcome: str = Field(min_length=1)
     side: Literal["buy", "sell"]
     quantity: PositiveDecimal
-    limit_price: PositiveDecimal
+    limit_price: ProbabilityPrice
     decision_at: datetime
     expires_at: datetime
     risk_constraints: dict[str, object] = Field(default_factory=dict)

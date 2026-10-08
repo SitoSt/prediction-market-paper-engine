@@ -2,7 +2,7 @@ from datetime import datetime
 
 from pydantic import Field
 
-from .common import DomainModel, NonNegativeDecimal, PositiveDecimal
+from .common import DomainModel, NonNegativeDecimal, PositiveDecimal, ProbabilityPrice
 
 
 class Fill(DomainModel):
@@ -11,7 +11,7 @@ class Fill(DomainModel):
     market_id: str = Field(min_length=1)
     token_id: str = Field(min_length=1)
     quantity: PositiveDecimal
-    price: PositiveDecimal
+    price: ProbabilityPrice
     fee: NonNegativeDecimal
     filled_at: datetime
     latency_ms: NonNegativeDecimal = 0

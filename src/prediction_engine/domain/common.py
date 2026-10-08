@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 PositiveDecimal = Annotated[Decimal, Field(gt=0, allow_inf_nan=False)]
 NonNegativeDecimal = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
 FiniteDecimal = Annotated[Decimal, Field(allow_inf_nan=False)]
+ProbabilityPrice = Annotated[Decimal, Field(ge=0, le=1, allow_inf_nan=False)]
+TickSize = Annotated[Decimal, Field(gt=0, le=1, allow_inf_nan=False)]
 
 
 class DomainModel(BaseModel):
