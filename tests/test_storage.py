@@ -92,6 +92,16 @@ def test_event_without_provider_id_is_idempotent_by_stable_event_content(databas
     assert list(events.iter_range(now - timedelta(minutes=1), now + timedelta(minutes=1))) == [source_event]
 
 
+def test_anonymous_event_retry_with_new_receive_time_is_idempotent(database, now):
+    events = EventRepository(database)
+    original = event("temporary", now - timedelta(seconds=5), now, 7).model_copy(update={"event_id": None})
+    retry = original.model_copy(update={"received_timestamp": now + timedelta(seconds=2)})
+
+    assert events.append(original) is True
+    assert events.append(retry) is False
+    assert list(events.iter_range(now - timedelta(minutes=1), now + timedelta(minutes=1))) == [original]
+
+
 def test_event_replay_orders_provider_time_then_sequence_then_receive_time(database, now):
     events = EventRepository(database)
     events.append(event("late-sequence", now, now + timedelta(seconds=2), 2))

@@ -45,8 +45,8 @@ class EventRepository:
     def append(self, event: MarketEvent) -> bool:
         dedupe_key = event_dedupe_key(
             event_id=event.event_id, event_type=event.event_type, raw_payload=event.raw_payload,
-            provider_timestamp=_timestamp(event.provider_timestamp), received_timestamp=_timestamp(event.received_timestamp),
-            source=event.source, schema_version=event.schema_version, sequence=event.sequence,
+            provider_timestamp=_timestamp(event.provider_timestamp), source=event.source,
+            schema_version=event.schema_version, sequence=event.sequence,
         )
         cursor = self.database.connection.execute(
             """INSERT INTO raw_events(event_id, event_type, raw_payload_json, provider_timestamp,

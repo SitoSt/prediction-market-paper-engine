@@ -193,8 +193,8 @@ class Database:
             for row in rows:
                 key = event_dedupe_key(
                     event_id=row["event_id"], event_type=row["event_type"], raw_payload=json.loads(row["raw_payload_json"]),
-                    provider_timestamp=row["provider_timestamp"], received_timestamp=row["received_timestamp"],
-                    source=row["source"], schema_version=row["schema_version"], sequence=row["provider_sequence"],
+                    provider_timestamp=row["provider_timestamp"], source=row["source"],
+                    schema_version=row["schema_version"], sequence=row["provider_sequence"],
                 )
                 # V1 permitted duplicate NULL event IDs. Preserve old rows rather than deleting audit data;
                 # only their later duplicates receive a legacy suffix and cannot be retroactively coalesced.
@@ -238,14 +238,15 @@ class Database:
 
 def event_dedupe_key(
     *, event_id: str | None, event_type: str, raw_payload: dict, provider_timestamp: str,
-    received_timestamp: str, source: str, schema_version: str, sequence: int | None,
+    source: str, schema_version: str, sequence: int | None,
 ) -> str:
     """Return a stable identity for retry suppression without changing raw event content."""
     identity = {"source": source, "event_id": event_id} if event_id is not None else {
         "event_type": event_type, "raw_payload": raw_payload, "provider_timestamp": provider_timestamp,
-        "received_timestamp": received_timestamp, "source": source, "schema_version": schema_version, "sequence": sequence,
+        "source": source, "schema_version": schema_version, "sequence": sequence,
     }
     encoded = json.dumps(identity, separators=(",", ":"), sort_keys=True).encode()
-    # Anonymous events with identical captured fields are indistinguishable and coalesce. SHA-256
+    # Anonymous provider events with identical stable fields are indistinguishable and coalesce; the local
+    # receive timestamp is deliberately excluded so a retried receipt is suppressed. SHA-256
     # collision risk is negligible but not mathematically zero; a provider event ID remains preferred.
     return hashlib.sha256(encoded).hexdigest()
