@@ -92,6 +92,8 @@ La corrección se pidió al subagente `implement_task_4`, que fue interrumpido a
 
 Cada comportamiento se hizo con TDD (test en rojo primero). Suite completa 262 tests verdes; ruff sin avisos nuevos.
 
+Commit: `30e983c`.
+
 - `prediction_engine.risk`: `RiskEngine.evaluate(intent, market, book, portfolio, now) -> RiskDecision`, pura y determinista: recibe `now`, nunca llama al reloj; mismo input produce misma decisión. Los límites de configuración se convierten con `Decimal(str(valor))`, sin aritmética flotante para dinero.
 - Orden de comprobación (gana el primer fallo): kill switch → pérdida diaria → drawdown → reglas/payout inválidos → mercado no abierto → fee desconocida (`UnknownFee`) → feed desconectado → libro no sincronizado → feed stale (edad de recepción) → dato obsoleto (edad proveedor) → referencia requerida obsoleta → conversión de bankroll inválida → latencia → edge neto insuficiente → límite por orden → exposición por mercado → exposición agregada → spread → liquidez → slippage.
 - Semántica de límites: tamaño, edge, spread, slippage, latencia y data-age permiten el valor exactamente en el límite y rechazan solo al superarlo; pérdida diaria y drawdown disparan el circuito en `>=`. Kill switch: el primer `trip(reason)` gana y solo se limpia construyendo un motor nuevo para otra run; no hay des-trip a mitad de run. `trip` también lo abren el circuito por pérdida diaria o drawdown.
