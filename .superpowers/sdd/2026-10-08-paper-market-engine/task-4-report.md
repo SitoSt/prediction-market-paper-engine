@@ -20,3 +20,9 @@
 ## Review notes
 
 The full repository Ruff check still reports seven pre-existing style findings in `config.py`, `storage/database.py`, `storage/repositories.py`, and `tests/test_storage.py`. They are outside Task 4 and were left untouched. No live HTTP or WebSocket calls occur in the tests.
+
+## Fix rounds (post-review)
+
+- Fix round 1: three review findings fixed red-first (zero-fee `None` vs `0`, structural validation before classification, invalid UTF-8 frame → malformed event), commits `15696c5` and `24bc923`.
+- Totality hardening rounds: non-string `event_type` guard (`f078167`), timestamp/event-id/discovery guards (`522e766`), feed `json.loads` bare `ValueError` for int-digit overflow (`3350339`). The feed now survives all JSON-constructible provider payloads.
+- Final verification: `python3 -m pytest -q` → 112 passed; ruff clean on Task 4 files; independent hostile-input sweep approved. Task 4 marked complete.
