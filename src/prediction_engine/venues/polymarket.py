@@ -15,12 +15,19 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 
+from pydantic import TypeAdapter, ValidationError
+
 from prediction_engine.domain import (
     BookDelta,
     BookSnapshot,
     FeeSchedule,
     Market,
     MarketEvent,
+)
+from prediction_engine.domain.common import (
+    NonNegativeDecimal,
+    PositiveDecimal,
+    ProbabilityPrice,
 )
 
 GAMMA_BASE_URL = "https://gamma-api.polymarket.com"
@@ -118,16 +125,16 @@ class MarketFeed:
                 delay = self.reconnect_initial_seconds
                 while True:
                     message = await connection.recv()
+                    received = datetime.now(UTC)
                     if isinstance(message, bytes):
                         try:
                             message = message.decode("utf-8")
                         except UnicodeDecodeError:
                             raw_bytes = base64.b64encode(message).decode("ascii")
-                            yield _event("malformed", {"raw_bytes": raw_bytes}, datetime.now(UTC))
+                            yield _event("malformed", {"raw_bytes": raw_bytes}, received)
                             continue
                     if message == "PONG":
                         continue
-                    received = datetime.now(UTC)
                     try:
                         payload = json.loads(message)
                     except (TypeError, json.JSONDecodeError):
@@ -298,16 +305,27 @@ def _market_from_provider(raw: dict[str, Any]) -> Market | None:
 
 
 def _fee_schedule(raw: dict[str, Any]) -> FeeSchedule | None:
-    bps = raw.get("feeRateBps")
-    if bps is None:
-        bps = raw.get("fee_rate_bps")
+    bps = _usable_fee_bps(raw)
     if bps is None:
         return None
-    try:
-        rate = Decimal(str(bps)) / Decimal(10000)
-    except InvalidOperation:
-        return None
+    rate = Decimal(str(bps)) / Decimal(10000)
     return FeeSchedule(rate=str(rate), formula="taker fee rate * price * size", metadata={"version": f"provider:{bps}"})
+
+
+def _usable_fee_bps(raw: dict[str, Any]) -> Any | None:
+    """First fee key holding a finite Decimal; empty/absent keys fall through."""
+    for key in ("feeRateBps", "fee_rate_bps"):
+        value = raw.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        try:
+            number = Decimal(str(value))
+        except InvalidOperation:
+            continue
+        if not number.is_finite():
+            return None
+        return value
+    return None
 
 
 def _has_value(payload: Any, *keys: str) -> bool:
@@ -318,25 +336,57 @@ def _has_all_values(payload: Any, *keys: str) -> bool:
     return isinstance(payload, dict) and all(payload.get(key) is not None for key in keys)
 
 
+_PROBABILITY_PRICE = TypeAdapter(ProbabilityPrice)
+_POSITIVE_DECIMAL = TypeAdapter(PositiveDecimal)
+_NON_NEGATIVE_DECIMAL = TypeAdapter(NonNegativeDecimal)
+
+
+def _is_valid_decimal(value: Any, adapter: TypeAdapter) -> bool:
+    try:
+        adapter.validate_python(value)
+    except ValidationError:
+        return False
+    return True
+
+
+def _valid_book_level(level: Any) -> bool:
+    return (
+        _has_all_values(level, "price", "size")
+        and _is_valid_decimal(level["price"], _PROBABILITY_PRICE)
+        and _is_valid_decimal(level["size"], _POSITIVE_DECIMAL)
+    )
+
+
+def _valid_price_change(change: Any) -> bool:
+    return (
+        _has_value(change, "asset_id", "assetId")
+        and _has_all_values(change, "price", "size", "side")
+        and _is_valid_decimal(change["price"], _PROBABILITY_PRICE)
+        and _is_valid_decimal(change["size"], _NON_NEGATIVE_DECIMAL)
+    )
+
+
 def _has_valid_structure(normalized_type: str, payload: dict[str, Any]) -> bool:
-    """Check the fields the normalizer and converters consume before labeling."""
+    """Check a message against the venue's documented market-feed schema.
+
+    The field lists are pinned to Polymarket's published message shapes;
+    numerics are only checked for Decimal parseability and domain range.
+    Domain models still own strict validation when events are converted
+    downstream.
+    """
     if normalized_type == "book_snapshot":
         bids = payload.get("bids")
         asks = payload.get("asks")
         return (
             _has_value(payload, "asset_id", "assetId")
             and isinstance(bids, list) and isinstance(asks, list)
-            and all(_has_all_values(level, "price", "size") for level in [*bids, *asks])
+            and all(_valid_book_level(level) for level in [*bids, *asks])
         )
     if normalized_type == "book_delta":
         changes = payload.get("price_changes") or payload.get("priceChanges") or []
         return (
             isinstance(changes, list) and bool(changes)
-            and all(
-                _has_value(change, "asset_id", "assetId")
-                and _has_all_values(change, "price", "size", "side")
-                for change in changes
-            )
+            and all(_valid_price_change(change) for change in changes)
         )
     if normalized_type == "last_trade":
         return _has_value(payload, "asset_id", "assetId") and _has_value(payload, "price")
@@ -376,6 +426,9 @@ def _asset_ids(raw: dict[str, Any]) -> list[str]:
     asset_id = raw.get("asset_id") or raw.get("assetId")
     if asset_id:
         return [str(asset_id)]
+    changes = raw.get("price_changes") or raw.get("priceChanges") or []
+    if not isinstance(changes, list):
+        return []
     return [str(change.get("asset_id") or change.get("assetId"))
-            for change in raw.get("price_changes") or raw.get("priceChanges") or []
-            if change.get("asset_id") or change.get("assetId")]
+            for change in changes
+            if isinstance(change, dict) and (change.get("asset_id") or change.get("assetId"))]
