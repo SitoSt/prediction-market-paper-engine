@@ -1,0 +1,241 @@
+"""Repositories that preserve raw inputs and build paper-ledger projections."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any, Iterator
+
+from prediction_engine.domain import BookDelta, BookSnapshot, Fill, Market, MarketEvent, Opportunity, OrderIntent, Position, StrategyRun
+
+from .database import Database
+
+
+def _timestamp(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat()
+
+
+def _now() -> str:
+    return _timestamp(datetime.now(UTC))
+
+
+def _json(model: Any) -> str:
+    if hasattr(model, "model_dump"):
+        model = model.model_dump(mode="json")
+    return json.dumps(model, separators=(",", ":"), sort_keys=True)
+
+
+@dataclass(frozen=True)
+class LoadedRun:
+    run: StrategyRun
+    intents: list[OrderIntent]
+    fills: list[Fill]
+    positions: list[Position]
+
+
+class EventRepository:
+    def __init__(self, database: Database):
+        self.database = database
+
+    def append(self, event: MarketEvent) -> bool:
+        cursor = self.database.connection.execute(
+            """INSERT INTO raw_events(event_id, event_type, raw_payload_json, provider_timestamp,
+               received_timestamp, source, schema_version, provider_sequence, inserted_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(source, event_id) DO NOTHING""",
+            (event.event_id, event.event_type, _json(event.raw_payload), _timestamp(event.provider_timestamp),
+             _timestamp(event.received_timestamp), event.source, event.schema_version, event.sequence, _now()),
+        )
+        return cursor.rowcount == 1
+
+    def iter_range(self, start: datetime, end: datetime) -> Iterator[MarketEvent]:
+        rows = self.database.connection.execute(
+            """SELECT * FROM raw_events WHERE provider_timestamp >= ? AND provider_timestamp <= ?
+               ORDER BY provider_timestamp, provider_sequence IS NULL, provider_sequence, received_timestamp, event_row_id""",
+            (_timestamp(start), _timestamp(end)),
+        )
+        for row in rows:
+            yield MarketEvent(
+                event_id=row["event_id"], event_type=row["event_type"], raw_payload=json.loads(row["raw_payload_json"]),
+                provider_timestamp=row["provider_timestamp"], received_timestamp=row["received_timestamp"],
+                source=row["source"], schema_version=row["schema_version"], sequence=row["provider_sequence"],
+            )
+
+
+class MarketRepository:
+    def __init__(self, database: Database):
+        self.database = database
+
+    def upsert(self, market: Market) -> None:
+        self.database.connection.execute(
+            """INSERT INTO markets(market_id, market_json, status, opens_at, closes_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(market_id) DO UPDATE SET market_json=excluded.market_json, status=excluded.status,
+               opens_at=excluded.opens_at, closes_at=excluded.closes_at, updated_at=excluded.updated_at""",
+            (market.market_id, _json(market), market.status,
+             _timestamp(market.opens_at) if market.opens_at else None,
+             _timestamp(market.closes_at) if market.closes_at else None, _now()),
+        )
+
+
+class BookRepository:
+    def __init__(self, database: Database):
+        self.database = database
+
+    def record_snapshot(
+        self, market_id: str, snapshot: BookSnapshot, provider_timestamp: datetime,
+        received_timestamp: datetime, source_event_id: str | None = None,
+    ) -> None:
+        self.database.connection.execute(
+            """INSERT INTO book_snapshots(market_id, token_id, sequence, provider_timestamp, received_timestamp,
+               book_json, source_event_id) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (market_id, snapshot.token_id, snapshot.sequence, _timestamp(provider_timestamp),
+             _timestamp(received_timestamp), _json(snapshot), source_event_id),
+        )
+
+    def record_delta(
+        self, market_id: str, delta: BookDelta, provider_timestamp: datetime,
+        received_timestamp: datetime, source_event_id: str | None = None,
+    ) -> None:
+        self.database.connection.execute(
+            """INSERT INTO book_deltas(market_id, token_id, sequence, provider_timestamp, received_timestamp,
+               delta_json, source_event_id) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (market_id, delta.token_id, delta.sequence, _timestamp(provider_timestamp),
+             _timestamp(received_timestamp), _json(delta), source_event_id),
+        )
+
+
+class ReferencePriceRepository:
+    def __init__(self, database: Database):
+        self.database = database
+
+    def record(
+        self, symbol: str, provider: str, value_kind: str, price: Decimal,
+        provider_timestamp: datetime, received_timestamp: datetime, metadata: dict[str, Any] | None = None,
+    ) -> None:
+        self.database.connection.execute(
+            """INSERT INTO reference_prices(symbol, provider, value_kind, price, provider_timestamp,
+               received_timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (symbol, provider, value_kind, str(price), _timestamp(provider_timestamp),
+             _timestamp(received_timestamp), _json(metadata or {})),
+        )
+
+
+class OpportunityRepository:
+    def __init__(self, database: Database):
+        self.database = database
+
+    def record(self, run_id: str, opportunity: Opportunity) -> bool:
+        cursor = self.database.connection.execute(
+            """INSERT INTO opportunities(opportunity_id, run_id, market_id, observed_at, opportunity_json)
+               VALUES (?, ?, ?, ?, ?) ON CONFLICT(opportunity_id) DO NOTHING""",
+            (opportunity.opportunity_id, run_id, opportunity.market_id, _timestamp(opportunity.observed_at), _json(opportunity)),
+        )
+        return cursor.rowcount == 1
+
+
+class LedgerRepository:
+    def __init__(self, database: Database):
+        self.database = database
+
+    def record_run(self, run: StrategyRun) -> bool:
+        cursor = self.database.connection.execute(
+            """INSERT INTO runs(run_id, strategy, strategy_version, started_at, ended_at, bankroll, status,
+               metrics_json, stop_reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(run_id) DO NOTHING""",
+            (run.run_id, run.strategy, run.strategy_version, _timestamp(run.started_at),
+             _timestamp(run.ended_at) if run.ended_at else None, str(run.bankroll), run.status,
+             _json(run.metrics), run.stop_reason, _now()),
+        )
+        return cursor.rowcount == 1
+
+    def record_intent(self, run_id: str, intent: OrderIntent) -> bool:
+        cursor = self.database.connection.execute(
+            """INSERT INTO intents(intent_id, run_id, market_id, token_id, decision_at, intent_json)
+               VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(intent_id) DO NOTHING""",
+            (intent.intent_id, run_id, intent.market_id, intent.token_id, _timestamp(intent.decision_at), _json(intent)),
+        )
+        return cursor.rowcount == 1
+
+    def record_fill(self, run_id: str, fill: Fill) -> bool:
+        connection = self.database.connection
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            existing = connection.execute("SELECT 1 FROM fills WHERE fill_id = ?", (fill.fill_id,)).fetchone()
+            if existing:
+                connection.execute("COMMIT")
+                return False
+            intent_row = connection.execute(
+                "SELECT intent_json, run_id FROM intents WHERE intent_id = ?", (fill.intent_id,)
+            ).fetchone()
+            if intent_row is None:
+                raise ValueError(f"unknown intent: {fill.intent_id}")
+            if intent_row["run_id"] != run_id:
+                raise ValueError(f"intent {fill.intent_id} belongs to another run")
+            intent = OrderIntent.model_validate_json(intent_row["intent_json"])
+            if intent.market_id != fill.market_id or intent.token_id != fill.token_id:
+                raise ValueError("fill does not match its intent market and token")
+            connection.execute(
+                """INSERT INTO fills(fill_id, run_id, intent_id, market_id, token_id, filled_at, quantity, price, fee, fill_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (fill.fill_id, run_id, fill.intent_id, fill.market_id, fill.token_id, _timestamp(fill.filled_at),
+                 str(fill.quantity), str(fill.price), str(fill.fee), _json(fill)),
+            )
+            self._update_position(connection, run_id, intent, fill)
+            connection.execute("COMMIT")
+            return True
+        except BaseException:
+            connection.execute("ROLLBACK")
+            raise
+
+    def _update_position(self, connection, run_id: str, intent: OrderIntent, fill: Fill) -> None:
+        current = connection.execute(
+            "SELECT quantity, cost_basis, realized_pnl FROM positions WHERE run_id = ? AND market_id = ? AND token_id = ?",
+            (run_id, fill.market_id, fill.token_id),
+        ).fetchone()
+        quantity = Decimal(current["quantity"]) if current else Decimal(0)
+        cost_basis = Decimal(current["cost_basis"]) if current else Decimal(0)
+        realized = Decimal(current["realized_pnl"]) if current and current["realized_pnl"] is not None else Decimal(0)
+        if intent.side == "buy":
+            new_quantity = quantity + fill.quantity
+            new_cost_basis = ((quantity * cost_basis) + (fill.quantity * fill.price) + fill.fee) / new_quantity
+        else:
+            if fill.quantity > quantity:
+                raise ValueError("sell fill exceeds open paper position")
+            new_quantity = quantity - fill.quantity
+            new_cost_basis = cost_basis
+            realized += ((fill.price - cost_basis) * fill.quantity) - fill.fee
+        connection.execute(
+            """INSERT INTO positions(run_id, market_id, token_id, outcome, quantity, cost_basis, realized_pnl, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(run_id, market_id, token_id) DO UPDATE SET outcome=excluded.outcome,
+               quantity=excluded.quantity, cost_basis=excluded.cost_basis, realized_pnl=excluded.realized_pnl,
+               updated_at=excluded.updated_at""",
+            (run_id, fill.market_id, fill.token_id, intent.outcome, str(new_quantity), str(new_cost_basis), str(realized), _timestamp(fill.filled_at)),
+        )
+
+    def load_run(self, run_id: str) -> LoadedRun:
+        row = self.database.connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"unknown run: {run_id}")
+        run = StrategyRun(
+            run_id=row["run_id"], strategy=row["strategy"], strategy_version=row["strategy_version"],
+            started_at=row["started_at"], ended_at=row["ended_at"], bankroll=row["bankroll"], status=row["status"],
+            metrics=json.loads(row["metrics_json"]), stop_reason=row["stop_reason"],
+        )
+        intents = [OrderIntent.model_validate_json(item[0]) for item in self.database.connection.execute(
+            "SELECT intent_json FROM intents WHERE run_id = ? ORDER BY decision_at, intent_id", (run_id,)
+        )]
+        fills = [Fill.model_validate_json(item[0]) for item in self.database.connection.execute(
+            "SELECT fill_json FROM fills WHERE run_id = ? ORDER BY filled_at, fill_id", (run_id,)
+        )]
+        positions = [Position(
+            position_id=f"{item['run_id']}:{item['market_id']}:{item['token_id']}", market_id=item["market_id"],
+            token_id=item["token_id"], outcome=item["outcome"], quantity=item["quantity"],
+            cost_basis=item["cost_basis"], updated_at=item["updated_at"], realized_pnl=item["realized_pnl"],
+        ) for item in self.database.connection.execute(
+            "SELECT * FROM positions WHERE run_id = ? ORDER BY market_id, token_id", (run_id,)
+        )]
+        return LoadedRun(run=run, intents=intents, fills=fills, positions=positions)
