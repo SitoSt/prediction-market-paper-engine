@@ -92,7 +92,7 @@ La corrección se pidió al subagente `implement_task_4`, que fue interrumpido a
 
 Cada comportamiento se hizo con TDD (test en rojo primero). Suite completa 283 tests verdes; ruff sin avisos nuevos.
 
-Commit: `30e983c`.
+Commit: `30e983c`; revisión de calidad aplicada en `8a619c8`.
 
 - `prediction_engine.risk`: `RiskEngine.evaluate(intent, market, book, portfolio, now) -> RiskDecision`, pura y determinista: recibe `now`, nunca llama al reloj; mismo estado + mismo input producen misma salida (`evaluate` solo muta estado vía `trip`). Los límites de configuración se convierten con `Decimal(str(valor))`, sin aritmética flotante para dinero. Toda la aritmética usa un contexto explícito de 50 dígitos (`RISK_DECIMAL_CONTEXT`, `ROUND_HALF_EVEN`) que ignora el contexto global del llamador.
 - Orden de comprobación (gana el primer fallo): kill switch → pérdida diaria → drawdown → reglas/payout inválidos → mercado no abierto → fee desconocida (`UnknownFee`) → feed desconectado → libro no sincronizado → feed stale (edad de recepción; recibos fechados en el futuro también son `feed_stale`) → dato obsoleto (edad proveedor; libros con fecha futura son `data_age_exceeded`) → referencia requerida obsoleta (incluida fecha futura) → latencia → edge neto insuficiente → conversión de bankroll inválida → límite por orden → exposición por mercado → exposición agregada → libro cruzado (spread negativo) → spread excesivo → liquidez (`max(order quantity, min_book_depth)`) → slippage excesivo.
