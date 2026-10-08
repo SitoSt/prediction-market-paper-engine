@@ -227,8 +227,16 @@ async def test_feed_rejects_symbols_outside_the_supported_map_before_connecting(
 
 
 @pytest.mark.asyncio
-async def test_feed_reports_authentication_rejection_and_never_subscribes():
-    connection = ScriptedConnection(['{"op":"auth_error","rid":"a1","error":"unauthorized"}'])
+@pytest.mark.parametrize(
+    "error_frame",
+    [
+        '{"op":"auth_error","rid":"a1","error":"unauthorized"}',
+        '{"op":"error","rid":"a1","error":"unauthorized"}',
+    ],
+    ids=["auth-error-frame", "generic-error-frame"],
+)
+async def test_feed_reports_authentication_rejection_and_never_subscribes(error_frame):
+    connection = ScriptedConnection([error_frame])
     reference_feed = feed_with(ScriptedWebSocket([connection]))
 
     prices = [price async for price in reference_feed.subscribe(["BTC"])]
@@ -239,6 +247,27 @@ async def test_feed_reports_authentication_rejection_and_never_subscribes():
     assert reference_feed.availability.available is False
     assert reference_feed.availability.reason == "provider rejected reference feed authentication"
     assert "auth_rejected" in diagnostic_types(reference_feed)
+
+
+@pytest.mark.asyncio
+async def test_feed_tolerates_unknown_op_frames_during_authentication():
+    connection = ScriptedConnection([
+        '{"op":"pong"}',
+        '{"op":"authed","rid":"a1"}',
+        json.dumps(fixture("price_messages.json")[1]),
+    ])
+    reference_feed = feed_with(ScriptedWebSocket([connection]))
+
+    prices = []
+    availability_while_streaming = None
+    async for item in reference_feed.subscribe(["BTC"]):
+        prices.append(item)
+        availability_while_streaming = reference_feed.availability
+
+    assert [item.price for item in prices] == [Decimal("78794.15450441")]
+    assert availability_while_streaming is not None
+    assert availability_while_streaming.available is True
+    assert "unknown_message" in diagnostic_types(reference_feed)
 
 
 @pytest.mark.asyncio
@@ -366,8 +395,13 @@ def test_normalize_marks_broken_snapshot_messages_as_malformed_without_partial_p
         ({"topic": "prices.crypto", "type": "update", "payload": {"symbol": 42, "timestamp": 1791460800000, "value": "1"}}, "malformed"),
         ({"topic": "prices.crypto", "type": "update", "payload": {"symbol": "ltcusd", "timestamp": 1791460800000, "value": "1"}}, "unknown_message"),
         ({"op": "subscribed", "rid": "s1"}, "unknown_message"),
+        ({"topic": "prices.crypto", "type": {"a": 1}, "payload": {"symbol": "btcusd"}}, "unknown_message"),
+        ({"topic": "prices.crypto", "type": ["update"], "payload": {"symbol": "btcusd"}}, "unknown_message"),
+        ({"topic": "prices.crypto", "type": "update", "payload": {"symbol": "btcusd", "timestamp": "²", "value": "1"}}, "malformed"),
+        ({"topic": "prices.crypto", "type": "update", "payload": {"symbol": "btcusd", "timestamp": "9" * 5000, "value": "1"}}, "malformed"),
+        ({"topic": "prices.crypto", "type": "update", "payload": {"symbol": "btcusd", "timestamp": "9999-12-31T23:59:59-01:00", "value": "1"}}, "malformed"),
     ],
-    ids=["string-frame", "number-frame", "null-frame", "dict-without-envelope", "equity-topic", "unknown-type", "non-string-topic", "payload-not-dict", "non-string-symbol", "unsupported-symbol", "control-ack"],
+    ids=["string-frame", "number-frame", "null-frame", "dict-without-envelope", "equity-topic", "unknown-type", "non-string-topic", "payload-not-dict", "non-string-symbol", "unsupported-symbol", "control-ack", "non-string-type-dict", "non-string-type-list", "superscript-timestamp", "huge-digit-timestamp", "iso-timestamp-overflow"],
 )
 def test_normalize_marks_unusable_messages_with_retained_diagnostics(payload, expected_type):
     items = normalize_reference_messages(payload, NOW)
@@ -528,8 +562,13 @@ async def test_feed_redacts_secrets_in_retained_diagnostics_and_repr():
         ('{"a":' * 400 + "1" + "}" * 400, "malformed"),
         ('{"topic":42,"type":"update","payload":{}}', "unknown_message"),
         ('{"op":"mystery","rid":"s1"}', "unknown_message"),
+        ('{"topic":"prices.crypto","type":{"a":1},"payload":{"symbol":"btcusd","timestamp":1791460800000,"value":"78794.15"}}', "unknown_message"),
+        ('{"topic":"prices.crypto","type":["update"],"payload":{"symbol":"btcusd","timestamp":1791460800000,"value":"78794.15"}}', "unknown_message"),
+        ('{"topic":"prices.crypto","type":"update","payload":{"symbol":"btcusd","timestamp":"\u00b2","value":"78794.15"}}', "malformed"),
+        ('{"topic":"prices.crypto","type":"update","payload":{"symbol":"btcusd","timestamp":"' + "9" * 5000 + '","value":"78794.15"}}', "malformed"),
+        ('{"topic":"prices.crypto","type":"update","payload":{"symbol":"btcusd","timestamp":"9999-12-31T23:59:59-01:00","value":"78794.15"}}', "malformed"),
     ],
-    ids=["invalid-utf8", "huge-int", "deep-list", "json-number", "junk-dict", "deep-dict", "non-string-topic", "mystery-op"],
+    ids=["invalid-utf8", "huge-int", "deep-list", "json-number", "junk-dict", "deep-dict", "non-string-topic", "mystery-op", "dict-type", "list-type", "superscript-timestamp", "huge-digit-timestamp", "iso-overflow-timestamp"],
 )
 async def test_feed_survives_hostile_frames_and_keeps_streaming(hostile_frame, expected_type):
     fresh = json.dumps(fixture("price_messages.json")[1])

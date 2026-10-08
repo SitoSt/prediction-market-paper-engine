@@ -182,14 +182,17 @@ def _provider_timestamp(value: Any) -> datetime | None:
     if isinstance(value, str):
         text = value.strip()
         if text.isdigit():
-            return _epoch_milliseconds(int(text))
+            try:
+                return _epoch_milliseconds(int(text))
+            except (OverflowError, OSError, ValueError, TypeError):
+                return None
         try:
             parsed = datetime.fromisoformat(text)
-        except ValueError:
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                return None
+            return parsed.astimezone(UTC)
+        except (OverflowError, OSError, ValueError, TypeError):
             return None
-        if parsed.tzinfo is None or parsed.utcoffset() is None:
-            return None
-        return parsed.astimezone(UTC)
     return None
 
 
@@ -258,7 +261,8 @@ def normalize_reference_messages(payload: Any, received: datetime) -> list[Refer
     value_kind = _value_kind(payload.get("topic"))
     if value_kind is None:
         return [_diagnostic("unknown_message", payload, received)]
-    if payload.get("type") not in {"subscribe", "update"}:
+    message_type = payload.get("type")
+    if not isinstance(message_type, str) or message_type not in {"subscribe", "update"}:
         return [_diagnostic("unknown_message", payload, received)]
     body = payload.get("payload")
     if not isinstance(body, dict):
@@ -269,7 +273,7 @@ def normalize_reference_messages(payload: Any, received: datetime) -> list[Refer
     symbol = _PROVIDER_TO_INTERNAL.get(raw_symbol.strip().upper())
     if symbol is None:
         return [_diagnostic("unknown_message", payload, received)]
-    prices = _prices_from_body(symbol, value_kind, payload["type"], body, received)
+    prices = _prices_from_body(symbol, value_kind, message_type, body, received)
     if prices is None:
         return [_diagnostic("malformed", payload, received)]
     results: list[ReferencePrice | ReferenceFeedDiagnostic] = list(prices)
@@ -393,7 +397,7 @@ class ReferencePriceFeed:
                         operation = item.payload.get("op")
                         if operation == "authed":
                             return True
-                        if operation is not None:
+                        if operation == "auth_error" or operation == "error":
                             self._set_availability(False, AUTH_REJECTED_REASON)
                             self._record(_diagnostic("auth_rejected", item.payload, received, detail=AUTH_REJECTED_REASON))
                             return False
