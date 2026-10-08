@@ -4,15 +4,18 @@ In a validated binary market one YES plus one NO pays ``PAYOUT_PER_PAIR``
 (normally 1) at resolution. The detector walks BOTH outcome ask ladders to
 the same executable quantity ``q`` and keeps the size only when
 
-``net_edge(q) = q * payout - cost_yes(q) - cost_no(q) - fees(q)
+``net_edge(q) = q * payout - ask_costs(q) - fees(q)
                 - execution_reserve(q) - risk_reserve(q)``
 
-is strictly positive and at least the configured strategy-layer minimum
+(here ``ask_costs`` is the summed cost of both legs' asks) is strictly
+positive and at least the configured strategy-layer minimum
 (the risk engine remains the authoritative gate for intents). Every cost
-component is preserved on the ``Opportunity`` for reporting. Fees follow the
-market's own versioned schedule via the venue helper; unknown fees block the
-opportunity outright. No rate, threshold, or reserve is assumed outside
-configuration.
+component is preserved on the ``Opportunity`` for reporting, keyed by the
+market's own outcome names (lower-cased and sanitized, e.g. ``cost_up`` /
+``fees_down`` on an Up/Down market) so labels never assume YES/NO token
+order. Fees follow the market's own versioned schedule via the venue
+helper; unknown fees block the opportunity outright. No rate, threshold,
+or reserve is assumed outside configuration.
 
 Strategies emit PAIRED bounded buy intents tied to the opportunity id, both
 legs or neither. A pair is never labelled complete here: completion exists
@@ -43,6 +46,8 @@ from .base import StrategyContext, config_fingerprint
 
 COMPLETE_SET_STRATEGY_NAME = "complete_set"
 COMPLETE_SET_STRATEGY_VERSION = "1.0.0"
+# Structural payout, not a setting: one YES plus one NO of the same binary
+# market redeem for exactly 1 on this venue; configurability would be wrong.
 PAYOUT_PER_PAIR = Decimal(1)
 
 STRATEGY_DECIMAL_CONTEXT = Context(prec=50, rounding=ROUND_HALF_EVEN)
@@ -137,6 +142,8 @@ class CompleteSetDetector:
             if best is None:
                 return None
             (net_edge, quantity, gross_edge, fees, execution_reserve, risk_reserve), walks = best
+            first_label = _leg_label(market.outcomes[0])
+            second_label = _leg_label(market.outcomes[1])
             opportunity = Opportunity(
                 opportunity_id=self._opportunity_id(market, causal_event_id, now, quantity),
                 market_id=market.market_id,
@@ -147,11 +154,11 @@ class CompleteSetDetector:
                 size=quantity,
                 causal_event_id=causal_event_id,
                 costs={
-                    "cost_yes": walks[0].cost,
-                    "cost_no": walks[1].cost,
+                    f"cost_{first_label}": walks[0].cost,
+                    f"cost_{second_label}": walks[1].cost,
                     "gross_cost": walks[0].cost + walks[1].cost,
-                    "fees_yes": walks[0].fees,
-                    "fees_no": walks[1].fees,
+                    f"fees_{first_label}": walks[0].fees,
+                    f"fees_{second_label}": walks[1].fees,
                     "fees": fees,
                     "execution_reserve": execution_reserve,
                     "risk_reserve": risk_reserve,
@@ -286,7 +293,16 @@ class CompleteSetStrategy:
         ]
 
 
+def _leg_label(outcome: str) -> str:
+    """Stable lowercase label so cost keys follow the outcome name, not token order."""
+    return "".join(character if character.isalnum() else "_" for character in outcome.lower())
+
+
 def _causal_event_id(event: MarketEvent) -> str:
     if event.event_id:
         return event.event_id
-    return f"{event.source}:{event.event_type}:{event.provider_timestamp.isoformat()}"
+    fallback = f"{event.source}:{event.event_type}:{event.provider_timestamp.isoformat()}"
+    counter = event.raw_payload.get("local_arrival_counter")
+    if counter is not None:
+        fallback = f"{fallback}:{counter}"
+    return fallback

@@ -93,7 +93,7 @@ async def test_discovery_pages_keyset_and_returns_only_requested_five_minute_mar
     assert [market.market_id for market in markets] == ["btc-5m-1", "sol-5m-v2"]
     assert markets[0].token_ids == ["yes-token", "no-token"]
     assert markets[1].token_ids == ["position-up", "position-down"]
-    assert markets[0].fee_schedule == FeeSchedule(rate="0.002", formula="taker fee rate * price * size", metadata={"version": "provider:20"})
+    assert markets[0].fee_schedule == FeeSchedule(rate="0.002", formula="shares * rate * p * (1-p)", metadata={"version": "provider:20"})
     assert http.calls == [
         ("/markets/keyset", {"closed": "false", "limit": 20}),
         ("/markets/keyset", {"closed": "false", "limit": 20, "after_cursor": "page-two"}),
@@ -109,7 +109,7 @@ def test_fee_adapter_returns_unknown_without_a_complete_provider_schedule():
 
 
 def test_fee_adapter_keeps_versioned_fee_metadata():
-    market = Market(market_id="m", token_ids=["up", "down"], outcomes=["Up", "Down"], title="BTC", rules="r", resolution_source="s", tick_size="0.01", minimum_size="1", status="open", fee_schedule=FeeSchedule(rate="0.002", formula="taker fee rate * price * size", metadata={"version": "provider:20"}))
+    market = Market(market_id="m", token_ids=["up", "down"], outcomes=["Up", "Down"], title="BTC", rules="r", resolution_source="s", tick_size="0.01", minimum_size="1", status="open", fee_schedule=FeeSchedule(rate="0.002", formula="shares * rate * p * (1-p)", metadata={"version": "provider:20"}))
 
     assert FeeAdapter().schedule(market) == market.fee_schedule
 
@@ -126,7 +126,7 @@ async def test_discovery_keeps_an_explicit_zero_fee_as_a_known_schedule(fee_fiel
     markets = [market async for market in discovery.list_active_assets(["BTC"])]
 
     assert len(markets) == 1
-    assert markets[0].fee_schedule == FeeSchedule(rate="0", formula="taker fee rate * price * size", metadata={"version": f"provider:{fee_value}"})
+    assert markets[0].fee_schedule == FeeSchedule(rate="0", formula="shares * rate * p * (1-p)", metadata={"version": f"provider:{fee_value}"})
     assert FeeAdapter().schedule(markets[0]) == markets[0].fee_schedule
 
 
@@ -160,7 +160,7 @@ async def test_discovery_falls_back_to_the_secondary_fee_key_when_the_primary_is
 
     markets = [market async for market in discovery.list_active_assets(["BTC"])]
 
-    assert markets[0].fee_schedule == FeeSchedule(rate="0.002", formula="taker fee rate * price * size", metadata={"version": "provider:20"})
+    assert markets[0].fee_schedule == FeeSchedule(rate="0.002", formula="shares * rate * p * (1-p)", metadata={"version": "provider:20"})
     assert FeeAdapter().schedule(markets[0]) == markets[0].fee_schedule
 
 

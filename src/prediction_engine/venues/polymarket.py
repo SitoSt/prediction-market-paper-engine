@@ -344,7 +344,7 @@ def _fee_schedule(raw: dict[str, Any]) -> FeeSchedule | None:
     if bps is None:
         return None
     rate = Decimal(str(bps)) / Decimal(10000)
-    return FeeSchedule(rate=str(rate), formula="taker fee rate * price * size", metadata={"version": f"provider:{bps}"})
+    return FeeSchedule(rate=str(rate), formula="shares * rate * p * (1-p)", metadata={"version": f"provider:{bps}"})
 
 
 def _usable_fee_bps(raw: dict[str, Any]) -> Any | None:

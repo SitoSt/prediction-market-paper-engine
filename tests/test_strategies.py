@@ -400,6 +400,13 @@ def test_causal_event_id_falls_back_deterministically_without_provider_id(now):
     assert opportunity.causal_event_id == "test:book_snapshot:2026-10-08T12:00:00+00:00"
 
 
+def test_causal_event_id_fallback_includes_the_local_arrival_counter(now):
+    context = make_context(now)
+    event = make_event(now, event_id=None, raw_payload={"asset_id": "yes-token", "local_arrival_counter": 41})
+    (opportunity,) = detect(make_strategy(), context, event)[0]
+    assert opportunity.causal_event_id == "test:book_snapshot:2026-10-08T12:00:00+00:00:41"
+
+
 # --- size candidates ---
 
 
@@ -504,3 +511,41 @@ def test_example_config_loads_the_new_strategy_keys():
     assert config.strategy.complete_set_risk_reserve == 0.01
     assert config.strategy.complete_set_max_book_age_seconds == 5
     assert config.strategy.complete_set_intent_ttl_seconds == 30
+
+
+# --- outcome-keyed leg labels ---
+
+
+def test_cost_components_follow_outcome_names_not_token_order(now):
+    market = make_market(token_ids=["up-token", "down-token"], outcomes=["Up", "Down"])
+    books = {
+        "up-token": make_observation(now, "up-token", {"0.40": "100"}),
+        "down-token": make_observation(now, "down-token", {"0.41": "100"}),
+    }
+    (opportunity,) = detect(make_strategy(), make_context(now, market=market, books=books))[0]
+    assert opportunity.costs["cost_up"] == Decimal("2.00")
+    assert opportunity.costs["cost_down"] == Decimal("2.05")
+    assert "cost_yes" not in opportunity.costs
+    assert "cost_no" not in opportunity.costs
+    assert opportunity.costs["fees_up"] == Decimal(0)
+    assert opportunity.costs["fees_down"] == Decimal(0)
+
+
+# --- boundary cells and zero fees ---
+
+
+def test_book_age_exactly_at_the_configured_limit_still_emits(now):
+    boundary = now - timedelta(seconds=5)
+    context = make_context(now, books=make_books(now, **{
+        "yes-token": make_observation(now, "yes-token", {"0.40": "100"}, provider_timestamp=boundary, received_timestamp=boundary),
+    }))
+    opportunities, intents = detect(make_strategy(), context)
+    assert len(opportunities) == 1
+    assert len(intents) == 2
+
+
+def test_zero_rate_fee_schedule_records_zero_fees(now):
+    (opportunity,) = detect(make_strategy(), make_context(now))[0]
+    assert opportunity.costs["fees"] == Decimal(0)
+    assert opportunity.costs["fees_yes"] == Decimal(0)
+    assert opportunity.costs["fees_no"] == Decimal(0)
