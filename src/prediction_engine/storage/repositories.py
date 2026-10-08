@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 from typing import Any, Iterator
 
 from prediction_engine.domain import BookDelta, BookSnapshot, Fill, Market, MarketEvent, Opportunity, OrderIntent, Position, StrategyRun
 
-from .database import Database
+from .database import Database, event_dedupe_key
+
+
+LEDGER_DECIMAL_CONTEXT = Context(prec=50, rounding=ROUND_HALF_EVEN)
 
 
 def _timestamp(value: datetime) -> str:
@@ -40,13 +43,18 @@ class EventRepository:
         self.database = database
 
     def append(self, event: MarketEvent) -> bool:
+        dedupe_key = event_dedupe_key(
+            event_id=event.event_id, event_type=event.event_type, raw_payload=event.raw_payload,
+            provider_timestamp=_timestamp(event.provider_timestamp), received_timestamp=_timestamp(event.received_timestamp),
+            source=event.source, schema_version=event.schema_version, sequence=event.sequence,
+        )
         cursor = self.database.connection.execute(
             """INSERT INTO raw_events(event_id, event_type, raw_payload_json, provider_timestamp,
-               received_timestamp, source, schema_version, provider_sequence, inserted_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(source, event_id) DO NOTHING""",
+               received_timestamp, source, schema_version, provider_sequence, inserted_at, dedupe_key)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(dedupe_key) DO NOTHING""",
             (event.event_id, event.event_type, _json(event.raw_payload), _timestamp(event.provider_timestamp),
-             _timestamp(event.received_timestamp), event.source, event.schema_version, event.sequence, _now()),
+             _timestamp(event.received_timestamp), event.source, event.schema_version, event.sequence, _now(), dedupe_key),
         )
         return cursor.rowcount == 1
 
@@ -198,15 +206,17 @@ class LedgerRepository:
         quantity = Decimal(current["quantity"]) if current else Decimal(0)
         cost_basis = Decimal(current["cost_basis"]) if current else Decimal(0)
         realized = Decimal(current["realized_pnl"]) if current and current["realized_pnl"] is not None else Decimal(0)
-        if intent.side == "buy":
-            new_quantity = quantity + fill.quantity
-            new_cost_basis = ((quantity * cost_basis) + (fill.quantity * fill.price) + fill.fee) / new_quantity
-        else:
-            if fill.quantity > quantity:
-                raise ValueError("sell fill exceeds open paper position")
-            new_quantity = quantity - fill.quantity
-            new_cost_basis = cost_basis
-            realized += ((fill.price - cost_basis) * fill.quantity) - fill.fee
+        # Ledger values use this fixed precision and banker's rounding regardless of a caller's Decimal context.
+        with localcontext(LEDGER_DECIMAL_CONTEXT):
+            if intent.side == "buy":
+                new_quantity = quantity + fill.quantity
+                new_cost_basis = ((quantity * cost_basis) + (fill.quantity * fill.price) + fill.fee) / new_quantity
+            else:
+                if fill.quantity > quantity:
+                    raise ValueError("sell fill exceeds open paper position")
+                new_quantity = quantity - fill.quantity
+                new_cost_basis = cost_basis
+                realized += ((fill.price - cost_basis) * fill.quantity) - fill.fee
         connection.execute(
             """INSERT INTO positions(run_id, market_id, token_id, outcome, quantity, cost_basis, realized_pnl, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)

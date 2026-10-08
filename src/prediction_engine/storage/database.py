@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import sqlite3
+import hashlib
+import json
 from pathlib import Path
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 _V1_SCHEMA = """
@@ -173,12 +175,41 @@ class Database:
                 + _V1_SCHEMA
                 + "INSERT INTO schema_migrations(version, applied_at) VALUES (1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));\nCOMMIT;"
             )
-            return
         current = self.connection.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()[0]
         if current > SCHEMA_VERSION:
             raise RuntimeError(f"database schema {current} is newer than supported schema {SCHEMA_VERSION}")
         if current < 1:
             raise RuntimeError("database has an incomplete migration history")
+        if current == 1:
+            self._migrate_v2()
+
+    def _migrate_v2(self) -> None:
+        """Give every historical raw event the same identity used by new appends."""
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.connection.execute("ALTER TABLE raw_events ADD COLUMN dedupe_key TEXT")
+            rows = self.connection.execute("SELECT * FROM raw_events ORDER BY event_row_id").fetchall()
+            used_keys: set[str] = set()
+            for row in rows:
+                key = event_dedupe_key(
+                    event_id=row["event_id"], event_type=row["event_type"], raw_payload=json.loads(row["raw_payload_json"]),
+                    provider_timestamp=row["provider_timestamp"], received_timestamp=row["received_timestamp"],
+                    source=row["source"], schema_version=row["schema_version"], sequence=row["provider_sequence"],
+                )
+                # V1 permitted duplicate NULL event IDs. Preserve old rows rather than deleting audit data;
+                # only their later duplicates receive a legacy suffix and cannot be retroactively coalesced.
+                if key in used_keys:
+                    key = f"{key}:legacy-row:{row['event_row_id']}"
+                used_keys.add(key)
+                self.connection.execute("UPDATE raw_events SET dedupe_key = ? WHERE event_row_id = ?", (key, row["event_row_id"]))
+            self.connection.execute("CREATE UNIQUE INDEX raw_events_dedupe_key_idx ON raw_events(dedupe_key)")
+            self.connection.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
+            )
+            self.connection.execute("COMMIT")
+        except BaseException:
+            self.connection.execute("ROLLBACK")
+            raise
 
     @property
     def schema_version(self) -> int:
@@ -203,3 +234,18 @@ class Database:
 
     def close(self) -> None:
         self.connection.close()
+
+
+def event_dedupe_key(
+    *, event_id: str | None, event_type: str, raw_payload: dict, provider_timestamp: str,
+    received_timestamp: str, source: str, schema_version: str, sequence: int | None,
+) -> str:
+    """Return a stable identity for retry suppression without changing raw event content."""
+    identity = {"source": source, "event_id": event_id} if event_id is not None else {
+        "event_type": event_type, "raw_payload": raw_payload, "provider_timestamp": provider_timestamp,
+        "received_timestamp": received_timestamp, "source": source, "schema_version": schema_version, "sequence": sequence,
+    }
+    encoded = json.dumps(identity, separators=(",", ":"), sort_keys=True).encode()
+    # Anonymous events with identical captured fields are indistinguishable and coalesce. SHA-256
+    # collision risk is negligible but not mathematically zero; a provider event ID remains preferred.
+    return hashlib.sha256(encoded).hexdigest()

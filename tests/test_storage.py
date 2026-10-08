@@ -1,5 +1,5 @@
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, getcontext
 
 import pytest
 
@@ -60,14 +60,14 @@ def run(now: datetime):
     )
 
 
-def test_open_migrates_version_one_and_reopens_existing_database(tmp_path, now):
+def test_open_migrates_current_schema_and_reopens_existing_database(tmp_path, now):
     path = tmp_path / "paper.sqlite3"
     first = Database.open(path)
-    assert first.schema_version == 1
+    assert first.schema_version == 2
     first.close()
 
     reopened = Database.open(path)
-    assert reopened.schema_version == 1
+    assert reopened.schema_version == 2
     assert "raw_events" in reopened.table_names()
     reopened.close()
 
@@ -81,6 +81,15 @@ def test_event_append_is_idempotent_and_retains_original_timestamps(database, no
 
     stored = list(events.iter_range(now - timedelta(minutes=1), now + timedelta(minutes=1)))
     assert stored == [source_event]
+
+
+def test_event_without_provider_id_is_idempotent_by_stable_event_content(database, now):
+    events = EventRepository(database)
+    source_event = event("temporary", now - timedelta(seconds=5), now, 7).model_copy(update={"event_id": None})
+
+    assert events.append(source_event) is True
+    assert events.append(source_event) is False
+    assert list(events.iter_range(now - timedelta(minutes=1), now + timedelta(minutes=1))) == [source_event]
 
 
 def test_event_replay_orders_provider_time_then_sequence_then_receive_time(database, now):
@@ -105,6 +114,20 @@ def test_fill_record_is_idempotent_and_preserves_decimal_text(database, now):
     assert loaded.fills == [fill(now)]
     assert loaded.positions[0].quantity == Decimal("2")
     assert loaded.positions[0].cost_basis == Decimal("0.1234567891234567895")
+
+
+def test_position_cost_basis_uses_storage_decimal_policy_not_caller_context(database, now):
+    ledger = LedgerRepository(database)
+    ledger.record_run(run(now))
+    ledger.record_intent("run-1", intent(now))
+    original_precision = getcontext().prec
+    try:
+        getcontext().prec = 6
+        ledger.record_fill("run-1", fill(now))
+    finally:
+        getcontext().prec = original_precision
+
+    assert ledger.load_run("run-1").positions[0].cost_basis == Decimal("0.1234567891234567895")
 
 
 def test_failed_fill_rolls_back_fill_and_position(database, now):
@@ -133,7 +156,7 @@ def test_checkpoint_backup_and_recovery_preserve_committed_ledger(tmp_path, now)
     database.close()
 
     recovered = Database.open(backup)
-    assert recovered.schema_version == 1
+    assert recovered.schema_version == 2
     assert LedgerRepository(recovered).load_run("run-1").fills == [fill(now)]
     recovered.close()
 

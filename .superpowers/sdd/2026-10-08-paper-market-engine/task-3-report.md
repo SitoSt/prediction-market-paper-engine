@@ -10,8 +10,8 @@
 
 ## Verification
 
-- `python3 -m pytest -q tests/test_storage.py` — 7 passed.
-- `python3 -m pytest -q` — 49 passed.
+- `python3 -m pytest -q tests/test_storage.py` — 9 passed.
+- `python3 -m pytest -q` — 51 passed.
 - `git diff --check` — no whitespace errors.
 
 ## Self-review
@@ -23,3 +23,8 @@
 
 - The v1 repositories intentionally have no venue calls or live-execution behavior.
 - Future schema revisions should add a new numbered migration rather than modifying the v1 schema.
+
+## Round 1 corrections
+
+- Added schema migration 2 with a unique `dedupe_key` for every raw event. Events carrying a provider ID deduplicate by source and ID; events without one use a SHA-256 digest of the captured envelope and payload. Two genuinely separate anonymous events with identical captured fields cannot be distinguished and therefore coalesce. SHA-256 collisions are theoretically possible but negligible; providers should supply an event ID whenever possible.
+- Position arithmetic now uses an explicit 50-digit, `ROUND_HALF_EVEN` Decimal context, so cost basis and realized PnL do not inherit a caller's mutable Decimal precision or rounding mode.
