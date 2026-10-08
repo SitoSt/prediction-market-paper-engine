@@ -1,0 +1,23 @@
+[app]
+mode = "paper"
+assets = ["BTC", "ETH", "SOL", "XRP", "DOGE", "HYPE", "BNB"]
+latency_ms = 500
+
+[storage]
+data_dir = "data"
+
+[feed]
+feed = { timeout_seconds = 10, reconnect_initial_seconds = 1, reconnect_max_seconds = 30 }
+
+[reference_feed]
+reference_feed = { timeout_seconds = 10, reconnect_initial_seconds = 1, reconnect_max_seconds = 30 }
+
+[paper]
+paper_bankrolls_eur = [50, 100]
+
+[strategy]
+# Experimental placeholders only. No strategy is proven profitable.
+strategy = { complete_set_enabled = true, momentum_enabled = true, momentum_window_seconds = 60, momentum_threshold_bps = 25, minimum_net_edge = 0.02 }
+
+[risk]
+risk = { max_order_eur = 10, max_market_exposure_eur = 20, max_daily_loss_eur = 5, max_data_age_seconds = 5 }
