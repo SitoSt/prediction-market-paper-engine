@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 _V1_SCHEMA = """
@@ -185,6 +185,9 @@ class Database:
             current = 2
         if current == 2:
             self._migrate_v3()
+            current = 3
+        if current == 3:
+            self._migrate_v4()
 
     def _migrate_v2(self) -> None:
         """Give every historical raw event the same identity used by new appends."""
@@ -242,6 +245,85 @@ class Database:
         except BaseException:
             self.connection.execute("ROLLBACK")
             raise
+
+    def _migrate_v4(self) -> None:
+        """Scope opportunity, intent, and fill identity to the run.
+
+        Deterministic strategy ids intentionally repeat across runs (identical
+        inputs must produce identical outputs for replay), so global primary
+        keys silently dropped a second run's rows through the ON CONFLICT
+        guards. Uniqueness becomes ``(run_id, id)``; the fills FK follows the
+        intents table into the composite key. Table rebuild is required
+        because SQLite cannot alter a primary key in place.
+        """
+        # SQLite's documented rebuild recipe: disable FK enforcement for the
+        # schema swap (PRAGMA is a no-op inside a transaction) so the legacy
+        # parent/child drops cannot queue deferred violations; the copied data
+        # keeps every (run_id, id) relationship consistent by construction.
+        self.connection.execute("PRAGMA foreign_keys = OFF")
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.connection.execute(
+                """CREATE TABLE intents_v4 (
+                    intent_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL REFERENCES runs(run_id),
+                    market_id TEXT NOT NULL,
+                    token_id TEXT NOT NULL,
+                    decision_at TEXT NOT NULL,
+                    intent_json TEXT NOT NULL,
+                    PRIMARY KEY(run_id, intent_id)
+                )"""
+            )
+            self.connection.execute("INSERT INTO intents_v4 SELECT * FROM intents")
+            self.connection.execute("DROP TABLE intents")
+            self.connection.execute("ALTER TABLE intents_v4 RENAME TO intents")
+            self.connection.execute("CREATE INDEX intents_run_time_idx ON intents(run_id, decision_at)")
+            self.connection.execute("CREATE INDEX intents_market_time_idx ON intents(market_id, decision_at)")
+            self.connection.execute(
+                """CREATE TABLE fills_v4 (
+                    fill_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL REFERENCES runs(run_id),
+                    intent_id TEXT NOT NULL,
+                    market_id TEXT NOT NULL,
+                    token_id TEXT NOT NULL,
+                    filled_at TEXT NOT NULL,
+                    quantity TEXT NOT NULL,
+                    price TEXT NOT NULL,
+                    fee TEXT NOT NULL,
+                    fill_json TEXT NOT NULL,
+                    PRIMARY KEY(run_id, fill_id),
+                    FOREIGN KEY(run_id, intent_id) REFERENCES intents(run_id, intent_id)
+                )"""
+            )
+            self.connection.execute("INSERT INTO fills_v4 SELECT * FROM fills")
+            self.connection.execute("DROP TABLE fills")
+            self.connection.execute("ALTER TABLE fills_v4 RENAME TO fills")
+            self.connection.execute("CREATE INDEX fills_run_time_idx ON fills(run_id, filled_at)")
+            self.connection.execute("CREATE INDEX fills_market_time_idx ON fills(market_id, filled_at)")
+            self.connection.execute(
+                """CREATE TABLE opportunities_v4 (
+                    opportunity_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL REFERENCES runs(run_id),
+                    market_id TEXT NOT NULL,
+                    observed_at TEXT NOT NULL,
+                    opportunity_json TEXT NOT NULL,
+                    PRIMARY KEY(run_id, opportunity_id)
+                )"""
+            )
+            self.connection.execute("INSERT INTO opportunities_v4 SELECT * FROM opportunities")
+            self.connection.execute("DROP TABLE opportunities")
+            self.connection.execute("ALTER TABLE opportunities_v4 RENAME TO opportunities")
+            self.connection.execute("CREATE INDEX opportunities_run_time_idx ON opportunities(run_id, observed_at)")
+            self.connection.execute("CREATE INDEX opportunities_market_time_idx ON opportunities(market_id, observed_at)")
+            self.connection.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
+            )
+            self.connection.execute("COMMIT")
+        except BaseException:
+            self.connection.execute("ROLLBACK")
+            raise
+        finally:
+            self.connection.execute("PRAGMA foreign_keys = ON")
 
     @property
     def schema_version(self) -> int:

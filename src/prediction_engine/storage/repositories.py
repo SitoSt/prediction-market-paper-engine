@@ -139,7 +139,7 @@ class OpportunityRepository:
     def record(self, run_id: str, opportunity: Opportunity) -> bool:
         cursor = self.database.connection.execute(
             """INSERT INTO opportunities(opportunity_id, run_id, market_id, observed_at, opportunity_json)
-               VALUES (?, ?, ?, ?, ?) ON CONFLICT(opportunity_id) DO NOTHING""",
+               VALUES (?, ?, ?, ?, ?) ON CONFLICT(run_id, opportunity_id) DO NOTHING""",
             (opportunity.opportunity_id, run_id, opportunity.market_id, _timestamp(opportunity.observed_at), _json(opportunity)),
         )
         return cursor.rowcount == 1
@@ -192,7 +192,7 @@ class LedgerRepository:
     def record_intent(self, run_id: str, intent: OrderIntent) -> bool:
         cursor = self.database.connection.execute(
             """INSERT INTO intents(intent_id, run_id, market_id, token_id, decision_at, intent_json)
-               VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(intent_id) DO NOTHING""",
+               VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(run_id, intent_id) DO NOTHING""",
             (intent.intent_id, run_id, intent.market_id, intent.token_id, _timestamp(intent.decision_at), _json(intent)),
         )
         return cursor.rowcount == 1
@@ -201,17 +201,17 @@ class LedgerRepository:
         connection = self.database.connection
         connection.execute("BEGIN IMMEDIATE")
         try:
-            existing = connection.execute("SELECT 1 FROM fills WHERE fill_id = ?", (fill.fill_id,)).fetchone()
+            existing = connection.execute(
+                "SELECT 1 FROM fills WHERE fill_id = ? AND run_id = ?", (fill.fill_id, run_id)
+            ).fetchone()
             if existing:
                 connection.execute("COMMIT")
                 return False
             intent_row = connection.execute(
-                "SELECT intent_json, run_id FROM intents WHERE intent_id = ?", (fill.intent_id,)
+                "SELECT intent_json FROM intents WHERE intent_id = ? AND run_id = ?", (fill.intent_id, run_id)
             ).fetchone()
             if intent_row is None:
-                raise ValueError(f"unknown intent: {fill.intent_id}")
-            if intent_row["run_id"] != run_id:
-                raise ValueError(f"intent {fill.intent_id} belongs to another run")
+                raise ValueError(f"unknown intent for run {run_id}: {fill.intent_id}")
             intent = OrderIntent.model_validate_json(intent_row["intent_json"])
             if intent.market_id != fill.market_id or intent.token_id != fill.token_id:
                 raise ValueError("fill does not match its intent market and token")

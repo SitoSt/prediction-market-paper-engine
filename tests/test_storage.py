@@ -1,11 +1,12 @@
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, getcontext
 
 import pytest
 
-from prediction_engine.domain import BookDelta, BookSnapshot, Fill, Market, MarketEvent, OrderIntent, StrategyRun
+from prediction_engine.domain import BookDelta, BookSnapshot, Fill, Market, MarketEvent, Opportunity, OrderIntent, StrategyRun
 from prediction_engine.risk import RiskDecision, RiskReason
-from prediction_engine.storage import BookRepository, Database, EventRepository, LedgerRepository, MarketRepository, ReferencePriceRepository, RiskDecisionRepository
+from prediction_engine.storage import BookRepository, Database, EventRepository, LedgerRepository, MarketRepository, OpportunityRepository, ReferencePriceRepository, RiskDecisionRepository
 
 
 @pytest.fixture
@@ -33,9 +34,9 @@ def event(event_id: str, provider_timestamp: datetime, received_timestamp: datet
     )
 
 
-def intent(now: datetime):
+def intent(now: datetime, intent_id: str = "intent-1"):
     return OrderIntent(
-        intent_id="intent-1", market_id="market-1", token_id="yes-token", outcome="Yes", side="buy",
+        intent_id=intent_id, market_id="market-1", token_id="yes-token", outcome="Yes", side="buy",
         quantity="2", limit_price="0.5", decision_at=now, expires_at=now + timedelta(seconds=30),
     )
 
@@ -54,21 +55,29 @@ def fill(now: datetime, fill_id: str = "fill-1"):
     )
 
 
-def run(now: datetime):
+def run(now: datetime, run_id: str = "run-1"):
     return StrategyRun(
-        run_id="run-1", strategy="complete-set", strategy_version="1", started_at=now,
+        run_id=run_id, strategy="complete-set", strategy_version="1", started_at=now,
         bankroll="50", status="running",
+    )
+
+
+def opportunity(now: datetime):
+    return Opportunity(
+        opportunity_id="complete-set-abc123", market_id="market-1", strategy="complete_set",
+        observed_at=now, gross_edge="1", net_edge="0.9", size="2", causal_event_id="event-1",
+        costs={"fees": "0.1"},
     )
 
 
 def test_open_migrates_current_schema_and_reopens_existing_database(tmp_path, now):
     path = tmp_path / "paper.sqlite3"
     first = Database.open(path)
-    assert first.schema_version == 3
+    assert first.schema_version == 4
     first.close()
 
     reopened = Database.open(path)
-    assert reopened.schema_version == 3
+    assert reopened.schema_version == 4
     assert "raw_events" in reopened.table_names()
     assert "risk_decisions" in reopened.table_names()
     reopened.close()
@@ -168,7 +177,7 @@ def test_checkpoint_backup_and_recovery_preserve_committed_ledger(tmp_path, now)
     database.close()
 
     recovered = Database.open(backup)
-    assert recovered.schema_version == 3
+    assert recovered.schema_version == 4
     assert LedgerRepository(recovered).load_run("run-1").fills == [fill(now)]
     recovered.close()
 
@@ -194,14 +203,15 @@ def test_v2_schema_is_migrated_to_v3_with_risk_decisions(tmp_path):
     path = tmp_path / "paper.sqlite3"
     database = Database.open(path)
     database.connection.execute("DROP TABLE risk_decisions")
-    database.connection.execute("DELETE FROM schema_migrations WHERE version = 3")
+    database.connection.execute("DELETE FROM schema_migrations WHERE version >= 3")
     database.close()
 
     reopened = Database.open(path)
-    assert reopened.schema_version == 3
+    # The v3 step runs (risk_decisions returns) and the chain continues to the current version.
+    assert reopened.schema_version == 4
     assert "risk_decisions" in reopened.table_names()
     versions = [row[0] for row in reopened.connection.execute("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2, 3]
+    assert versions == [1, 2, 3, 4]
     reopened.close()
 
 
@@ -225,3 +235,161 @@ def test_risk_decisions_round_trip_with_stable_reason_codes(database, now):
     assert row["allowed"] == 0
     assert row["reason_code"] == "unknown_fee"
     assert database.connection.execute("SELECT COUNT(*) FROM intents").fetchone()[0] == 0
+
+
+def test_deterministic_ids_are_run_scoped_for_opportunities_and_intents(database, now):
+    ledger = LedgerRepository(database)
+    ledger.record_run(run(now, "run-A"))
+    ledger.record_run(run(now, "run-B"))
+    opportunities = OpportunityRepository(database)
+    shared_opportunity = opportunity(now)
+    shared_intent = intent(now)
+
+    assert opportunities.record("run-A", shared_opportunity) is True
+    assert opportunities.record("run-B", shared_opportunity) is True
+    assert ledger.record_intent("run-A", shared_intent) is True
+    assert ledger.record_intent("run-B", shared_intent) is True
+
+    assert ledger.load_run("run-A").intents == [shared_intent]
+    assert ledger.load_run("run-B").intents == [shared_intent]
+    for run_id in ("run-A", "run-B"):
+        stored = database.connection.execute(
+            "SELECT opportunity_json FROM opportunities WHERE run_id = ?", (run_id,)
+        ).fetchall()
+        assert [Opportunity.model_validate_json(row["opportunity_json"]) for row in stored] == [shared_opportunity]
+
+
+def test_duplicate_records_within_the_same_run_stay_idempotent(database, now):
+    ledger = LedgerRepository(database)
+    ledger.record_run(run(now))
+    opportunities = OpportunityRepository(database)
+
+    assert opportunities.record("run-1", opportunity(now)) is True
+    assert opportunities.record("run-1", opportunity(now)) is False
+    assert ledger.record_intent("run-1", intent(now)) is True
+    assert ledger.record_intent("run-1", intent(now)) is False
+
+    assert database.connection.execute("SELECT COUNT(*) FROM opportunities").fetchone()[0] == 1
+    assert database.connection.execute("SELECT COUNT(*) FROM intents").fetchone()[0] == 1
+
+
+def test_cross_run_fill_attaches_to_its_own_run_intent(database, now):
+    ledger = LedgerRepository(database)
+    ledger.record_run(run(now, "run-A"))
+    ledger.record_run(run(now, "run-B"))
+    ledger.record_intent("run-A", intent(now))
+    ledger.record_intent("run-B", intent(now))
+
+    assert ledger.record_fill("run-A", fill(now)) is True
+    assert ledger.record_fill("run-B", fill(now)) is True
+    assert ledger.record_fill("run-A", fill(now)) is False
+    assert ledger.record_fill("run-B", fill(now)) is False
+
+    for run_id in ("run-A", "run-B"):
+        loaded = ledger.load_run(run_id)
+        assert [item.intent_id for item in loaded.fills] == ["intent-1"]
+        assert loaded.positions[0].quantity == Decimal(2)
+
+
+def test_fill_for_an_intent_unknown_to_the_run_still_fails_loudly(database, now):
+    ledger = LedgerRepository(database)
+    ledger.record_run(run(now, "run-A"))
+    ledger.record_intent("run-A", intent(now))
+
+    with pytest.raises(ValueError, match="unknown intent for run run-B: intent-1"):
+        ledger.record_fill("run-B", fill(now))
+
+
+def test_v3_schema_is_migrated_to_v4_with_run_scoped_primary_keys(tmp_path):
+    path = tmp_path / "paper.sqlite3"
+    database = Database.open(path)
+    assert database.schema_version == 4
+    connection = database.connection
+    connection.execute("PRAGMA foreign_keys = OFF")
+    connection.executescript(
+        """
+        DROP TABLE fills;
+        DROP TABLE intents;
+        DROP TABLE opportunities;
+        CREATE TABLE opportunities (
+            opportunity_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            market_id TEXT NOT NULL,
+            observed_at TEXT NOT NULL,
+            opportunity_json TEXT NOT NULL
+        );
+        CREATE INDEX opportunities_run_time_idx ON opportunities(run_id, observed_at);
+        CREATE INDEX opportunities_market_time_idx ON opportunities(market_id, observed_at);
+        CREATE TABLE intents (
+            intent_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            market_id TEXT NOT NULL,
+            token_id TEXT NOT NULL,
+            decision_at TEXT NOT NULL,
+            intent_json TEXT NOT NULL
+        );
+        CREATE INDEX intents_run_time_idx ON intents(run_id, decision_at);
+        CREATE INDEX intents_market_time_idx ON intents(market_id, decision_at);
+        CREATE TABLE fills (
+            fill_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            intent_id TEXT NOT NULL REFERENCES intents(intent_id),
+            market_id TEXT NOT NULL,
+            token_id TEXT NOT NULL,
+            filled_at TEXT NOT NULL,
+            quantity TEXT NOT NULL,
+            price TEXT NOT NULL,
+            fee TEXT NOT NULL,
+            fill_json TEXT NOT NULL
+        );
+        CREATE INDEX fills_run_time_idx ON fills(run_id, filled_at);
+        CREATE INDEX fills_market_time_idx ON fills(market_id, filled_at);
+        INSERT INTO runs VALUES ('run-legacy', 's', '1', '2026-10-08T12:00:00+00:00', NULL, '50', 'running', '{}', NULL, '2026-10-08T12:00:00+00:00');
+        INSERT INTO opportunities VALUES ('opp-1', 'run-legacy', 'market-1', '2026-10-08T12:00:00+00:00', '{"opp": 1}');
+        INSERT INTO intents VALUES ('intent-1', 'run-legacy', 'market-1', 'yes-token', '2026-10-08T12:00:00+00:00', '{"intent": 1}');
+        INSERT INTO fills VALUES ('fill-1', 'run-legacy', 'intent-1', 'market-1', 'yes-token', '2026-10-08T12:00:00+00:00', '2', '0.5', '0', '{"fill": 1}');
+        DELETE FROM schema_migrations WHERE version = 4;
+        """
+    )
+    connection.execute("PRAGMA foreign_keys = ON")
+    database.close()
+
+    reopened = Database.open(path)
+    assert reopened.schema_version == 4
+    versions = [row[0] for row in reopened.connection.execute("SELECT version FROM schema_migrations ORDER BY version")]
+    assert versions == [1, 2, 3, 4]
+    assert reopened.connection.execute("SELECT COUNT(*) FROM opportunities").fetchone()[0] == 1
+    assert reopened.connection.execute("SELECT COUNT(*) FROM intents").fetchone()[0] == 1
+    assert reopened.connection.execute("SELECT COUNT(*) FROM fills").fetchone()[0] == 1
+
+    reopened.connection.execute(
+        "INSERT INTO runs VALUES ('run-2', 's', '1', '2026-10-08T12:00:00+00:00', NULL, '50', 'running', '{}', NULL, '2026-10-08T12:00:00+00:00')"
+    )
+    reopened.connection.execute(
+        "INSERT INTO opportunities VALUES ('opp-1', 'run-2', 'market-1', '2026-10-08T12:00:00+00:00', '{}')"
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint failed"):
+        reopened.connection.execute(
+            "INSERT INTO opportunities VALUES ('opp-1', 'run-2', 'market-1', '2026-10-08T12:00:00+00:00', '{}')"
+        )
+    reopened.close()
+
+
+def test_replay_round_trip_stores_the_same_outputs_under_a_second_run(database, now):
+    ledger = LedgerRepository(database)
+    opportunities = OpportunityRepository(database)
+    ledger.record_run(run(now, "run-A"))
+    ledger.record_run(run(now, "run-B"))
+    replayed_opportunity = opportunity(now)
+    replayed_intent = intent(now)
+
+    for run_id in ("run-A", "run-B"):
+        assert opportunities.record(run_id, replayed_opportunity) is True
+        assert ledger.record_intent(run_id, replayed_intent) is True
+        assert ledger.record_fill(run_id, fill(now)) is True
+
+    loaded_b = ledger.load_run("run-B")
+    assert loaded_b.intents == [replayed_intent]
+    assert loaded_b.fills == [fill(now)]
+    assert loaded_b.positions[0].quantity == Decimal(2)
+    assert loaded_b.positions[0].cost_basis == Decimal("0.1234567891234567895")
