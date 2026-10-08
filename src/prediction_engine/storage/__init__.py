@@ -9,6 +9,7 @@ from .repositories import (
     MarketRepository,
     OpportunityRepository,
     ReferencePriceRepository,
+    RiskDecisionRepository,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "MarketRepository",
     "OpportunityRepository",
     "ReferencePriceRepository",
+    "RiskDecisionRepository",
 ]

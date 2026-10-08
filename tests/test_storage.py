@@ -4,7 +4,8 @@ from decimal import Decimal, getcontext
 import pytest
 
 from prediction_engine.domain import BookDelta, BookSnapshot, Fill, Market, MarketEvent, OrderIntent, StrategyRun
-from prediction_engine.storage import BookRepository, Database, EventRepository, LedgerRepository, MarketRepository, ReferencePriceRepository
+from prediction_engine.risk import RiskDecision, RiskReason
+from prediction_engine.storage import BookRepository, Database, EventRepository, LedgerRepository, MarketRepository, ReferencePriceRepository, RiskDecisionRepository
 
 
 @pytest.fixture
@@ -63,12 +64,13 @@ def run(now: datetime):
 def test_open_migrates_current_schema_and_reopens_existing_database(tmp_path, now):
     path = tmp_path / "paper.sqlite3"
     first = Database.open(path)
-    assert first.schema_version == 2
+    assert first.schema_version == 3
     first.close()
 
     reopened = Database.open(path)
-    assert reopened.schema_version == 2
+    assert reopened.schema_version == 3
     assert "raw_events" in reopened.table_names()
+    assert "risk_decisions" in reopened.table_names()
     reopened.close()
 
 
@@ -166,7 +168,7 @@ def test_checkpoint_backup_and_recovery_preserve_committed_ledger(tmp_path, now)
     database.close()
 
     recovered = Database.open(backup)
-    assert recovered.schema_version == 2
+    assert recovered.schema_version == 3
     assert LedgerRepository(recovered).load_run("run-1").fills == [fill(now)]
     recovered.close()
 
@@ -186,3 +188,40 @@ def test_market_book_and_reference_projections_store_decimal_as_text(database, n
     assert database.connection.execute("SELECT typeof(price) FROM reference_prices").fetchone()[0] == "text"
     assert database.connection.execute("SELECT COUNT(*) FROM book_snapshots").fetchone()[0] == 1
     assert database.connection.execute("SELECT COUNT(*) FROM book_deltas").fetchone()[0] == 1
+
+
+def test_v2_schema_is_migrated_to_v3_with_risk_decisions(tmp_path):
+    path = tmp_path / "paper.sqlite3"
+    database = Database.open(path)
+    database.connection.execute("DROP TABLE risk_decisions")
+    database.connection.execute("DELETE FROM schema_migrations WHERE version = 3")
+    database.close()
+
+    reopened = Database.open(path)
+    assert reopened.schema_version == 3
+    assert "risk_decisions" in reopened.table_names()
+    versions = [row[0] for row in reopened.connection.execute("SELECT version FROM schema_migrations ORDER BY version")]
+    assert versions == [1, 2, 3]
+    reopened.close()
+
+
+def test_risk_decisions_round_trip_with_stable_reason_codes(database, now):
+    ledger = LedgerRepository(database)
+    ledger.record_run(run(now))
+    decisions = RiskDecisionRepository(database)
+
+    allowed = RiskDecision(intent_id="intent-1", market_id="market-1", allowed=True, evaluated_at=now)
+    rejected = RiskDecision(
+        intent_id="intent-2", market_id="market-1", allowed=False, reason=RiskReason.UNKNOWN_FEE,
+        detail="provider fee metadata is absent", evaluated_at=now + timedelta(seconds=1),
+    )
+    assert decisions.record("run-1", allowed) is True
+    assert decisions.record("run-1", rejected) is True
+    assert decisions.list_decisions("run-1") == [allowed, rejected]
+
+    row = database.connection.execute(
+        "SELECT allowed, reason_code, intent_id FROM risk_decisions WHERE intent_id = ?", ("intent-2",)
+    ).fetchone()
+    assert row["allowed"] == 0
+    assert row["reason_code"] == "unknown_fee"
+    assert database.connection.execute("SELECT COUNT(*) FROM intents").fetchone()[0] == 0

@@ -9,6 +9,7 @@ from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 from typing import Any, Iterator
 
 from prediction_engine.domain import BookDelta, BookSnapshot, Fill, Market, MarketEvent, Opportunity, OrderIntent, Position, StrategyRun
+from prediction_engine.risk import RiskDecision
 
 from .database import Database, event_dedupe_key
 
@@ -142,6 +143,35 @@ class OpportunityRepository:
             (opportunity.opportunity_id, run_id, opportunity.market_id, _timestamp(opportunity.observed_at), _json(opportunity)),
         )
         return cursor.rowcount == 1
+
+
+class RiskDecisionRepository:
+    """Persists every risk decision so reports can count rejections by reason.
+
+    Allowed and rejected decisions are stored alike with stable reason codes; a
+    rejected intent never enters the ``intents`` table, so the ledger keeps
+    only executed intents.
+    """
+
+    def __init__(self, database: Database):
+        self.database = database
+
+    def record(self, run_id: str, decision: RiskDecision) -> bool:
+        cursor = self.database.connection.execute(
+            """INSERT INTO risk_decisions(run_id, intent_id, market_id, allowed, reason_code,
+               tripped_by, evaluated_at, detail, decision_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (run_id, decision.intent_id, decision.market_id, 1 if decision.allowed else 0,
+             decision.reason.value if decision.reason else None,
+             decision.tripped_by.value if decision.tripped_by else None,
+             _timestamp(decision.evaluated_at), decision.detail, _json(decision)),
+        )
+        return cursor.rowcount == 1
+
+    def list_decisions(self, run_id: str) -> list[RiskDecision]:
+        rows = self.database.connection.execute(
+            "SELECT decision_json FROM risk_decisions WHERE run_id = ? ORDER BY evaluated_at, decision_id", (run_id,)
+        )
+        return [RiskDecision.model_validate_json(row["decision_json"]) for row in rows]
 
 
 class LedgerRepository:

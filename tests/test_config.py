@@ -28,6 +28,32 @@ def test_checked_in_example_config_loads():
     assert config.risk.max_order_eur == 10
 
 
+def test_risk_limits_cover_every_configurable_gate():
+    risk = AppConfig().risk
+    assert risk.max_order_eur == 10
+    assert risk.max_market_exposure_eur == 20
+    assert risk.max_aggregate_exposure_eur == 40
+    assert risk.max_daily_loss_eur == 5
+    assert risk.max_drawdown_eur == 10
+    assert risk.max_data_age_seconds == 5
+    assert risk.minimum_net_edge == 0.02
+    assert risk.max_spread == 0.05
+    assert risk.max_slippage == 0.02
+
+
+def test_risk_toml_accepts_new_limits_and_rejects_unknown_keys(tmp_path: Path):
+    config_file = tmp_path / "risk.toml"
+    config_file.write_text("[risk]\nmax_drawdown_eur = 7.5\nmax_spread = 0.03\n")
+    config = load_config(config_file)
+    assert config.risk.max_drawdown_eur == 7.5
+    assert config.risk.max_spread == 0.03
+
+    bad = tmp_path / "bad-risk.toml"
+    bad.write_text("[risk]\nmax_order_euros = 10\n")
+    with pytest.raises(ValueError, match="unknown key"):
+        load_config(bad)
+
+
 @pytest.mark.parametrize("value", ["live", "LIVE", "production"])
 def test_unknown_execution_modes_are_rejected(value):
     with pytest.raises(ValidationError):

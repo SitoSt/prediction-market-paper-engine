@@ -35,8 +35,13 @@ class StrategySettings(StrictModel):
 class RiskLimits(StrictModel):
     max_order_eur: float = Field(default=10, gt=0)
     max_market_exposure_eur: float = Field(default=20, gt=0)
+    max_aggregate_exposure_eur: float = Field(default=40, gt=0)
     max_daily_loss_eur: float = Field(default=5, gt=0)
+    max_drawdown_eur: float = Field(default=10, gt=0)
     max_data_age_seconds: float = Field(default=5, gt=0)
+    minimum_net_edge: float = Field(default=0.02, ge=0)
+    max_spread: float = Field(default=0.05, ge=0)
+    max_slippage: float = Field(default=0.02, ge=0)
 
 
 class AppConfig(StrictModel):
@@ -88,7 +93,7 @@ def load_config(path: Path | None) -> AppConfig:
         "reference_feed": {"timeout_seconds", "reconnect_initial_seconds", "reconnect_max_seconds", "api_key", "api_secret", "api_passphrase"},
         "strategy": {"complete_set_enabled", "momentum_enabled", "momentum_window_seconds", "momentum_threshold_bps", "minimum_net_edge"},
         "paper": {"paper_bankrolls_eur"},
-        "risk": {"max_order_eur", "max_market_exposure_eur", "max_daily_loss_eur", "max_data_age_seconds"},
+        "risk": {"max_order_eur", "max_market_exposure_eur", "max_aggregate_exposure_eur", "max_daily_loss_eur", "max_drawdown_eur", "max_data_age_seconds", "minimum_net_edge", "max_spread", "max_slippage"},
     }
     flattened: dict = {}
     for key, value in raw.items():

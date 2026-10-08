@@ -88,6 +88,20 @@ La revisión independiente encontró tres fallos que deben corregirse antes de d
 
 La corrección se pidió al subagente `implement_task_4`, que fue interrumpido antes de cambiar archivos. Su prompt de corrección está registrado en el ledger.
 
+### Tarea 6 — risk engine e intent gate
+
+Cada comportamiento se hizo con TDD (test en rojo primero). Suite completa 262 tests verdes; ruff sin avisos nuevos.
+
+- `prediction_engine.risk`: `RiskEngine.evaluate(intent, market, book, portfolio, now) -> RiskDecision`, pura y determinista: recibe `now`, nunca llama al reloj; mismo input produce misma decisión. Los límites de configuración se convierten con `Decimal(str(valor))`, sin aritmética flotante para dinero.
+- Orden de comprobación (gana el primer fallo): kill switch → pérdida diaria → drawdown → reglas/payout inválidos → mercado no abierto → fee desconocida (`UnknownFee`) → feed desconectado → libro no sincronizado → feed stale (edad de recepción) → dato obsoleto (edad proveedor) → referencia requerida obsoleta → conversión de bankroll inválida → latencia → edge neto insuficiente → límite por orden → exposición por mercado → exposición agregada → spread → liquidez → slippage.
+- Semántica de límites: tamaño, edge, spread, slippage, latencia y data-age permiten el valor exactamente en el límite y rechazan solo al superarlo; pérdida diaria y drawdown disparan el circuito en `>=`. Kill switch: el primer `trip(reason)` gana y solo se limpia construyendo un motor nuevo para otra run; no hay des-trip a mitad de run. `trip` también lo abren el circuito por pérdida diaria o drawdown.
+- `RiskReason` son códigos estables (`str, Enum`, 20 valores) que se persisten verbatim en `reason_code` para reportes: `daily_loss_exceeded`, `drawdown_exceeded`, `kill_switch_tripped`, `market_rules_invalid`, `market_not_open`, `unknown_fee`, `feed_disconnected`, `feed_unsynced`, `feed_stale`, `data_age_exceeded`, `reference_stale`, `invalid_bankroll_conversion`, `excessive_latency`, `insufficient_edge`, `per_order_limit_exceeded`, `per_market_limit_exceeded`, `aggregate_limit_exceeded`, `excessive_spread`, `insufficient_liquidity`, `excessive_slippage`.
+- El edge proviene de `intent.risk_constraints["net_edge"]` (ausente o no finito → `insufficient_edge`). La referencia se exige con `risk_constraints["requires_reference"] is True` y se alimenta con `engine.observe_reference(ReferencePrice)` (por `market.asset`); los intents que no la exigen operan sin dato de referencia.
+- Persistencia: migración de esquema **v3** con tabla `risk_decisions` (run_id, intent_id, market_id, allowed, reason_code, tripped_by, evaluated_at, detail, decision_json), índices por run+evaluated_at, reason_code e intent_id. Se eligió una tabla dedicada a decisiones en vez de reusar `intents`/`metrics` porque una intención rechazada no debe contaminar el ledger, y las decisiones son registro de auditoría que el rejugado de `intents` no debe reproducir. `RiskDecisionRepository.record` es un INSERT simple (no idempotente) y `list_decisions` devuelve decisiones fiables con códigos estable; el motivo del rechazo queda fuera del ledger.
+- Referencia implementada con tres chequeos en secuencia para stale/no-sincronizado y feed, reglas inválidas/mercado no abierto y fee desconocida como parte de `evaluate` (no solo de discovery), tal y como pedía el handoff. Límites de riesgo nuevos en config: `max_aggregate_exposure_eur`, `max_drawdown_eur`, `minimum_net_edge`, `max_spread`, `max_slippage`.
+
+
+
 ## Fuentes y hechos de API actuales ya confirmados
 
 Documentación oficial consultada el 8 de octubre de 2026:

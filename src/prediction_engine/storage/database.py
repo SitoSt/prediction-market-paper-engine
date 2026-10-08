@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 _V1_SCHEMA = """
@@ -182,6 +182,9 @@ class Database:
             raise RuntimeError("database has an incomplete migration history")
         if current == 1:
             self._migrate_v2()
+            current = 2
+        if current == 2:
+            self._migrate_v3()
 
     def _migrate_v2(self) -> None:
         """Give every historical raw event the same identity used by new appends."""
@@ -205,6 +208,35 @@ class Database:
             self.connection.execute("CREATE UNIQUE INDEX raw_events_dedupe_key_idx ON raw_events(dedupe_key)")
             self.connection.execute(
                 "INSERT INTO schema_migrations(version, applied_at) VALUES (2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
+            )
+            self.connection.execute("COMMIT")
+        except BaseException:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def _migrate_v3(self) -> None:
+        """Persist every risk decision so reports can count rejections by reason."""
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.connection.execute(
+                """CREATE TABLE risk_decisions (
+                    decision_id INTEGER PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES runs(run_id),
+                    intent_id TEXT NOT NULL,
+                    market_id TEXT NOT NULL,
+                    allowed INTEGER NOT NULL,
+                    reason_code TEXT,
+                    tripped_by TEXT,
+                    evaluated_at TEXT NOT NULL,
+                    detail TEXT,
+                    decision_json TEXT NOT NULL
+                )"""
+            )
+            self.connection.execute("CREATE INDEX risk_decisions_run_time_idx ON risk_decisions(run_id, evaluated_at)")
+            self.connection.execute("CREATE INDEX risk_decisions_reason_idx ON risk_decisions(reason_code)")
+            self.connection.execute("CREATE INDEX risk_decisions_intent_idx ON risk_decisions(intent_id)")
+            self.connection.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
             )
             self.connection.execute("COMMIT")
         except BaseException:
