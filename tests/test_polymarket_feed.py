@@ -1,3 +1,4 @@
+import base64
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -64,6 +65,21 @@ def fixture(name):
     return json.loads((FIXTURES / name).read_text())
 
 
+def fee_market_page(fee_field=None, fee_value=None):
+    market = {
+        "id": "btc-5m-1",
+        "question": "Bitcoin Up or Down - 5 minutes",
+        "slug": "bitcoin-up-or-down-5m",
+        "outcomes": "[\"Up\", \"Down\"]",
+        "clobTokenIds": "[\"yes-token\", \"no-token\"]",
+        "tickSize": "0.01",
+        "minimumOrderSize": "1",
+    }
+    if fee_field is not None:
+        market[fee_field] = fee_value
+    return {"markets": [market], "next_cursor": None}
+
+
 @pytest.mark.asyncio
 async def test_discovery_pages_keyset_and_returns_only_requested_five_minute_market():
     http = FixtureHttp([fixture("markets_page.json"), fixture("markets_page_two.json")])
@@ -93,6 +109,33 @@ def test_fee_adapter_keeps_versioned_fee_metadata():
     market = Market(market_id="m", token_ids=["up", "down"], outcomes=["Up", "Down"], title="BTC", rules="r", resolution_source="s", tick_size="0.01", minimum_size="1", status="open", fee_schedule=FeeSchedule(rate="0.002", formula="taker fee rate * price * size", metadata={"version": "provider:20"}))
 
     assert FeeAdapter().schedule(market) == market.fee_schedule
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fee_field", "fee_value"),
+    [("feeRateBps", 0), ("feeRateBps", "0"), ("fee_rate_bps", 0), ("fee_rate_bps", "0")],
+)
+async def test_discovery_keeps_an_explicit_zero_fee_as_a_known_schedule(fee_field, fee_value):
+    http = FixtureHttp([fee_market_page(fee_field, fee_value)])
+    discovery = MarketDiscovery(http)
+
+    markets = [market async for market in discovery.list_active_assets(["BTC"])]
+
+    assert len(markets) == 1
+    assert markets[0].fee_schedule == FeeSchedule(rate="0", formula="taker fee rate * price * size", metadata={"version": f"provider:{fee_value}"})
+    assert FeeAdapter().schedule(markets[0]) == markets[0].fee_schedule
+
+
+@pytest.mark.asyncio
+async def test_discovery_keeps_unknown_fee_when_provider_omits_the_fee_field():
+    http = FixtureHttp([fee_market_page()])
+    discovery = MarketDiscovery(http)
+
+    markets = [market async for market in discovery.list_active_assets(["BTC"])]
+
+    assert markets[0].fee_schedule is None
+    assert FeeAdapter().schedule(markets[0]) == UnknownFee(reason="provider fee metadata is absent")
 
 
 def test_normalizer_handles_documented_market_messages_and_preserves_raw_payload():
@@ -132,6 +175,36 @@ def test_normalizer_marks_unknown_and_malformed_messages_without_losing_input():
     assert malformed.raw_payload == {"raw": "not-json"}
 
 
+@pytest.mark.parametrize("event_type", ["book", "price_change", "last_trade_price", "tick_size_change", "new_market", "market_resolved"])
+def test_normalizer_marks_known_messages_without_required_fields_as_malformed(event_type):
+    received = datetime(2026, 10, 8, tzinfo=UTC)
+
+    event = normalize_market_message({"event_type": event_type}, received, 1)
+
+    assert event.event_type == "malformed"
+    assert event.raw_payload == {"event_type": event_type}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"event_type": "book", "asset_id": "yes-token", "bids": "not-a-list", "asks": []},
+        {"event_type": "book", "asset_id": "yes-token", "bids": [{"price": "0.48"}], "asks": []},
+        {"event_type": "price_change", "price_changes": {"asset_id": "yes-token"}},
+        {"event_type": "price_change", "price_changes": [{"asset_id": "yes-token", "price": "0.49"}]},
+        {"event_type": "new_market", "id": "btc-5m-2", "assets_ids": "yes-token"},
+    ],
+    ids=["book-bids-not-list", "book-level-missing-size", "price-changes-not-list", "price-change-entry-missing-fields", "new-market-assets-not-list"],
+)
+def test_normalizer_marks_known_messages_with_invalid_field_types_as_malformed(payload):
+    received = datetime(2026, 10, 8, tzinfo=UTC)
+
+    event = normalize_market_message(payload, received, 1)
+
+    assert event.event_type == "malformed"
+    assert event.raw_payload == payload
+
+
 @pytest.mark.asyncio
 async def test_feed_resubscribes_after_reconnect_and_suppresses_deltas_until_a_new_book_snapshot():
     messages = fixture("market_messages.json")
@@ -148,3 +221,45 @@ async def test_feed_resubscribes_after_reconnect_and_suppresses_deltas_until_a_n
     for connection in (first, second):
         subscription = json.loads(connection.sent[0])
         assert subscription == {"assets_ids": ["yes-token", "no-token"], "type": "market", "custom_feature_enabled": True}
+
+
+@pytest.mark.asyncio
+async def test_feed_does_not_open_the_snapshot_gate_for_a_malformed_book_message():
+    malformed_book = {"event_type": "book", "market": "condition-1", "asset_id": "yes-token", "timestamp": "1782753357257"}
+    delta = fixture("market_messages.json")[1]
+    connection = ScriptedConnection([json.dumps(malformed_book), json.dumps(delta)])
+    websocket = ScriptedWebSocket([connection])
+    market = Market(market_id="m", token_ids=["yes-token", "no-token"], outcomes=["Up", "Down"], title="BTC", rules="r", resolution_source="s", tick_size="0.01", minimum_size="1", status="open")
+    feed = MarketFeed(websocket, reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001)
+
+    events = [event async for event in feed.subscribe([market])]
+
+    assert [event.event_type for event in events] == ["connection_state", "malformed"]
+    assert events[1].raw_payload == malformed_book
+
+
+@pytest.mark.asyncio
+async def test_feed_emits_a_structurally_invalid_price_change_as_malformed_instead_of_a_delta():
+    connection = ScriptedConnection([json.dumps({"event_type": "price_change"})])
+    websocket = ScriptedWebSocket([connection])
+    market = Market(market_id="m", token_ids=["yes-token", "no-token"], outcomes=["Up", "Down"], title="BTC", rules="r", resolution_source="s", tick_size="0.01", minimum_size="1", status="open")
+    feed = MarketFeed(websocket, reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001)
+
+    events = [event async for event in feed.subscribe([market])]
+
+    assert [event.event_type for event in events] == ["connection_state", "malformed"]
+    assert events[1].raw_payload == {"event_type": "price_change"}
+
+
+@pytest.mark.asyncio
+async def test_feed_survives_an_invalid_utf8_binary_frame_and_keeps_processing():
+    invalid_utf8 = b"\xff\xfe not utf8"
+    connection = ScriptedConnection([invalid_utf8, json.dumps(fixture("market_messages.json")[0])])
+    websocket = ScriptedWebSocket([connection])
+    market = Market(market_id="m", token_ids=["yes-token", "no-token"], outcomes=["Up", "Down"], title="BTC", rules="r", resolution_source="s", tick_size="0.01", minimum_size="1", status="open")
+    feed = MarketFeed(websocket, reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001)
+
+    events = [event async for event in feed.subscribe([market])]
+
+    assert [event.event_type for event in events] == ["connection_state", "malformed", "book_snapshot"]
+    assert base64.b64decode(events[1].raw_payload["raw_bytes"]) == invalid_utf8

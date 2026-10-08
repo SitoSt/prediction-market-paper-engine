@@ -7,6 +7,7 @@ authentication, or signing paths.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -118,7 +119,12 @@ class MarketFeed:
                 while True:
                     message = await connection.recv()
                     if isinstance(message, bytes):
-                        message = message.decode()
+                        try:
+                            message = message.decode("utf-8")
+                        except UnicodeDecodeError:
+                            raw_bytes = base64.b64encode(message).decode("ascii")
+                            yield _event("malformed", {"raw_bytes": raw_bytes}, datetime.now(UTC))
+                            continue
                     if message == "PONG":
                         continue
                     received = datetime.now(UTC)
@@ -173,6 +179,8 @@ def normalize_market_message(payload: Any, received: datetime, arrival_counter: 
         "market_resolved": "market_resolved",
         "new_market": "new_market",
     }.get(event_type, "unknown")
+    if normalized_type != "unknown" and not _has_valid_structure(normalized_type, payload):
+        return _event("malformed", dict(payload), received)
     raw = dict(payload)
     if normalized_type in {"book_snapshot", "book_delta"}:
         raw["local_arrival_counter"] = arrival_counter
@@ -290,7 +298,9 @@ def _market_from_provider(raw: dict[str, Any]) -> Market | None:
 
 
 def _fee_schedule(raw: dict[str, Any]) -> FeeSchedule | None:
-    bps = raw.get("feeRateBps") or raw.get("fee_rate_bps")
+    bps = raw.get("feeRateBps")
+    if bps is None:
+        bps = raw.get("fee_rate_bps")
     if bps is None:
         return None
     try:
@@ -298,6 +308,46 @@ def _fee_schedule(raw: dict[str, Any]) -> FeeSchedule | None:
     except InvalidOperation:
         return None
     return FeeSchedule(rate=str(rate), formula="taker fee rate * price * size", metadata={"version": f"provider:{bps}"})
+
+
+def _has_value(payload: Any, *keys: str) -> bool:
+    return isinstance(payload, dict) and any(payload.get(key) is not None for key in keys)
+
+
+def _has_all_values(payload: Any, *keys: str) -> bool:
+    return isinstance(payload, dict) and all(payload.get(key) is not None for key in keys)
+
+
+def _has_valid_structure(normalized_type: str, payload: dict[str, Any]) -> bool:
+    """Check the fields the normalizer and converters consume before labeling."""
+    if normalized_type == "book_snapshot":
+        bids = payload.get("bids")
+        asks = payload.get("asks")
+        return (
+            _has_value(payload, "asset_id", "assetId")
+            and isinstance(bids, list) and isinstance(asks, list)
+            and all(_has_all_values(level, "price", "size") for level in [*bids, *asks])
+        )
+    if normalized_type == "book_delta":
+        changes = payload.get("price_changes") or payload.get("priceChanges") or []
+        return (
+            isinstance(changes, list) and bool(changes)
+            and all(
+                _has_value(change, "asset_id", "assetId")
+                and _has_all_values(change, "price", "size", "side")
+                for change in changes
+            )
+        )
+    if normalized_type == "last_trade":
+        return _has_value(payload, "asset_id", "assetId") and _has_value(payload, "price")
+    if normalized_type == "tick_size_change":
+        return _has_all_values(payload, "old_tick_size", "new_tick_size")
+    if normalized_type == "new_market":
+        assets_ids = payload.get("assets_ids")
+        return _has_value(payload, "id") and isinstance(assets_ids, list) and bool(assets_ids)
+    if normalized_type == "market_resolved":
+        return _has_all_values(payload, "market", "winning_asset_id")
+    return True
 
 
 def _list_field(value: Any) -> list[Any]:
