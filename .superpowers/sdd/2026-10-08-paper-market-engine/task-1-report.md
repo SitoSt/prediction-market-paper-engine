@@ -25,3 +25,9 @@ Implemented the paper-only project shell, typed configuration, CLI, starter docu
 ## Concern / limitation
 
 Editable installation could not be completed in this environment: the default pip build isolation attempted to reach PyPI with network access unavailable, and disabling build isolation then hit a host Python install permission error. The package entry point itself was exercised directly via `PYTHONPATH=src`; this does not indicate a source or CLI failure.
+
+## Round 1 review fixes
+
+- Changed `config/example.toml` to use direct `[feed]`, `[reference_feed]`, `[strategy]`, and `[risk]` tables. Updated `load_config` to map those tables directly into the matching `AppConfig` fields while still rejecting unknown keys. Added a regression test that loads the checked-in example through `load_config` and checks representative feed, strategy, and risk values.
+- Added a non-negative argparse type for replay speed. Zero remains valid for instantaneous replay; negative values now fail during parsing with `must be non-negative`. The new CLI test first failed because `-1` reached the unimplemented-service error, then passed after the parser validation change.
+- Focused and full verification after review fixes: `python3 -m pytest tests/test_config.py tests/test_cli.py -q` — 15 passed; `python3 -m pytest -q` — 15 passed. `git diff --check` passed.

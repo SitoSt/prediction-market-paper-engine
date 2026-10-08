@@ -76,9 +76,15 @@ def load_config(path: Path | None) -> AppConfig:
             raise ValueError(f"Invalid configuration in {path}: {exc}") from exc
 
     # TOML examples group related options for readability; the public model stays flat.
-    sections = {"app": {"mode", "assets", "latency_ms"}, "storage": {"data_dir"},
-                "feed": {"feed"}, "reference_feed": {"reference_feed"},
-                "strategy": {"strategy"}, "paper": {"paper_bankrolls_eur"}, "risk": {"risk"}}
+    sections = {
+        "app": {"mode", "assets", "latency_ms"},
+        "storage": {"data_dir"},
+        "feed": {"timeout_seconds", "reconnect_initial_seconds", "reconnect_max_seconds", "api_key"},
+        "reference_feed": {"timeout_seconds", "reconnect_initial_seconds", "reconnect_max_seconds", "api_key"},
+        "strategy": {"complete_set_enabled", "momentum_enabled", "momentum_window_seconds", "momentum_threshold_bps", "minimum_net_edge"},
+        "paper": {"paper_bankrolls_eur"},
+        "risk": {"max_order_eur", "max_market_exposure_eur", "max_daily_loss_eur", "max_data_age_seconds"},
+    }
     flattened: dict = {}
     for key, value in raw.items():
         if key in sections:
@@ -88,7 +94,10 @@ def load_config(path: Path | None) -> AppConfig:
             unknown = set(value) - allowed
             if unknown:
                 raise ValueError(f"Invalid configuration in {path}: unknown key(s) in [{key}]: {', '.join(sorted(unknown))}")
-            flattened.update(value)
+            if key in {"app", "storage", "paper"}:
+                flattened.update(value)
+            else:
+                flattened[key] = value
         else:
             flattened[key] = value
     reference_settings = dict(flattened.get("reference_feed", {}))

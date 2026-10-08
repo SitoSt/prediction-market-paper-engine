@@ -20,6 +20,14 @@ def test_load_config_reads_toml(tmp_path: Path):
     assert config.data_dir == Path("custom-data")
 
 
+def test_checked_in_example_config_loads():
+    path = Path(__file__).parents[1] / "config" / "example.toml"
+    config = load_config(path)
+    assert config.feed.timeout_seconds == 10
+    assert config.strategy.momentum_threshold_bps == 25
+    assert config.risk.max_order_eur == 10
+
+
 @pytest.mark.parametrize("value", ["live", "LIVE", "production"])
 def test_unknown_execution_modes_are_rejected(value):
     with pytest.raises(ValidationError):

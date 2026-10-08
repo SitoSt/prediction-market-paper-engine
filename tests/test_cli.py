@@ -22,3 +22,10 @@ def test_replay_requires_time_range():
     with pytest.raises(SystemExit) as error:
         main(["replay"])
     assert error.value.code == 2
+
+
+def test_replay_rejects_negative_speed(capsys):
+    with pytest.raises(SystemExit) as error:
+        main(["replay", "--from", "start", "--to", "end", "--speed", "-1"])
+    assert error.value.code == 2
+    assert "must be non-negative" in capsys.readouterr().err
