@@ -1,0 +1,25 @@
+{
+  "markets": [
+    {
+      "id": "btc-5m-1",
+      "question": "Bitcoin Up or Down - 5 minutes",
+      "slug": "bitcoin-up-or-down-5m",
+      "outcomes": "[\"Up\", \"Down\"]",
+      "clobTokenIds": "[\"yes-token\", \"no-token\"]",
+      "description": "Resolves from the listed source.",
+      "resolutionSource": "https://example.test/oracle",
+      "tickSize": "0.01",
+      "minimumOrderSize": "1",
+      "feeRateBps": "20"
+    },
+    {
+      "id": "eth-hourly",
+      "question": "Ethereum Up or Down - hourly",
+      "outcomes": "[\"Up\", \"Down\"]",
+      "clobTokenIds": "[\"eth-up\", \"eth-down\"]",
+      "tickSize": "0.01",
+      "minimumOrderSize": "1"
+    }
+  ],
+  "next_cursor": "page-two"
+}

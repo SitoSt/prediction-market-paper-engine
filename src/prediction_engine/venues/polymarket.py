@@ -1,0 +1,331 @@
+"""Public Polymarket discovery and market-feed adapters.
+
+These adapters only discover and collect public data.  They contain no order,
+authentication, or signing paths.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any, Protocol
+
+from prediction_engine.domain import (
+    BookDelta,
+    BookSnapshot,
+    FeeSchedule,
+    Market,
+    MarketEvent,
+)
+
+GAMMA_BASE_URL = "https://gamma-api.polymarket.com"
+MARKET_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+
+
+class HttpTransport(Protocol):
+    async def get_json(self, path: str, params: dict[str, object]) -> dict[str, Any]: ...
+
+
+class WebSocketConnection(Protocol):
+    async def send(self, message: str) -> None: ...
+    async def recv(self) -> str | bytes: ...
+    async def close(self) -> None: ...
+
+
+class WebSocketTransport(Protocol):
+    async def connect(self, url: str) -> WebSocketConnection: ...
+
+
+@dataclass(frozen=True)
+class UnknownFee:
+    reason: str
+
+
+class FeeAdapter:
+    """Returns only a documented schedule carried by the market metadata."""
+
+    def schedule(self, market: Market) -> FeeSchedule | UnknownFee:
+        if market.fee_schedule is None:
+            return UnknownFee("provider fee metadata is absent")
+        if not market.fee_schedule.metadata.get("version"):
+            return UnknownFee("provider fee metadata has no version")
+        return market.fee_schedule
+
+
+class MarketDiscovery:
+    def __init__(self, transport: HttpTransport, page_size: int = 100):
+        self.transport = transport
+        self.page_size = page_size
+
+    async def list_active_assets(self, assets: list[str]) -> AsyncIterator[Market]:
+        requested = {asset.upper() for asset in assets}
+        cursor: str | None = None
+        while True:
+            params: dict[str, object] = {"closed": "false", "limit": self.page_size}
+            if cursor:
+                params["after_cursor"] = cursor
+            page = await self.transport.get_json("/markets/keyset", params)
+            for raw in page.get("markets", []):
+                market = _market_from_provider(raw)
+                if market is not None and _is_target_market(raw, market, requested):
+                    yield market
+            cursor = page.get("next_cursor")
+            if not cursor:
+                return
+
+
+class MarketFeed:
+    def __init__(
+        self,
+        transport: WebSocketTransport,
+        *,
+        reconnect_initial_seconds: float = 1,
+        reconnect_max_seconds: float = 30,
+        heartbeat_seconds: float = 10,
+        url: str = MARKET_WS_URL,
+    ):
+        self.transport = transport
+        self.reconnect_initial_seconds = reconnect_initial_seconds
+        self.reconnect_max_seconds = reconnect_max_seconds
+        self.heartbeat_seconds = heartbeat_seconds
+        self.url = url
+
+    async def subscribe(self, markets: list[Market]) -> AsyncIterator[MarketEvent]:
+        asset_ids = [token_id for market in markets for token_id in market.token_ids]
+        delay = self.reconnect_initial_seconds
+        arrival_counter = 0
+        reconnecting = False
+        while True:
+            connection: WebSocketConnection | None = None
+            heartbeat: asyncio.Task[None] | None = None
+            ready_assets: set[str] = set()
+            try:
+                connection = await self.transport.connect(self.url)
+                yield _connection_event("connected")
+                await connection.send(json.dumps({
+                    "assets_ids": asset_ids,
+                    "type": "market",
+                    "custom_feature_enabled": True,
+                }))
+                heartbeat = asyncio.create_task(_heartbeat(connection, self.heartbeat_seconds))
+                if reconnecting:
+                    yield _connection_event("resync_required")
+                delay = self.reconnect_initial_seconds
+                while True:
+                    message = await connection.recv()
+                    if isinstance(message, bytes):
+                        message = message.decode()
+                    if message == "PONG":
+                        continue
+                    received = datetime.now(UTC)
+                    try:
+                        payload = json.loads(message)
+                    except (TypeError, json.JSONDecodeError):
+                        payload = message
+                    events = normalize_market_messages(payload, received, arrival_counter + 1)
+                    arrival_counter += len(events)
+                    for event in events:
+                        asset_ids_in_event = _asset_ids(event.raw_payload)
+                        if event.event_type == "book_snapshot":
+                            ready_assets.update(asset_ids_in_event)
+                        if event.event_type == "book_delta" and any(asset_id not in ready_assets for asset_id in asset_ids_in_event):
+                            continue
+                        yield event
+            except StopAsyncIteration:
+                return
+            except asyncio.CancelledError:
+                raise
+            except (ConnectionError, OSError, TimeoutError) as exc:
+                yield _connection_event("disconnected", str(exc))
+                reconnecting = True
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, self.reconnect_max_seconds)
+            finally:
+                if heartbeat is not None:
+                    heartbeat.cancel()
+                    try:
+                        await heartbeat
+                    except asyncio.CancelledError:
+                        pass
+                if connection is not None:
+                    await connection.close()
+
+
+async def _heartbeat(connection: WebSocketConnection, interval: float) -> None:
+    while True:
+        await asyncio.sleep(interval)
+        await connection.send("PING")
+
+
+def normalize_market_message(payload: Any, received: datetime, arrival_counter: int) -> MarketEvent:
+    if not isinstance(payload, dict):
+        return _event("malformed", {"raw": payload}, received)
+    event_type = payload.get("event_type") or payload.get("type")
+    normalized_type = {
+        "book": "book_snapshot",
+        "price_change": "book_delta",
+        "last_trade_price": "last_trade",
+        "tick_size_change": "tick_size_change",
+        "market_resolved": "market_resolved",
+        "new_market": "new_market",
+    }.get(event_type, "unknown")
+    raw = dict(payload)
+    if normalized_type in {"book_snapshot", "book_delta"}:
+        raw["local_arrival_counter"] = arrival_counter
+    if normalized_type == "book_delta":
+        raw["sequence_kind"] = "synthetic_local_arrival_only"
+    return _event(normalized_type, raw, received)
+
+
+def normalize_market_messages(payload: Any, received: datetime, first_arrival_counter: int) -> list[MarketEvent]:
+    """Split a provider price-change batch into locally ordered deltas.
+
+    The numbers are arrival order only. They cannot identify messages missed on
+    the network, so reconnect always waits for another book snapshot.
+    """
+    if not isinstance(payload, dict) or (payload.get("event_type") or payload.get("type")) != "price_change":
+        return [normalize_market_message(payload, received, first_arrival_counter)]
+    changes = payload.get("price_changes") or payload.get("priceChanges") or []
+    if not isinstance(changes, list) or not changes:
+        return [normalize_market_message(payload, received, first_arrival_counter)]
+    events = []
+    for index, change in enumerate(changes):
+        single_change_payload = dict(payload)
+        single_change_payload["price_changes"] = [change]
+        single_change_payload.pop("priceChanges", None)
+        events.append(normalize_market_message(single_change_payload, received, first_arrival_counter + index))
+    return events
+
+
+def book_snapshot_from_event(event: MarketEvent) -> BookSnapshot:
+    """Convert a documented `book` event to the initial local book state."""
+    if event.event_type != "book_snapshot":
+        raise ValueError("market event is not a book snapshot")
+    raw = event.raw_payload
+    asset_ids = _asset_ids(raw)
+    if len(asset_ids) != 1:
+        raise ValueError("book snapshot requires one outcome identifier")
+    return BookSnapshot(
+        token_id=asset_ids[0], sequence=raw["local_arrival_counter"],
+        bids={level["price"]: level["size"] for level in raw.get("bids", [])},
+        asks={level["price"]: level["size"] for level in raw.get("asks", [])},
+    )
+
+
+def book_deltas_from_event(event: MarketEvent) -> list[BookDelta]:
+    """Convert price changes using a local ordering counter, never a provider sequence."""
+    if event.event_type != "book_delta":
+        raise ValueError("market event is not a book delta")
+    counter = event.raw_payload.get("local_arrival_counter")
+    if not isinstance(counter, int):
+        raise TypeError("book delta has no local arrival counter")
+    changes = event.raw_payload.get("price_changes") or event.raw_payload.get("priceChanges") or []
+    return [
+        BookDelta(
+            token_id=str(change.get("asset_id") or change.get("assetId")), sequence=counter,
+            side="bid" if str(change["side"]).upper() == "BUY" else "ask",
+            price=change["price"], size=change["size"],
+        )
+        for change in changes
+    ]
+
+
+def _event(event_type: str, raw: dict[str, Any], received: datetime) -> MarketEvent:
+    return MarketEvent(
+        event_type=event_type,
+        raw_payload=raw,
+        provider_timestamp=_provider_timestamp(raw.get("timestamp"), received),
+        received_timestamp=received,
+        source="polymarket.market_ws",
+        schema_version="public-market-ws-v1",
+        event_id=raw.get("hash") or raw.get("transaction_hash") or raw.get("transactionHash"),
+    )
+
+
+def _connection_event(state: str, detail: str | None = None) -> MarketEvent:
+    now = datetime.now(UTC)
+    raw: dict[str, Any] = {"state": state}
+    if detail:
+        raw["detail"] = detail
+    return MarketEvent(event_type="connection_state", raw_payload=raw, provider_timestamp=now, received_timestamp=now, source="polymarket.market_ws", schema_version="public-market-ws-v1")
+
+
+def _provider_timestamp(value: Any, fallback: datetime) -> datetime:
+    if value is None:
+        return fallback
+    if isinstance(value, (int, float)) or (isinstance(value, str) and value.isdigit()):
+        return datetime.fromtimestamp(int(value) / 1000, UTC)
+    try:
+        return datetime.fromisoformat(str(value)).astimezone(UTC)
+    except ValueError:
+        return fallback
+
+
+def _market_from_provider(raw: dict[str, Any]) -> Market | None:
+    try:
+        outcomes = _list_field(raw.get("outcomes"))
+        token_ids = _list_field(raw.get("clobTokenIds")) or _list_field(raw.get("positionIds"))
+        if not token_ids and isinstance(raw.get("outcomes"), dict):
+            values = raw["outcomes"]
+            outcomes = ["Yes", "No"]
+            token_ids = [values[name].get("tokenId") or values[name].get("positionId") for name in ("yes", "no")]
+        if len(token_ids) != 2 or any(value is None for value in token_ids):
+            return None
+        fee_schedule = _fee_schedule(raw)
+        return Market(
+            market_id=str(raw["id"]), token_ids=[str(value) for value in token_ids], outcomes=[str(value) for value in outcomes],
+            title=str(raw.get("question") or raw.get("title") or raw.get("slug") or raw["id"]),
+            rules=str(raw.get("description") or "provider rules unavailable"),
+            resolution_source=str(raw.get("resolutionSource") or raw.get("resolution_source") or "provider resolution source unavailable"),
+            tick_size=raw.get("tickSize") or raw.get("tick_size"),
+            minimum_size=raw.get("minimumOrderSize") or raw.get("minimum_order_size"),
+            fee_schedule=fee_schedule, status="open", asset=_asset_from_text(raw),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _fee_schedule(raw: dict[str, Any]) -> FeeSchedule | None:
+    bps = raw.get("feeRateBps") or raw.get("fee_rate_bps")
+    if bps is None:
+        return None
+    try:
+        rate = Decimal(str(bps)) / Decimal(10000)
+    except InvalidOperation:
+        return None
+    return FeeSchedule(rate=str(rate), formula="taker fee rate * price * size", metadata={"version": f"provider:{bps}"})
+
+
+def _list_field(value: Any) -> list[Any]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return []
+    return value if isinstance(value, list) else []
+
+
+def _asset_from_text(raw: dict[str, Any]) -> str | None:
+    text = " ".join(str(raw.get(key, "")) for key in ("question", "title", "slug")).upper()
+    for asset, name in {"BTC": "BITCOIN", "ETH": "ETHEREUM", "SOL": "SOLANA", "XRP": "XRP", "DOGE": "DOGE", "HYPE": "HYPE", "BNB": "BNB"}.items():
+        if asset in text or name in text:
+            return asset
+    return None
+
+
+def _is_target_market(raw: dict[str, Any], market: Market, requested: set[str]) -> bool:
+    text = " ".join(str(raw.get(key, "")) for key in ("question", "title", "slug", "duration")).lower()
+    return market.asset in requested and "up or down" in text and ("5m" in text or "5-minute" in text or "5 minutes" in text)
+
+
+def _asset_ids(raw: dict[str, Any]) -> list[str]:
+    asset_id = raw.get("asset_id") or raw.get("assetId")
+    if asset_id:
+        return [str(asset_id)]
+    return [str(change.get("asset_id") or change.get("assetId"))
+            for change in raw.get("price_changes") or raw.get("priceChanges") or []
+            if change.get("asset_id") or change.get("assetId")]

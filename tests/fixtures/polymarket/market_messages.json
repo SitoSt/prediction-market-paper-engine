@@ -1,0 +1,8 @@
+[
+  {"event_type":"book","market":"condition-1","asset_id":"yes-token","timestamp":"1782753357257","bids":[{"price":"0.48","size":"10"}],"asks":[{"price":"0.52","size":"12"}]},
+  {"event_type":"price_change","market":"condition-1","timestamp":"1782753357258","price_changes":[{"asset_id":"yes-token","price":"0.49","size":"8","side":"BUY"}]},
+  {"event_type":"last_trade_price","market":"condition-1","asset_id":"yes-token","price":"0.51","size":"2","side":"SELL","fee_rate_bps":"20","timestamp":"1782753357259"},
+  {"event_type":"tick_size_change","market":"condition-1","asset_id":"yes-token","old_tick_size":"0.01","new_tick_size":"0.001","timestamp":"1782753357260"},
+  {"event_type":"market_resolved","market":"condition-1","winning_asset_id":"yes-token","winning_outcome":"Up","timestamp":"1782753357261"},
+  {"event_type":"new_market","id":"btc-5m-2","assets_ids":["yes-token","no-token"],"timestamp":"1782753357262"}
+]

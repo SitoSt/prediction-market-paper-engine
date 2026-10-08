@@ -1,0 +1,14 @@
+{
+  "markets": [
+    {
+      "id": "sol-5m-v2",
+      "question": "Solana Up or Down - 5 minutes",
+      "outcomes": {
+        "yes": {"tokenId": null, "positionId": "position-up"},
+        "no": {"tokenId": null, "positionId": "position-down"}
+      },
+      "tickSize": "0.01",
+      "minimumOrderSize": "1"
+    }
+  ]
+}
