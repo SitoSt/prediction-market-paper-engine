@@ -1,0 +1,149 @@
+# Relevo de implementación — 8 de octubre de 2026
+
+## Objetivo vigente
+
+Construir un recolector continuo de datos de Polymarket y un simulador de paper trading. Debe medir si existe una ventaja ejecutable después de comisiones, profundidad, latencia y fills parciales. No debe enviar órdenes reales ni contener claves privadas, signing ni endpoints de trading real.
+
+El objetivo no es prometer rentabilidad con 50–100 €. Las dos carteras iniciales de 50 € y 100 € son escenarios paper. Si los resultados no sobreviven a condiciones adversas, el resultado correcto es no-go o seguir recogiendo datos.
+
+## Documentos que mandan
+
+1. [Especificación de diseño](superpowers/specs/2026-10-08-paper-market-engine-design.md).
+2. [Plan de implementación](superpowers/plans/2026-10-08-paper-market-engine.md).
+3. [Ledger de ejecución](../.superpowers/sdd/2026-10-08-paper-market-engine/progress.md). Está ignorado por Git, pero existe localmente y conserva revisiones y decisiones de ejecución.
+4. [PROMP.md](../PROMP.md), petición amplia original y restricciones.
+
+Si hay contradicción, aplica primero la petición humana actual, después la especificación y por último el plan.
+
+## Estado del repositorio
+
+- Repositorio: `https://github.com/SitoSt/prediction-market-paper-engine.git`
+- Rama activa: `main`.
+- Último commit de producto: `e41ed24 Add Polymarket public market feed`.
+- La rama local está por delante de `origin/main` por 8 commits; **no se ha subido este trabajo posterior al commit inicial**.
+- No había cambios sin confirmar al detener el trabajo. El implementador de la corrección de la tarea 4 fue interrumpido antes de modificar archivos.
+- Prueba completa en el último commit: `python3 -m pytest -q` → 59 tests aprobados.
+- `ruff` sobre todo el repositorio tenía siete avisos anteriores en config/storage/tests; el ruff acotado a cada tarea nueva pasó. No se deben ocultar esos avisos: decidir si corregirlos en una pequeña tarea de limpieza antes del final.
+
+## Lo ya implementado y revisado
+
+### Tarea 1 — base del proyecto y configuración
+
+Commits: `955dd45`, `97ce54c`.
+
+- Paquete Python 3.12+ en `src/prediction_engine`.
+- Pydantic, httpx, websockets y pytest definidos en `pyproject.toml`.
+- Configuración tipada, estricta, solo modo `paper`; valores por defecto para BTC, ETH, SOL, XRP, DOGE, HYPE, BNB y carteras paper de 50/100 EUR.
+- `REFERENCE_FEED_API_KEY` se representa con `SecretStr` y no aparece en `repr` ni logs.
+- CLI con `record`, `replay --from/--to --speed` y `report --run-id`; hasta implementar sus servicios devuelven un error claro.
+- `.env.example`, `config/example.toml`, `.gitignore`, `data/.gitkeep`, README inicial.
+- El TOML de ejemplo se carga realmente y `--speed` rechaza valores negativos.
+
+Limitación: instalación editable no se probó por acceso a PyPI/permisos del entorno. Los comandos sí se ejercitaron con `PYTHONPATH=src`.
+
+### Tarea 2 — dominio y libro de órdenes
+
+Commits: `52b99fe`, `fc4151f`.
+
+- Modelos estrictos para `Market`, `MarketEvent`, `BookSnapshot`, `BookDelta`, `BookState`, `Opportunity`, `OrderIntent`, `Fill`, `Position`, `FeeSchedule` y `StrategyRun`.
+- Valores monetarios/cantidades usan `Decimal`; timestamps UTC y se rechazan timestamps naive.
+- Un mercado binario requiere dos outcomes y dos identificadores distintos.
+- Precios de outcomes binarios validan `[0, 1]`; tick size valida `(0, 1]`.
+- `BookState` acepta snapshots, actualiza deltas, elimina niveles de tamaño cero, marca duplicados y exige resync ante gaps o token incorrecto.
+- Los campos nuevos del proveedor no se mezclan con el modelo normalizado: quedan dentro de `MarketEvent.raw_payload`.
+
+Decisión importante: la ausencia de fee se representa en el dominio; el bloqueo de oportunidades con comisión desconocida se debe implementar en Task 6 (riesgo) y Tasks 7–9 (estrategia/ejecución), no en estos tipos pasivos.
+
+### Tarea 3 — SQLite, eventos y ledger paper
+
+Commits: `794e203`, `b06c75a`, `c939c80`.
+
+- SQLite con migraciones v1/v2, WAL, checkpoint y backup online.
+- Tablas para runs, markets, raw events, snapshots/deltas, reference prices, opportunities, intents, fills, positions y metrics, con índices por mercado/tiempo, run/tiempo, tipo/tiempo y secuencia.
+- `Decimal` se guarda como texto; el cálculo de ledger usa contexto explícito de 50 dígitos con `ROUND_HALF_EVEN` y no depende del contexto global del llamador.
+- Raw events son append-only, conservan timestamp del proveedor y de recepción, y se reproducen con el orden: provider timestamp, sequence, receive timestamp, insertion id.
+- Fills y posiciones son transaccionales e idempotentes por fill id.
+- Eventos sin ID del proveedor usan una clave SHA-256 estable de source, tipo, timestamp proveedor, sequence, schema version y payload. **No incluye la hora de recepción**, por lo que un reintento recibido más tarde se deduplica. Dos eventos realmente distintos sin ID y con esos mismos campos se coalescen: limitación aceptada y documentada.
+
+### Tarea 4 — adaptación de mercado público de Polymarket (pendiente de corrección)
+
+Commit: `e41ed24`.
+
+Se implementó `src/prediction_engine/venues/polymarket.py` con transportes HTTP/WebSocket inyectables y tests/fixtures locales:
+
+- Descubrimiento mediante Gamma keyset público, paginado con `closed=false`, `limit` y `after_cursor`.
+- Filtra mercados Up/Down de 5 minutos para los activos configurados.
+- Mapea ids de outcome de CLOB V1 (token ids) y V2 (position ids) al identificador genérico del dominio.
+- Public market stream: `book`, `price_change`, `last_trade_price`, `tick_size_change`, `new_market`, `market_resolved`.
+- Envía `PING` de aplicación cada diez segundos y re-suscribe tras reconectar.
+- Impide procesar deltas hasta obtener un snapshot `book` nuevo tras una reconexión.
+- Desglosa price-change batches en deltas con contador de llegada local; este contador **no** es una secuencia del proveedor y no detecta pérdidas de red.
+- Fee incompleta se representa con `UnknownFee`; no se presume cero.
+
+La revisión independiente encontró tres fallos que deben corregirse antes de dar por aprobada la tarea 4:
+
+1. `feeRateBps`/`fee_rate_bps` con el número entero `0` se trata falsamente como ausente por el patrón `a or b`. Debe diferenciar `None` de un cero conocido. Añadir pruebas para `0` y `"0"`, y mantener `UnknownFee` si falta.
+2. Mensajes con tipo conocido pero estructura inválida se etiquetan como snapshots/deltas válidos. Ejemplo: `{"event_type":"price_change"}` puede superar la puerta de snapshot. Validar antes los campos y tipos obligatorios. Mensajes inválidos deben salir como `malformed`, conservar `raw_payload` y no abrir la puerta de snapshot.
+3. Una trama WebSocket binaria UTF-8 inválida lanza `UnicodeDecodeError` fuera de la ruta controlada y mata el feed. Convertirla en evento `malformed` o activar reconexión controlada; añadir fixture de bytes inválidos.
+
+La corrección se pidió al subagente `implement_task_4`, que fue interrumpido antes de cambiar archivos. Su prompt de corrección está registrado en el ledger.
+
+## Fuentes y hechos de API actuales ya confirmados
+
+Documentación oficial consultada el 8 de octubre de 2026:
+
+- [Discover Markets](https://docs.polymarket.com/market-data/discover-markets): datos públicos; Gamma `https://gamma-api.polymarket.com/markets/keyset?closed=false&limit=20`, páginas por `after_cursor`.
+- [Real-Time Data](https://docs.polymarket.com/market-data/realtime-data): stream público de mercado en `wss://ws-subscriptions-clob.polymarket.com/ws/market`; subscription `{ "assets_ids": [...], "type": "market" }`; enviar `PING` textual cada 10s y esperar `PONG`.
+- El stream estándar expone `book`, `price_change`, `last_trade_price`, `tick_size_change`. Con feature custom expone `best_bid_ask`, `new_market` y `market_resolved`.
+- `book` trae bids/asks, asset id, condition id y opcionalmente timestamp/tick/min order. `price_change` contiene una lista de cambios con side, price y size. No se documenta una secuencia monotónica por cada delta; un contador local solo ordena recepción.
+- El precio de referencia y TWAP se movieron a PolyBolt y requieren credenciales CLOB de lectura. URL actual: `wss://ws-live-v2.polymarket.com/ws`, autenticación con api key/secret/passphrase antes de suscribirse. Channels: `price.crypto` y `price.crypto.twap`, TWAP 60 segundos. Esto es Task 5; no mezclarlo con Task 4.
+- Las comisiones deben extraerse por mercado. La fórmula publicada para determinados mercados crypto es `fee = shares × feeRate × p × (1-p)`, pero **no se debe codificar una tasa global**. Fuente: [Fees](https://docs.polymarket.com/trading/fees).
+
+## Evidencia previa sobre estrategia
+
+- Complete-set: en un mercado binario, YES+NO paga 1 al resolver; la condición es que el coste ejecutable de ambas patas, fees, slippage, latencia y riesgo de fill parcial sea menor que 1. No basta comprobar best asks.
+- Investigación previa y datos históricos mostraron que un enfoque direccional simple sin señal de underlying perdió en los siete activos. Un pequeño experimento de momentum mostró resultados prometedores en muestras mínimas, pero no es evidencia suficiente ni razón para operar.
+- Una muestra pública de BTC de un día con datos de libro/TWAP dio resultados muy sensibles al umbral: 7 operaciones con regla 0.10% fueron positivas, pero 32 con 0.05% perdieron. Conclusión: tasa de acierto no basta y no hay edge validado.
+- Oraclebook y el estudio anterior alertan que complete-set aparente puede desaparecer por dinámica de fills. Por ello los Tasks 7–9 deben registrar ambas patas, ejecución parcial, exposición desnuda y markouts.
+
+## Orden exacto para continuar
+
+1. Retomar y terminar la corrección de Task 4 descrita arriba. Escribir tests primero, correrlos en rojo, implementar, correr `python3 -m pytest -q tests/test_polymarket_feed.py` y `python3 -m pytest -q`, revisar y hacer una re-revisión independiente. Marcar Task 4 completo solo si no quedan hallazgos importantes.
+2. Implementar Task 5: adaptador de precio spot/TWAP de solo lectura. Debe funcionar sin credenciales para que el libro público siga registrándose; la estrategia de momentum se desactiva con diagnóstico si faltan/rechazan credenciales. Nunca registrar secretos. Mapear los siete símbolos (`btcusd`, `ethusd`, `solusd`, `xrpusd`, `dogeusd`, `hypeusd`, `bnbusd`).
+3. Task 6: risk engine. Debe ser el primer lugar que bloquee nueva intención por feed stale/no sincronizado, reglas/payout inválidos, fee desconocida, límite excedido, kill switch, drawdown/pérdida diaria/exposición y latencia/slippage/edge insuficiente.
+4. Task 7: complete-set detector. Recorrer profundidad de asks de ambos outcomes para un mismo `q`. Fórmula conceptual:
+
+   `net_edge(q) = q * payout_por_par - cost_yes(q) - cost_no(q) - fees(q) - execution_reserve(q) - risk_reserve(q)`.
+
+   Emitir intents pareados con límites; no marcar arbitraje completado hasta tener fills de las dos patas.
+5. Task 8: benchmark de momentum. Solo con historial causal de precio/TWAP; separación calibración vs holdout. No llamar “arbitraje” a esta estrategia.
+6. Task 9: paper executor. Caminar libros de asks, aplicar latencia configurada, fills parciales y caducidad, fee específica del mercado, exposiciones de una sola pata y ledger transaccional.
+7. Tasks 10–13: orquestación de record/restart, replay determinista, métricas/reportes y empaquetado servidor/Docker/guía.
+
+## Reglas de implementación y revisión
+
+- Usuario eligió subagentes y autorizó explícitamente trabajar en `main`, sin worktree.
+- Un subagente implementa una tarea; otro revisa el diff. Corregir cualquier hallazgo Critical/Important y hacer re-revisión acotada. El flujo detallado está en el ledger ignorado.
+- Cada comportamiento se hace con TDD: prueba primero, observar fallo esperado, implementación mínima, prueba focalizada y suite completa.
+- No hacer push sin que el usuario lo pida explícitamente. El remoto ya existe y origin está configurado.
+- No añadir ejecución real ni claves privadas. Las credenciales de CLOB para datos de referencia son opcionales, fuera de Git y nunca deben aparecer en reportes/logs.
+- No usar floats para dinero, precio o tamaño. `Decimal` y UTC internos.
+- No añadir tests o cambiar alcance fuera de lo que pide el plan salvo para corregir un defecto concreto encontrado por revisión.
+
+## Comandos útiles
+
+```bash
+python3 -m pytest -q
+python3 -m pytest -q tests/test_polymarket_feed.py
+PYTHONPATH=src python3 -m prediction_engine --help
+git status --short --branch
+git log --oneline -10
+```
+
+## Decisiones que requieren revisión humana posterior
+
+- Cualquier fase de trading real, firma, wallet, endpoint de órdenes o despliegue con dinero.
+- Umbrales de edge/latencia/slippage que se vayan a usar para evaluar go/no-go: deben salir de datos recogidos, quedar versionados y ser conservadores.
+- Uso o compra de archivos de datos de pago.
+- Despliegue en el servidor 24/7 y exposición pública del servicio.
+- El push de los ocho commits locales al repositorio remoto, si el usuario quiere conservar este estado allí.
