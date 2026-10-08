@@ -65,7 +65,7 @@ def fixture(name):
     return json.loads((FIXTURES / name).read_text())
 
 
-def fee_market_page(**fee_fields):
+def five_minute_market(**overrides):
     market = {
         "id": "btc-5m-1",
         "question": "Bitcoin Up or Down - 5 minutes",
@@ -75,8 +75,12 @@ def fee_market_page(**fee_fields):
         "tickSize": "0.01",
         "minimumOrderSize": "1",
     }
-    market.update(fee_fields)
-    return {"markets": [market], "next_cursor": None}
+    market.update(overrides)
+    return market
+
+
+def fee_market_page(**fee_fields):
+    return {"markets": [five_minute_market(**fee_fields)], "next_cursor": None}
 
 
 @pytest.mark.asyncio
@@ -378,3 +382,110 @@ async def test_feed_does_not_open_the_snapshot_gate_for_a_book_with_invalid_leve
 
     assert [event.event_type for event in events] == ["connection_state", "malformed"]
     assert events[1].raw_payload == invalid_book
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "timestamp",
+    [10**30, -10**30, "9" * 400, "9" * 5000, float("nan")],
+    ids=["huge-int", "huge-negative-int", "400-digit-string", "5000-digit-string", "nan"],
+)
+async def test_feed_survives_an_unrepresentable_timestamp_and_keeps_processing(timestamp):
+    payload = {"event_type": "surprise", "timestamp": timestamp}
+    connection = ScriptedConnection([json.dumps(payload), json.dumps(fixture("market_messages.json")[0])])
+    websocket = ScriptedWebSocket([connection])
+    market = Market(market_id="m", token_ids=["yes-token", "no-token"], outcomes=["Up", "Down"], title="BTC", rules="r", resolution_source="s", tick_size="0.01", minimum_size="1", status="open")
+    feed = MarketFeed(websocket, reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001)
+
+    events = [event async for event in feed.subscribe([market])]
+
+    assert [event.event_type for event in events] == ["connection_state", "unknown", "book_snapshot"]
+    assert events[1].provider_timestamp == events[1].received_timestamp
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_id_value", "expected_event_id"),
+    [
+        ({"a": 1}, None),
+        (["x"], None),
+        (12345, "12345"),
+    ],
+    ids=["hash-dict", "hash-list", "hash-int"],
+)
+async def test_feed_survives_a_non_scalar_event_id_and_keeps_processing(event_id_value, expected_event_id):
+    payload = {"event_type": "surprise", "hash": event_id_value}
+    connection = ScriptedConnection([json.dumps(payload), json.dumps(fixture("market_messages.json")[0])])
+    websocket = ScriptedWebSocket([connection])
+    market = Market(market_id="m", token_ids=["yes-token", "no-token"], outcomes=["Up", "Down"], title="BTC", rules="r", resolution_source="s", tick_size="0.01", minimum_size="1", status="open")
+    feed = MarketFeed(websocket, reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001)
+
+    events = [event async for event in feed.subscribe([market])]
+
+    assert [event.event_type for event in events] == ["connection_state", "unknown", "book_snapshot"]
+    assert events[1].event_id == expected_event_id
+
+
+@pytest.mark.asyncio
+async def test_feed_survives_a_deeply_nested_frame_and_keeps_processing():
+    deep_frame = "[" * 5000 + "]" * 5000
+    connection = ScriptedConnection([deep_frame, json.dumps(fixture("market_messages.json")[0])])
+    websocket = ScriptedWebSocket([connection])
+    market = Market(market_id="m", token_ids=["yes-token", "no-token"], outcomes=["Up", "Down"], title="BTC", rules="r", resolution_source="s", tick_size="0.01", minimum_size="1", status="open")
+    feed = MarketFeed(websocket, reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001)
+
+    events = [event async for event in feed.subscribe([market])]
+
+    assert [event.event_type for event in events] == ["connection_state", "malformed", "book_snapshot"]
+    assert events[1].raw_payload == {"raw": deep_frame}
+
+
+@pytest.mark.asyncio
+async def test_discovery_skips_a_market_whose_token_ids_are_unparseable_nested_json():
+    bad = five_minute_market(id="btc-bad", clobTokenIds="[" * 5000 + "]" * 5000)
+    http = FixtureHttp([{"markets": [bad, five_minute_market()], "next_cursor": None}])
+    discovery = MarketDiscovery(http)
+
+    markets = [market async for market in discovery.list_active_assets(["BTC"])]
+
+    assert [market.market_id for market in markets] == ["btc-5m-1"]
+
+
+@pytest.mark.asyncio
+async def test_discovery_skips_a_market_whose_outcome_map_is_not_nested_objects():
+    bad = five_minute_market(id="btc-bad", clobTokenIds=None, outcomes={"yes": "not-a-dict", "no": "not-a-dict"})
+    http = FixtureHttp([{"markets": [bad, five_minute_market()], "next_cursor": None}])
+    discovery = MarketDiscovery(http)
+
+    markets = [market async for market in discovery.list_active_assets(["BTC"])]
+
+    assert [market.market_id for market in markets] == ["btc-5m-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "broken_page",
+    [
+        {"markets": "garbage", "next_cursor": "page-two"},
+        {"markets": [42], "next_cursor": "page-two"},
+    ],
+    ids=["markets-string", "markets-junk-entry"],
+)
+async def test_discovery_survives_a_page_with_a_broken_markets_field(broken_page):
+    http = FixtureHttp([broken_page, {"markets": [five_minute_market()], "next_cursor": None}])
+    discovery = MarketDiscovery(http)
+
+    markets = [market async for market in discovery.list_active_assets(["BTC"])]
+
+    assert [market.market_id for market in markets] == ["btc-5m-1"]
+
+
+@pytest.mark.asyncio
+async def test_discovery_survives_a_page_that_is_not_an_object():
+    http = FixtureHttp([[], {"markets": [five_minute_market()], "next_cursor": None}])
+    discovery = MarketDiscovery(http)
+
+    markets = [market async for market in discovery.list_active_assets(["BTC"])]
+
+    assert markets == []
+    assert len(http.calls) == 1

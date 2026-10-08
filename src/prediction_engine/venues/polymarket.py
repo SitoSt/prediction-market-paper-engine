@@ -77,7 +77,12 @@ class MarketDiscovery:
             if cursor:
                 params["after_cursor"] = cursor
             page = await self.transport.get_json("/markets/keyset", params)
-            for raw in page.get("markets", []):
+            if not isinstance(page, dict):
+                return
+            raw_markets = page.get("markets", [])
+            if not isinstance(raw_markets, list):
+                raw_markets = []
+            for raw in raw_markets:
                 market = _market_from_provider(raw)
                 if market is not None and _is_target_market(raw, market, requested):
                     yield market
@@ -137,7 +142,7 @@ class MarketFeed:
                         continue
                     try:
                         payload = json.loads(message)
-                    except (TypeError, json.JSONDecodeError):
+                    except (TypeError, json.JSONDecodeError, RecursionError):
                         payload = message
                     events = normalize_market_messages(payload, received, arrival_counter + 1)
                     arrival_counter += len(events)
@@ -259,8 +264,16 @@ def _event(event_type: str, raw: dict[str, Any], received: datetime) -> MarketEv
         received_timestamp=received,
         source="polymarket.market_ws",
         schema_version="public-market-ws-v1",
-        event_id=raw.get("hash") or raw.get("transaction_hash") or raw.get("transactionHash"),
+        event_id=_event_id(raw),
     )
+
+
+def _event_id(raw: dict[str, Any]) -> str | None:
+    """Scalar provider ids are stringified; containers are dropped as unusable."""
+    value = raw.get("hash") or raw.get("transaction_hash") or raw.get("transactionHash")
+    if isinstance(value, (str, int, float, bool)):
+        return str(value)
+    return None
 
 
 def _connection_event(state: str, detail: str | None = None) -> MarketEvent:
@@ -275,7 +288,10 @@ def _provider_timestamp(value: Any, fallback: datetime) -> datetime:
     if value is None:
         return fallback
     if isinstance(value, (int, float)) or (isinstance(value, str) and value.isdigit()):
-        return datetime.fromtimestamp(int(value) / 1000, UTC)
+        try:
+            return datetime.fromtimestamp(int(value) / 1000, UTC)
+        except (OverflowError, OSError, ValueError, TypeError):
+            return fallback
     try:
         return datetime.fromisoformat(str(value)).astimezone(UTC)
     except ValueError:
@@ -283,11 +299,15 @@ def _provider_timestamp(value: Any, fallback: datetime) -> datetime:
 
 
 def _market_from_provider(raw: dict[str, Any]) -> Market | None:
+    if not isinstance(raw, dict):
+        return None
     try:
         outcomes = _list_field(raw.get("outcomes"))
         token_ids = _list_field(raw.get("clobTokenIds")) or _list_field(raw.get("positionIds"))
         if not token_ids and isinstance(raw.get("outcomes"), dict):
             values = raw["outcomes"]
+            if not all(isinstance(values.get(name), dict) for name in ("yes", "no")):
+                return None
             outcomes = ["Yes", "No"]
             token_ids = [values[name].get("tokenId") or values[name].get("positionId") for name in ("yes", "no")]
         if len(token_ids) != 2 or any(value is None for value in token_ids):
@@ -406,7 +426,7 @@ def _list_field(value: Any) -> list[Any]:
     if isinstance(value, str):
         try:
             value = json.loads(value)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             return []
     return value if isinstance(value, list) else []
 
