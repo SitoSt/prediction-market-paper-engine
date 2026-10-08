@@ -64,6 +64,19 @@ class FeeAdapter:
         return market.fee_schedule
 
 
+def taker_fee(quantity: Decimal, price: Decimal, schedule: FeeSchedule) -> Decimal:
+    """Fee for one walked ask level at ``price`` under ``schedule``.
+
+    Implements the published Polymarket crypto taker formula
+    ``fee = shares * feeRate * p * (1 - p)`` with ``feeRate`` taken
+    exclusively from the market's versioned schedule; no global rate is
+    assumed. The schedule's free-text ``formula`` and version are audit
+    metadata carried through reporting, not inputs to this calculation.
+    Arithmetic follows the caller's ``decimal`` context.
+    """
+    return quantity * schedule.rate * price * (Decimal(1) - price)
+
+
 class MarketDiscovery:
     def __init__(self, transport: HttpTransport, page_size: int = 100):
         self.transport = transport

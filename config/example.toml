@@ -26,6 +26,13 @@ momentum_enabled = true
 momentum_window_seconds = 60
 momentum_threshold_bps = 25
 minimum_net_edge = 0.02
+complete_set_max_size = 5
+complete_set_size_step = 1
+# Reserves are quote-currency amounts per complete pair (one YES + one NO).
+complete_set_execution_reserve = 0.005
+complete_set_risk_reserve = 0.01
+complete_set_max_book_age_seconds = 5
+complete_set_intent_ttl_seconds = 30
 
 [risk]
 # Experimental placeholders only. No threshold here is proven or profitable.

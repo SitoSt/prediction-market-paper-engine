@@ -30,6 +30,18 @@ class StrategySettings(StrictModel):
     momentum_window_seconds: int = Field(default=60, gt=0, le=86400)
     momentum_threshold_bps: float = Field(default=25, ge=0, le=10000)
     minimum_net_edge: float = Field(default=0.02, ge=0)
+    complete_set_max_size: float = Field(default=5, gt=0)
+    complete_set_size_step: float = Field(default=1, gt=0)
+    complete_set_execution_reserve: float = Field(default=0.005, ge=0)
+    complete_set_risk_reserve: float = Field(default=0.01, ge=0)
+    complete_set_max_book_age_seconds: float = Field(default=5, gt=0)
+    complete_set_intent_ttl_seconds: int = Field(default=30, gt=0)
+
+    @model_validator(mode="after")
+    def validate_complete_set_sizes(self):
+        if self.complete_set_size_step > self.complete_set_max_size:
+            raise ValueError("complete_set_size_step must not exceed complete_set_max_size")
+        return self
 
 
 class RiskLimits(StrictModel):
@@ -98,7 +110,7 @@ def load_config(path: Path | None) -> AppConfig:
         "storage": {"data_dir"},
         "feed": {"timeout_seconds", "reconnect_initial_seconds", "reconnect_max_seconds", "api_key"},
         "reference_feed": {"timeout_seconds", "reconnect_initial_seconds", "reconnect_max_seconds", "api_key", "api_secret", "api_passphrase"},
-        "strategy": {"complete_set_enabled", "momentum_enabled", "momentum_window_seconds", "momentum_threshold_bps", "minimum_net_edge"},
+        "strategy": {"complete_set_enabled", "momentum_enabled", "momentum_window_seconds", "momentum_threshold_bps", "minimum_net_edge", "complete_set_max_size", "complete_set_size_step", "complete_set_execution_reserve", "complete_set_risk_reserve", "complete_set_max_book_age_seconds", "complete_set_intent_ttl_seconds"},
         "paper": {"paper_bankrolls_eur"},
         "risk": {"max_order_eur", "max_market_exposure_eur", "max_aggregate_exposure_eur", "max_daily_loss_eur", "max_drawdown_eur", "max_data_age_seconds", "minimum_net_edge", "max_spread", "max_slippage", "min_book_depth"},
     }
