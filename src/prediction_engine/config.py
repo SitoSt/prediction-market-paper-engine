@@ -31,7 +31,7 @@ class StrategySettings(StrictModel):
     # held-out evaluation interval in the replay/report workflow (Tasks 11–12).
     momentum_enabled: bool = True
     momentum_window_seconds: int = Field(default=60, gt=0, le=86400)
-    momentum_threshold_bps: float = Field(default=25, ge=0, le=10000)
+    momentum_threshold_bps: float = Field(default=25, gt=0, le=10000)
     momentum_delay_ms: int = Field(default=0, ge=0)
     momentum_max_price_age_ms: int = Field(default=5000, gt=0)
     momentum_max_entry_price: float = Field(default=0.99, gt=0, le=1.0)

@@ -24,6 +24,10 @@ paper_bankrolls_eur = [50, 100]
 complete_set_enabled = true
 momentum_enabled = true
 momentum_window_seconds = 60
+# Momentum is an experimental benchmark: its intents always carry net_edge = 0,
+# so the authoritative [risk] minimum_net_edge (default 0.02) below blocks
+# every momentum intent until you lower that gate deliberately after
+# calibration. threshold_bps must be > 0 (a zero threshold would trade on any tick).
 momentum_threshold_bps = 25
 momentum_delay_ms = 0
 momentum_max_price_age_ms = 5000

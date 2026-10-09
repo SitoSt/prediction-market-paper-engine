@@ -22,6 +22,12 @@ signal still qualifies and the target outcome's best ask is at or below
 ``max_entry_price``. Exactly one intent is emitted per crossing; a signal
 that reverts clears the pending crossing and re-arming starts a new delay.
 
+Crossing state is pruned as soon as ANY event (book or non-book) reports the
+market as untradable (not open, no Up/Down pair, or no asset), so a market
+that resolves or closes does not leak state. The crossing cache is also
+capped at ``MOMENTUM_MAX_CROSSING_STATES`` with FIFO eviction, bounding
+memory even if many markets stay open concurrently.
+
 This is a benchmark. It is never labelled arbitrage, and its default
 configuration is a conservative placeholder, not evidence of edge. Threshold
 tuning must use a calibration interval separate from the held-out evaluation
@@ -59,6 +65,7 @@ MOMENTUM_STRATEGY_VERSION = "1.0.0"
 MOMENTUM_DECIMAL_CONTEXT = Context(prec=50, rounding=ROUND_HALF_EVEN)
 BPS = Decimal(10000)
 REFERENCE_VALUE_KIND = "spot"
+MOMENTUM_MAX_CROSSING_STATES = 1024
 
 Direction = Literal["up", "down"]
 
@@ -69,7 +76,7 @@ class MomentumConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     window_seconds: int = Field(gt=0, le=86400)
-    threshold_bps: float = Field(ge=0, le=10000)
+    threshold_bps: float = Field(gt=0, le=10000)
     delay_ms: int = Field(default=0, ge=0)
     max_price_age_ms: int = Field(default=5000, gt=0)
     max_entry_price: float = Field(default=0.99, gt=0, le=1.0)
@@ -134,6 +141,9 @@ class MomentumStrategy:
         return config_fingerprint(self._settings)
 
     def on_event(self, event: MarketEvent, context: StrategyContext) -> Sequence[OrderIntent]:
+        if not self._tradable_market(context.market):
+            self._crossings.pop(context.market.market_id, None)
+            return []
         if not self._settings.momentum_enabled or event.event_type not in self._BOOK_EVENT_TYPES:
             return []
         detection = self._evaluate(event, context)
@@ -142,6 +152,14 @@ class MomentumStrategy:
         opportunity, intent = detection
         self._opportunities.append(opportunity)
         return [intent]
+
+    def _tradable_market(self, market: Market) -> bool:
+        return bool(market.asset) and market.status == "open" and _outcome_mapping(market) is not None
+
+    def _remember_crossing(self, market_id: str, state: CrossingState) -> None:
+        if market_id not in self._crossings and len(self._crossings) >= MOMENTUM_MAX_CROSSING_STATES:
+            self._crossings.pop(next(iter(self._crossings)))
+        self._crossings[market_id] = state
 
     def pop_opportunities(self) -> list[Opportunity]:
         """Drain detected opportunities (for persistence by the orchestrator)."""
@@ -153,10 +171,6 @@ class MomentumStrategy:
     ) -> tuple[Opportunity, OrderIntent] | None:
         market = context.market
         now = context.now
-        mapping = _outcome_mapping(market)
-        if market.status != "open" or mapping is None or not market.asset:
-            self._crossings.pop(market.market_id, None)
-            return None
         signal = self._signal(market, context.reference, now)
         if signal is None:
             self._crossings.pop(market.market_id, None)
@@ -164,12 +178,13 @@ class MomentumStrategy:
         state = self._crossings.get(market.market_id)
         if state is None or state.direction != signal.direction:
             state = CrossingState(crossing_at=now, direction=signal.direction)
-            self._crossings[market.market_id] = state
+            self._remember_crossing(market.market_id, state)
         if state.entered or now < state.crossing_at + self._delay:
             return None
         snapshots = self._usable_snapshots(market, context.books, now)
         if snapshots is None:
             return None
+        mapping = _outcome_mapping(market)
         target_token = mapping.up_token if signal.direction == "up" else mapping.down_token
         target_outcome = mapping.up_outcome if signal.direction == "up" else mapping.down_outcome
         asks = snapshots[target_token].asks
@@ -240,12 +255,21 @@ class MomentumStrategy:
         history.sort(key=lambda price: (price.provider_timestamp, price.received_timestamp))
         end = history[-1]
         window_start = now - self._window
+        # Baseline: the last spot observation at or before the window start.
+        # Historical snapshots (is_snapshot=True) are valid anchors — they are
+        # the same normalized spot prices a live tick would carry, just
+        # ingested during the initial warm-up.
         start = None
         for price in history:
             if price.provider_timestamp > window_start:
                 break
             start = price
         if start is None:
+            return None
+        if start.price <= 0:
+            # No valid ratio; a zero/negative baseline cannot anchor the window.
+            # Returning None clears any pending crossing just like a freshness
+            # failure — consistent with the degrade-to-no-signal contract.
             return None
         for timestamp in (end.provider_timestamp, end.received_timestamp):
             if now - timestamp > self._max_price_age:

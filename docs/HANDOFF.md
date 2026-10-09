@@ -156,6 +156,18 @@ Commit: `Add momentum benchmark strategy`.
 - `_causal_event_id` está duplicado de `complete_set` (se evitó tocar Task 7); deduplicar a `base.py` si Task 12 lo necesita.
 - Los intents de momentum no llevan la señal en `risk_constraints` (solo la oportunidad la lleva); si el reporte de Task 12 quiere reconstruirla desde decisiones de riesgo, decidir si se duplica.
 
+#### Revisión de calidad de Task 8 (commit `Harden momentum strategy state and signal guards`)
+
+Suite completa 366 tests verdes (361 + 5 nuevos, rojo primero); ruff de vuelta a la línea base de 7 avisos preexistentes.
+
+- **Podado de estado en mercados no válidos (revisión)**: `on_event` descartaba silenciosamente los eventos no-libro sin podar `_crossings`; ahora cualquier evento que reporte el mercado como intradable (cerrado, sin par Up/Down o sin asset) limpia su entrada ANTES del early-return. El guard usa `_tradable_market` (única fuente de verdad); `_evaluate` ya no repite el chequeo en su cabecera porque el guard lo garantiza. Test: cruce → cierre vía `market_resolved` (evento no-libro) → el estado pendiente desaparece y re-armar empieza un delay nuevo.
+- **División por cero del baseline**: `change_bps = (end - start) / start` podía dividir por `start.price == 0` (solo alcanzable con entradas hostiles/bypassed, como el guard de non-finitos de Task 6); `_signal` ahora devuelve sin señal si `start.price <= 0` y el estado pendiente se limpia (consistente con cualquier fallo de frescura). Test con `ReferencePrice.model_construct` (price 0) → sin intent y sin excepción.
+- **Baseline de ventana y snapshots**: se documenta y fija que el ancla del inicio de ventana es la última observación spot causal a/before `now - window_seconds`, y que un `is_snapshot=True` sirve igual como ancla (mismo valor normalizado, solo ingestión de warm-up). Test mezclando un snapshot como baseline.
+- **`config/example.toml`**: comentario operativo claro: momentum reporta `net_edge = 0` y TODO intent lo bloquea el `minimum_net_edge` autoritativo de `[risk]` (0.02) hasta bajar ese gate tras calibración; `threshold_bps` debe ser > 0 (cero operaría ante cualquier tick). Placeholders no probados.
+- **`threshold_bps` prohibe el 0**: `MomentumConfig.threshold_bps` y `StrategySettings.momentum_threshold_bps` pasan de `ge=0` a `gt=0` (cero = "operar ante cualquier tick", inconcebible para un benchmark; la interfaz del plan no requiere 0). Test de rechazo.
+- **Memoria del cache de cruces acotada**: `_crossings` ahora respeta `MOMENTUM_MAX_CROSSING_STATES = 1024`, expulsando la entrada más antigua (orden de inserción FIFO) cuando se supera el tope; queda documentado en el docstring del módulo. Test: 1029 mercados distintos → `len(_crossings) <= 1024`, expulsados los 4 más antiguos.
+- Fuera de alcance, como pidió la revisión: la deduplicación de `_causal_event_id` (sigue diferida) y la estructura del `opportunity_id` (sin run_id, determinista).
+
 
 
 ## Fuentes y hechos de API actuales ya confirmados

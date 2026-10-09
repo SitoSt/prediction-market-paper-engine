@@ -581,10 +581,11 @@ def make_updown_books(now, *, up_ask="0.40", down_ask="0.60", **overrides):
     return books
 
 
-def make_reference(price, timestamp, *, symbol="BTC", value_kind="spot"):
+def make_reference(price, timestamp, *, symbol="BTC", value_kind="spot", is_snapshot=False):
     return ReferencePrice(
         symbol=symbol, provider="test-provider", source="test", value_kind=value_kind,
         price=price, provider_timestamp=timestamp, received_timestamp=timestamp,
+        is_snapshot=is_snapshot,
     )
 
 
@@ -907,3 +908,63 @@ def test_example_config_loads_the_momentum_entry_keys():
     assert strategy.momentum_max_price_age_ms == 5000
     assert strategy.momentum_max_entry_price == 0.99
     assert strategy.momentum_intent_ttl_seconds == 30
+
+
+def test_zero_baseline_price_blocks_the_signal_without_raising(now):
+    zero_start = ReferencePrice.model_construct(
+        symbol="BTC", provider="test-provider", source="test", value_kind="spot",
+        price=Decimal(0), provider_timestamp=now - timedelta(seconds=60),
+        received_timestamp=now - timedelta(seconds=60),
+    )
+    history = [zero_start, make_reference("100.25", now - timedelta(seconds=1))]
+    assert detect(momentum_strategy(), momentum_context(now, reference=history)) == ([], [])
+
+
+def test_snapshot_price_can_anchor_the_window_start(now):
+    history = [
+        make_reference("100", now - timedelta(seconds=60), is_snapshot=True),
+        make_reference("100.25", now - timedelta(seconds=1)),
+    ]
+    opportunities, intents = detect(momentum_strategy(), momentum_context(now, reference=history))
+    assert len(opportunities) == 1
+    assert len(intents) == 1
+
+
+def test_closing_market_via_a_non_book_event_prunes_the_crossing(now):
+    strategy = momentum_strategy(momentum_delay_ms=1000)
+    assert detect(strategy, momentum_context(now)) == ([], [])
+    closed_market = make_updown_market(status="closed")
+    assert strategy.on_event(make_event(now, event_type="market_resolved"), momentum_context(now, market=closed_market)) == []
+    assert detect(strategy, momentum_context(now, market=closed_market)) == ([], [])
+    rearmed_at = now + timedelta(seconds=2)
+    assert detect(strategy, momentum_context(rearmed_at)) == ([], [])
+    opportunities, intents = detect(strategy, momentum_context(now + timedelta(seconds=3)))
+    (opportunity,) = opportunities
+    assert len(intents) == 1
+    assert opportunity.signal["crossing_timestamp"] == rearmed_at.isoformat()
+
+
+def test_momentum_config_forbids_a_zero_threshold():
+    with pytest.raises(ValidationError):
+        MomentumConfig(window_seconds=60, threshold_bps=0)
+
+
+def test_crossing_state_cache_is_bounded_and_evicts_the_oldest(now):
+    strategy = momentum_strategy()
+    for index in range(1029):
+        market = make_updown_market(market_id=f"updown-market-{index}")
+        context = make_context(
+            now,
+            market=market,
+            books={
+                "up-token": make_observation(now, "up-token", {"0.40": "100"}, market_id=f"updown-market-{index}"),
+                "down-token": make_observation(now, "down-token", {"0.60": "100"}, market_id=f"updown-market-{index}"),
+            },
+            reference=momentum_history(now),
+        )
+        assert len(detect(strategy, context)[1]) == 1
+    assert len(strategy._crossings) <= 1024
+    assert "updown-market-0" not in strategy._crossings
+    assert "updown-market-4" not in strategy._crossings
+    assert "updown-market-5" in strategy._crossings
+    assert "updown-market-1028" in strategy._crossings
