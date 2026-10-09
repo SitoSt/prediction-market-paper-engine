@@ -70,3 +70,14 @@ Raw events are append-only and dominate the size (every book snapshot and delta 
 - [ ] Heartbeat visible in logs; alert if `last_market_event_at` stops advancing.
 - [ ] Config file reviewed (`config/example.toml` values are experimental placeholders, not recommendations).
 - [ ] Understand the report caveats before reading any PnL: small samples and `complete_set` stacking make paper results optimistic.
+
+## Meme coin research (paper only)
+
+Read-only recording of new pools from GeckoTerminal, a constant-product paper simulator with an explicit rug-rate assumption, and reports against a random-entry null baseline. See `docs/research/memecoin.md`.
+
+```sh
+prediction-engine memecoin collect --data-dir data
+prediction-engine memecoin replay --strategy new_pool_momentum --from 2026-10-09T00:00:00Z --to 2026-10-10T00:00:00Z
+prediction-engine memecoin report --run-id RUN_ID --rug-rates 0,0.1,0.3 --from ... --to ...
+prediction-engine memecoin compare --strategies random_eligible,new_pool_momentum,no_trade --from ... --to ...
+```
