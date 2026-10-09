@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -119,9 +119,38 @@ class MarketFeed:
         self.reconnect_max_seconds = reconnect_max_seconds
         self.heartbeat_seconds = heartbeat_seconds
         self.url = url
+        self._asset_ids: list[str] = []
+        self._connection: WebSocketConnection | None = None
+
+    async def update_assets(self, *, add: Sequence[str] = (), remove: Sequence[str] = ()) -> None:
+        """Change the subscribed token set while the feed is running.
+
+        Assumption (Polymarket market channel, documented dynamic
+        subscription): a live connection accepts
+        ``{"assets_ids": [...], "operation": "subscribe" | "unsubscribe"}``
+        after the initial subscription, so no reconnect is needed; a newly
+        subscribed token is answered with a fresh ``book`` snapshot. The
+        tracked set is always updated first, so a reconnect (or a send that
+        fails on a dying connection) resubscribes the full current set.
+        """
+        removed = [asset for asset in dict.fromkeys(remove) if asset in self._asset_ids]
+        added = [asset for asset in dict.fromkeys(add) if asset not in self._asset_ids]
+        self._asset_ids = [asset for asset in self._asset_ids if asset not in removed] + added
+        connection = self._connection
+        if connection is None:
+            return
+        for operation, assets in (("subscribe", added), ("unsubscribe", removed)):
+            if not assets:
+                continue
+            try:
+                await connection.send(json.dumps({
+                    "assets_ids": assets, "operation": operation, "custom_feature_enabled": True,
+                }))
+            except (ConnectionError, OSError, TimeoutError):
+                return  # the receive loop reports the dead connection and resubscribes
 
     async def subscribe(self, markets: list[Market]) -> AsyncIterator[MarketEvent]:
-        asset_ids = [token_id for market in markets for token_id in market.token_ids]
+        self._asset_ids = list(dict.fromkeys(token_id for market in markets for token_id in market.token_ids))
         delay = self.reconnect_initial_seconds
         arrival_counter = 0
         reconnecting = False
@@ -133,10 +162,11 @@ class MarketFeed:
                 connection = await self.transport.connect(self.url)
                 yield _connection_event("connected")
                 await connection.send(json.dumps({
-                    "assets_ids": asset_ids,
+                    "assets_ids": list(self._asset_ids),
                     "type": "market",
                     "custom_feature_enabled": True,
                 }))
+                self._connection = connection
                 heartbeat = asyncio.create_task(_heartbeat(connection, self.heartbeat_seconds))
                 if reconnecting:
                     yield _connection_event("resync_required")
@@ -176,6 +206,7 @@ class MarketFeed:
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, self.reconnect_max_seconds)
             finally:
+                self._connection = None
                 if heartbeat is not None:
                     heartbeat.cancel()
                     try:
