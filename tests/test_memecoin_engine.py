@@ -226,3 +226,56 @@ def test_a_rejected_entry_may_be_retried_on_a_later_snapshot():
     engine = MemeEngine(settings(latency_seconds=0, max_slippage=0.05), Scripted(), run_id="r")
     run(engine, [make_snapshot(at=0, liquidity="100"), make_snapshot(at=10, liquidity="100")])
     assert [t.reason for t in engine.trades if t.status == "rejected"] == ["slippage", "slippage"]
+
+
+def staggered_losing_pools(count):
+    """Pools entered one after another, each held past max_hold at a lower price (a small loss unless unsellable)."""
+    snaps = []
+    for i in range(count):
+        base = i * 3000
+        created_ago = 600 - base           # every pool is 600 s old at its first snapshot
+        snaps += [
+            make_snapshot(pool=f"s{i}", at=base, price="0.01", created_ago=created_ago),
+            make_snapshot(pool=f"s{i}", at=base + 10, price="0.01", created_ago=created_ago),
+            make_snapshot(pool=f"s{i}", at=base + 1900, price="0.0088", created_ago=created_ago),
+            make_snapshot(pool=f"s{i}", at=base + 1950, price="0.0088", created_ago=created_ago),
+        ]
+    return snaps
+
+
+def test_stuck_positions_do_not_occupy_position_slots_so_a_higher_rug_rate_never_costs_less():
+    from prediction_engine.memecoin.strategies import NewPoolMomentum
+
+    results = {}
+    for rate in (0, 0.3, 1.0):
+        cfg = settings(rug_rate=rate, bankroll_usd=1000, max_open_positions=3, latency_seconds=5)
+        engine = MemeEngine(cfg, NewPoolMomentum(cfg), run_id="r")
+        run(engine, staggered_losing_pools(12))
+        opened = sum(1 for t in engine.trades if t.side == "buy" and t.status == "filled")
+        results[rate] = (opened, sum(t.cash_effect for t in engine.trades))
+    assert results[0][0] == results[0.3][0] == results[1.0][0] == 12, "a stuck position must not freeze the strategy"
+    assert results[0][1] >= results[0.3][1] >= results[1.0][1]
+    assert results[1.0][1] < results[0][1]
+
+
+def test_a_pending_buy_whose_pool_is_never_seen_again_expires_and_frees_its_slot_and_cash():
+    engine = MemeEngine(settings(max_open_positions=1, latency_seconds=5, bankroll_usd=15), Scripted(), run_id="r")
+    engine.process(make_snapshot(pool="ghost", at=0))          # decided, never executable again
+    engine.process(make_snapshot(pool="real", at=2000))        # far past due + grace: the ghost order expires
+    engine.process(make_snapshot(pool="real", at=2010))
+    reasons = [(t.pool_address, t.status, t.reason) for t in engine.trades]
+    assert ("ghost", "rejected", "no_snapshot_after_latency") in reasons
+    assert any(t.pool_address == "real" and t.side == "buy" and t.status == "filled" for t in engine.trades), reasons
+    assert engine.cash == Decimal(5)
+
+
+def test_a_pending_sell_that_expires_leaves_the_position_exitable_and_marked():
+    engine = MemeEngine(settings(latency_seconds=5), Scripted(target="0.02"), run_id="r")
+    liquidity = "1000000000000"
+    engine.process(make_snapshot(pool="a", at=0, price="0.01", liquidity=liquidity))
+    engine.process(make_snapshot(pool="a", at=10, price="0.01", liquidity=liquidity))     # bought
+    engine.process(make_snapshot(pool="a", at=20, price="0.02", liquidity=liquidity))     # sell decided, due 25
+    engine.process(make_snapshot(pool="b", at=5000, price="0.01", liquidity=liquidity))   # pool a never seen again
+    engine.finish()
+    assert [t.reason for t in engine.trades if t.side == "sell"] == ["no_snapshot_after_latency"]
+    assert [t.reason for t in engine.trades if t.side == "mark" and t.pool_address == "a"] == ["open_at_end"]

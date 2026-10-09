@@ -80,6 +80,7 @@ class MemeEngine:
 
     def process(self, snapshot: PoolSnapshot) -> None:
         key = (snapshot.network, snapshot.pool_address)
+        self._expire_stale(snapshot.received_timestamp)
         self._execute_due(snapshot, key)
         self._last[key] = snapshot
         held = [position.view() for position in self._positions.values() if position.key == key]
@@ -115,7 +116,11 @@ class MemeEngine:
         position_id = f"p{self._position_counter}"
         order = _Pending("buy", key, position_id, action.usd, snapshot.received_timestamp,
                          snapshot.received_timestamp + self._latency, action.reason)
-        slots = len(self._positions) + sum(1 for pending in self._pending if pending.kind == "buy")
+        # A stuck (unsellable) position is a realized loss, not exposure: counting it would freeze the strategy
+        # and make a higher rug rate look cheaper in the sensitivity table.
+        slots = sum(1 for held in self._positions.values() if not held.stuck) + sum(
+            1 for pending in self._pending if pending.kind == "buy"
+        )
         if slots >= self._settings.max_open_positions:
             self._record_rejected_buy(order, order.decided_at, "max_open_positions")
             return
@@ -137,6 +142,25 @@ class MemeEngine:
         ))
 
     # ---------------------------------------------------------------- execution
+
+    def _expire_stale(self, now: datetime) -> None:
+        """Expire orders whose pool was never sampled again, so they cannot hold a slot and cash forever.
+
+        An order is stale once `due_at` plus twice the slowest sampling interval has passed on the global clock.
+        """
+        grace = timedelta(seconds=2 * max(self._settings.dense_sample_seconds, self._settings.sparse_sample_seconds))
+        for order in [pending for pending in self._pending if pending.due_at + grace < now]:
+            self._pending.remove(order)
+            if order.kind == "buy":
+                self._reserved -= order.usd + self._network_fee
+                self._record_rejected_buy(order, order.due_at, "no_snapshot_after_latency")
+                continue
+            position = self._positions[order.position_id]
+            position.exit_pending = False
+            self._record(self._trade(
+                "sell", "rejected", order.key, order.position_id, quantity=position.quantity, usd_amount=ZERO,
+                reason="no_snapshot_after_latency", decided_at=order.decided_at, executed_at=order.due_at,
+            ))
 
     def _execute_due(self, snapshot: PoolSnapshot, key: PoolKey) -> None:
         due = [order for order in self._pending if order.key == key and order.due_at <= snapshot.received_timestamp]

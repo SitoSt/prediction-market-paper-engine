@@ -55,6 +55,10 @@ def _assumptions(settings: MemecoinSettings) -> list[str]:
         ),
         "exit rules use the snapshot spot price; sizes are USD, with no EUR conversion",
         "open positions are marked at their last snapshot as if sold with price impact",
+        (
+            f"collection coverage: a pool is sampled again only if it had at least {settings.track_min_liquidity_usd:g} "
+            "USD of liquidity when discovered; pools that launch thin and grow are absent from every replay"
+        ),
     ]
 
 
@@ -133,7 +137,7 @@ def rug_sensitivity(
         trades = run_in_memory(settings.model_copy(update={"rug_rate": rate}), strategy_name, source, start, end)
         summary = summarize_trades(trades, settings.model_copy(update={"rug_rate": rate}))
         rows.append({
-            "rug_rate": rate, "positions": summary["positions"]["opened"],
-            "total_pnl": summary["pnl"]["total"], "worst": summary["pnl"]["worst"],
+            "rug_rate": rate, "positions": summary["positions"]["opened"], "stuck": summary["positions"]["stuck"],
+            "total_pnl": summary["pnl"]["total"], "worst": summary["pnl"]["worst"], "rejections": summary["rejections"],
         })
     return rows

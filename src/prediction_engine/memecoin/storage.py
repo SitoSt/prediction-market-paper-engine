@@ -38,6 +38,7 @@ class SnapshotRepository:
 
     def __init__(self, database: Database):
         self.database = database
+        self.corrupt_rows = 0           # rows skipped by iter_range because they could not be decoded
 
     def append(self, network: str, pool_address: str, source: str, received: datetime, raw: dict) -> int:
         cursor = self.database.connection.execute(
@@ -54,7 +55,10 @@ class SnapshotRepository:
             (_timestamp(start), _timestamp(end)),
         )
         for row in rows:
-            yield _stored(row)
+            try:
+                yield _stored(row)
+            except (ValueError, TypeError):
+                self.corrupt_rows += 1
 
     def for_pool(self, network: str, pool_address: str) -> list[StoredSnapshot]:
         rows = self.database.connection.execute(

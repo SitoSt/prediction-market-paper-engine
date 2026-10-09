@@ -114,3 +114,18 @@ def test_failed_replay_marks_the_run_failed_and_releases_the_file(tmp_path, sour
     run = target.connection.execute("SELECT status, stop_reason FROM runs WHERE run_id = 'bad'").fetchone()
     target.connection.close()
     assert (run["status"], run["stop_reason"]) == ("failed", "RuntimeError")
+
+
+def test_corrupt_stored_rows_are_skipped_and_counted_not_fatal(tmp_path, source):
+    source.connection.execute(
+        "INSERT INTO meme_snapshots(network, pool_address, source, received_timestamp, raw_json) VALUES (?, ?, ?, ?, ?)",
+        ("solana", "broken", "gt", (NOW + timedelta(seconds=15)).isoformat(), "{not json"),
+    )
+    source.connection.execute(
+        "INSERT INTO meme_snapshots(network, pool_address, source, received_timestamp, raw_json) VALUES (?, ?, ?, ?, ?)",
+        ("solana", "broken2", "gt", "2026-10-09T12:00:20+00:00", "[]"),
+    )
+    assert len(list(load_snapshots(source, START, END))) == 5
+    result = run_replay(settings(), "no_trade", source, START, END, target_path=tmp_path / "r.db", run_id="corrupt")
+    assert result.snapshots == 5 and result.skipped >= 1
+    assert any("corrupt" in warning for warning in result.warnings)

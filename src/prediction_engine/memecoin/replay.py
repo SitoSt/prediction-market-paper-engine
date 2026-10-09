@@ -36,13 +36,15 @@ def settings_fingerprint(settings: MemecoinSettings) -> str:
 
 
 def _iterate(source: Database, start: datetime, end: datetime, counters: dict[str, int]) -> Iterator[PoolSnapshot]:
-    for stored in SnapshotRepository(source).iter_range(start, end):
+    repository = SnapshotRepository(source)
+    for stored in repository.iter_range(start, end):
         snapshot = parse_pool(stored.raw, stored.network, stored.received, stored.source)
         if snapshot is None:
             counters["skipped"] += 1
             continue
         counters["snapshots"] += 1
         yield snapshot
+    counters["corrupt"] = repository.corrupt_rows
 
 
 def load_snapshots(source: Database, start: datetime, end: datetime) -> Iterator[PoolSnapshot]:
@@ -81,7 +83,7 @@ def run_replay(
         },
     ))
     engine = MemeEngine(settings, strategy, run_id=run_id, trades=TradeRepository(target))
-    counters = {"snapshots": 0, "skipped": 0}
+    counters = {"snapshots": 0, "skipped": 0, "corrupt": 0}
     last = start
     try:
         for snapshot in _iterate(source, start, end, counters):
@@ -96,4 +98,6 @@ def run_replay(
     target.checkpoint()
     target.close()
     warnings = [] if counters["snapshots"] else ["no snapshots fall in the range: nothing was simulated"]
-    return ReplayResult(run_id, counters["snapshots"], counters["skipped"], warnings)
+    if counters["corrupt"]:
+        warnings.append(f"{counters['corrupt']} corrupt stored row(s) could not be decoded and were skipped")
+    return ReplayResult(run_id, counters["snapshots"], counters["skipped"] + counters["corrupt"], warnings)

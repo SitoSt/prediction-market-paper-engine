@@ -122,4 +122,16 @@ def test_rug_sensitivity_lists_every_rate_in_request_order(source):
     assert [row["rug_rate"] for row in rows] == [1.0, 0.0, 0.5]
     by_rate = {row["rug_rate"]: Decimal(row["total_pnl"]) for row in rows}
     assert by_rate[1.0] < by_rate[0.0], "every exit unsellable must cost more than none"
-    assert all(set(row) == {"rug_rate", "positions", "total_pnl", "worst"} for row in rows)
+    assert all(set(row) == {"rug_rate", "positions", "stuck", "total_pnl", "worst", "rejections"} for row in rows)
+
+
+def test_assumptions_declare_the_collection_coverage_bias():
+    text = " ".join(summarize_trades([], MemecoinSettings(track_min_liquidity_usd=2500))["assumptions"])
+    assert "2500" in text and "launch thin" in text
+
+
+def test_sensitivity_rows_show_stuck_positions_and_rejections(source):
+    settings = MemecoinSettings(max_slippage=0.5, max_open_positions=1)
+    rows = rug_sensitivity(settings, "new_pool_momentum", source, NOW - timedelta(hours=1), NOW + timedelta(hours=1), [0.0, 1.0])
+    assert all({"stuck", "rejections"} <= set(row) for row in rows)
+    assert rows[0]["stuck"] == 0 and rows[1]["stuck"] >= 1
