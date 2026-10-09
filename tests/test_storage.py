@@ -4,9 +4,27 @@ from decimal import Decimal, getcontext
 
 import pytest
 
-from prediction_engine.domain import BookDelta, BookSnapshot, Fill, Market, MarketEvent, Opportunity, OrderIntent, StrategyRun
+from prediction_engine.domain import (
+    BookDelta,
+    BookSnapshot,
+    Fill,
+    Market,
+    MarketEvent,
+    Opportunity,
+    OrderIntent,
+    StrategyRun,
+)
 from prediction_engine.risk import RiskDecision, RiskReason
-from prediction_engine.storage import BookRepository, Database, EventRepository, LedgerRepository, MarketRepository, OpportunityRepository, ReferencePriceRepository, RiskDecisionRepository
+from prediction_engine.storage import (
+    BookRepository,
+    Database,
+    EventRepository,
+    LedgerRepository,
+    MarketRepository,
+    OpportunityRepository,
+    ReferencePriceRepository,
+    RiskDecisionRepository,
+)
 
 
 @pytest.fixture
@@ -70,16 +88,37 @@ def opportunity(now: datetime):
     )
 
 
+def funded(ledger: LedgerRepository, now: datetime, run_id: str = "run-1", cash: str = "50"):
+    ledger.record_run(run(now, run_id))
+    ledger.open_portfolio(run_id, Decimal(cash))
+
+
+def buy_fill(now: datetime, *, fill_id: str, intent_id: str, token_id: str, quantity: str = "2", price: str = "0.4", fee: str = "0"):
+    return Fill(
+        fill_id=fill_id, intent_id=intent_id, market_id="market-1", token_id=token_id,
+        quantity=quantity, price=price, fee=fee, filled_at=now,
+    )
+
+
+def pair_intent(now: datetime, *, intent_id: str, token_id: str, outcome: str, pair_id: str = "pair-1", opportunity_id: str = "opp-1"):
+    return OrderIntent(
+        intent_id=intent_id, market_id="market-1", token_id=token_id, outcome=outcome, side="buy",
+        quantity="2", limit_price="0.5", decision_at=now, expires_at=now + timedelta(seconds=30),
+        risk_constraints={"pair_id": pair_id, "opportunity_id": opportunity_id},
+    )
+
+
 def test_open_migrates_current_schema_and_reopens_existing_database(tmp_path, now):
     path = tmp_path / "paper.sqlite3"
     first = Database.open(path)
-    assert first.schema_version == 4
+    assert first.schema_version == 5
     first.close()
 
     reopened = Database.open(path)
-    assert reopened.schema_version == 4
+    assert reopened.schema_version == 5
     assert "raw_events" in reopened.table_names()
     assert "risk_decisions" in reopened.table_names()
+    assert "portfolio" in reopened.table_names()
     reopened.close()
 
 
@@ -126,6 +165,7 @@ def test_event_replay_orders_provider_time_then_sequence_then_receive_time(datab
 def test_fill_record_is_idempotent_and_preserves_decimal_text(database, now):
     ledger = LedgerRepository(database)
     ledger.record_run(run(now))
+    ledger.open_portfolio("run-1", Decimal(50))
     ledger.record_intent("run-1", intent(now))
 
     assert ledger.record_fill("run-1", fill(now)) is True
@@ -133,13 +173,14 @@ def test_fill_record_is_idempotent_and_preserves_decimal_text(database, now):
 
     loaded = ledger.load_run("run-1")
     assert loaded.fills == [fill(now)]
-    assert loaded.positions[0].quantity == Decimal("2")
+    assert loaded.positions[0].quantity == Decimal(2)
     assert loaded.positions[0].cost_basis == Decimal("0.1234567891234567895")
 
 
 def test_position_cost_basis_uses_storage_decimal_policy_not_caller_context(database, now):
     ledger = LedgerRepository(database)
     ledger.record_run(run(now))
+    ledger.open_portfolio("run-1", Decimal(50))
     ledger.record_intent("run-1", intent(now))
     original_precision = getcontext().prec
     try:
@@ -154,6 +195,7 @@ def test_position_cost_basis_uses_storage_decimal_policy_not_caller_context(data
 def test_failed_fill_rolls_back_fill_and_position(database, now):
     ledger = LedgerRepository(database)
     ledger.record_run(run(now))
+    ledger.open_portfolio("run-1", Decimal(50))
     ledger.record_intent("run-1", sell_intent(now))
 
     invalid_fill = fill(now, "fill-rollback").model_copy(update={"intent_id": "sell-intent"})
@@ -170,6 +212,7 @@ def test_checkpoint_backup_and_recovery_preserve_committed_ledger(tmp_path, now)
     database = Database.open(path)
     ledger = LedgerRepository(database)
     ledger.record_run(run(now))
+    ledger.open_portfolio("run-1", Decimal(50))
     ledger.record_intent("run-1", intent(now))
     ledger.record_fill("run-1", fill(now))
     backup = database.backup(tmp_path / "backup.sqlite3")
@@ -177,7 +220,7 @@ def test_checkpoint_backup_and_recovery_preserve_committed_ledger(tmp_path, now)
     database.close()
 
     recovered = Database.open(backup)
-    assert recovered.schema_version == 4
+    assert recovered.schema_version == 5
     assert LedgerRepository(recovered).load_run("run-1").fills == [fill(now)]
     recovered.close()
 
@@ -203,15 +246,18 @@ def test_v2_schema_is_migrated_to_v3_with_risk_decisions(tmp_path):
     path = tmp_path / "paper.sqlite3"
     database = Database.open(path)
     database.connection.execute("DROP TABLE risk_decisions")
+    database.connection.execute("DROP TABLE portfolio")
+    for column in ("exposed", "potential_loss", "mark_price", "marked_at"):
+        database.connection.execute(f"ALTER TABLE positions DROP COLUMN {column}")
     database.connection.execute("DELETE FROM schema_migrations WHERE version >= 3")
     database.close()
 
     reopened = Database.open(path)
     # The v3 step runs (risk_decisions returns) and the chain continues to the current version.
-    assert reopened.schema_version == 4
+    assert reopened.schema_version == 5
     assert "risk_decisions" in reopened.table_names()
     versions = [row[0] for row in reopened.connection.execute("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2, 3, 4]
+    assert versions == [1, 2, 3, 4, 5]
     reopened.close()
 
 
@@ -277,6 +323,8 @@ def test_cross_run_fill_attaches_to_its_own_run_intent(database, now):
     ledger = LedgerRepository(database)
     ledger.record_run(run(now, "run-A"))
     ledger.record_run(run(now, "run-B"))
+    ledger.open_portfolio("run-A", Decimal(50))
+    ledger.open_portfolio("run-B", Decimal(50))
     ledger.record_intent("run-A", intent(now))
     ledger.record_intent("run-B", intent(now))
 
@@ -303,7 +351,7 @@ def test_fill_for_an_intent_unknown_to_the_run_still_fails_loudly(database, now)
 def test_v3_schema_is_migrated_to_v4_with_run_scoped_primary_keys(tmp_path):
     path = tmp_path / "paper.sqlite3"
     database = Database.open(path)
-    assert database.schema_version == 4
+    assert database.schema_version == 5
     connection = database.connection
     connection.execute("PRAGMA foreign_keys = OFF")
     connection.executescript(
@@ -311,6 +359,7 @@ def test_v3_schema_is_migrated_to_v4_with_run_scoped_primary_keys(tmp_path):
         DROP TABLE fills;
         DROP TABLE intents;
         DROP TABLE opportunities;
+        DROP TABLE portfolio;
         CREATE TABLE opportunities (
             opportunity_id TEXT PRIMARY KEY,
             run_id TEXT NOT NULL REFERENCES runs(run_id),
@@ -348,16 +397,20 @@ def test_v3_schema_is_migrated_to_v4_with_run_scoped_primary_keys(tmp_path):
         INSERT INTO opportunities VALUES ('opp-1', 'run-legacy', 'market-1', '2026-10-08T12:00:00+00:00', '{"opp": 1}');
         INSERT INTO intents VALUES ('intent-1', 'run-legacy', 'market-1', 'yes-token', '2026-10-08T12:00:00+00:00', '{"intent": 1}');
         INSERT INTO fills VALUES ('fill-1', 'run-legacy', 'intent-1', 'market-1', 'yes-token', '2026-10-08T12:00:00+00:00', '2', '0.5', '0', '{"fill": 1}');
-        DELETE FROM schema_migrations WHERE version = 4;
+        ALTER TABLE positions DROP COLUMN exposed;
+        ALTER TABLE positions DROP COLUMN potential_loss;
+        ALTER TABLE positions DROP COLUMN mark_price;
+        ALTER TABLE positions DROP COLUMN marked_at;
+        DELETE FROM schema_migrations WHERE version >= 4;
         """
     )
     connection.execute("PRAGMA foreign_keys = ON")
     database.close()
 
     reopened = Database.open(path)
-    assert reopened.schema_version == 4
+    assert reopened.schema_version == 5
     versions = [row[0] for row in reopened.connection.execute("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2, 3, 4]
+    assert versions == [1, 2, 3, 4, 5]
     assert reopened.connection.execute("SELECT COUNT(*) FROM opportunities").fetchone()[0] == 1
     assert reopened.connection.execute("SELECT COUNT(*) FROM intents").fetchone()[0] == 1
     assert reopened.connection.execute("SELECT COUNT(*) FROM fills").fetchone()[0] == 1
@@ -380,6 +433,8 @@ def test_replay_round_trip_stores_the_same_outputs_under_a_second_run(database, 
     opportunities = OpportunityRepository(database)
     ledger.record_run(run(now, "run-A"))
     ledger.record_run(run(now, "run-B"))
+    ledger.open_portfolio("run-A", Decimal(50))
+    ledger.open_portfolio("run-B", Decimal(50))
     replayed_opportunity = opportunity(now)
     replayed_intent = intent(now)
 
@@ -393,3 +448,168 @@ def test_replay_round_trip_stores_the_same_outputs_under_a_second_run(database, 
     assert loaded_b.fills == [fill(now)]
     assert loaded_b.positions[0].quantity == Decimal(2)
     assert loaded_b.positions[0].cost_basis == Decimal("0.1234567891234567895")
+
+
+def test_fill_requires_an_open_portfolio(database, now):
+    ledger = LedgerRepository(database)
+    ledger.record_run(run(now))
+    ledger.record_intent("run-1", intent(now))
+
+    with pytest.raises(ValueError, match="no open portfolio for run run-1"):
+        ledger.record_fill("run-1", fill(now))
+
+
+def test_open_portfolio_is_idempotent(database, now):
+    ledger = LedgerRepository(database)
+    ledger.record_run(run(now))
+
+    assert ledger.open_portfolio("run-1", Decimal(50)) is True
+    assert ledger.open_portfolio("run-1", Decimal(999)) is False
+
+    state = ledger.portfolio("run-1")
+    assert state.cash == Decimal(50)
+    assert state.reserved == Decimal(0)
+    assert state.eur_per_quote is None
+    assert state.conversion_at is None
+
+
+def test_buy_fill_debits_cash_and_reserves_exposed_capital(database, now):
+    ledger = LedgerRepository(database)
+    funded(ledger, now)
+    ledger.record_intent("run-1", intent(now))
+
+    ledger.record_fill("run-1", fill(now))
+
+    state = ledger.portfolio("run-1")
+    position = ledger.load_run("run-1").positions[0]
+    assert state.cash == Decimal(50) - Decimal("0.246913578246913579")
+    assert state.reserved == Decimal("0.246913578246913579")
+    assert position.exposed is True
+    assert position.potential_loss == Decimal("0.246913578246913579")
+
+
+def test_insufficient_cash_rolls_back_the_fill(database, now):
+    ledger = LedgerRepository(database)
+    funded(ledger, now, cash="0.1")
+    ledger.record_intent("run-1", intent(now))
+
+    with pytest.raises(ValueError, match="insufficient paper cash"):
+        ledger.record_fill("run-1", fill(now))
+
+    assert ledger.load_run("run-1").fills == []
+    assert ledger.load_run("run-1").positions == []
+    assert ledger.portfolio("run-1").cash == Decimal("0.1")
+
+
+def test_sell_fill_credits_cash_and_realizes_pnl(database, now):
+    ledger = LedgerRepository(database)
+    funded(ledger, now)
+    ledger.record_intent("run-1", intent(now))
+    ledger.record_intent("run-1", sell_intent(now))
+    ledger.record_fill("run-1", buy_fill(now, fill_id="buy", intent_id="intent-1", token_id="yes-token"))
+
+    ledger.record_fill("run-1", Fill(
+        fill_id="sell", intent_id="sell-intent", market_id="market-1", token_id="yes-token",
+        quantity="2", price="0.5", fee="0", filled_at=now + timedelta(seconds=1),
+    ))
+
+    position = ledger.load_run("run-1").positions[0]
+    assert ledger.portfolio("run-1").cash == Decimal("50.2")
+    assert ledger.portfolio("run-1").reserved == Decimal(0)
+    assert position.quantity == Decimal(0)
+    assert position.realized_pnl == Decimal("0.2")
+
+
+def test_completed_pair_clears_exposure_on_both_legs(database, now):
+    ledger = LedgerRepository(database)
+    funded(ledger, now)
+    ledger.record_intent("run-1", pair_intent(now, intent_id="pair-1:yes", token_id="yes-token", outcome="Yes"))
+    ledger.record_intent("run-1", pair_intent(now, intent_id="pair-1:no", token_id="no-token", outcome="No"))
+
+    ledger.record_fill("run-1", buy_fill(now, fill_id="pair-1:yes:0", intent_id="pair-1:yes", token_id="yes-token"))
+    first = {item.token_id: item for item in ledger.load_run("run-1").positions}
+    assert first["yes-token"].exposed is True
+    assert ledger.portfolio("run-1").reserved == Decimal("0.8")
+
+    ledger.record_fill("run-1", buy_fill(now, fill_id="pair-1:no:0", intent_id="pair-1:no", token_id="no-token", price="0.5"))
+    both = {item.token_id: item for item in ledger.load_run("run-1").positions}
+    assert both["yes-token"].exposed is False
+    assert both["no-token"].exposed is False
+    assert ledger.portfolio("run-1").reserved == Decimal(0)
+
+
+def test_resolve_market_pays_the_winner_and_closes_positions(database, now):
+    ledger = LedgerRepository(database)
+    funded(ledger, now)
+    ledger.record_intent("run-1", intent(now))
+    ledger.record_fill("run-1", buy_fill(now, fill_id="buy", intent_id="intent-1", token_id="yes-token"))
+
+    payout = ledger.resolve_market("run-1", "market-1", "yes-token", now + timedelta(hours=1))
+
+    position = ledger.load_run("run-1").positions[0]
+    assert payout == Decimal(2)
+    assert ledger.portfolio("run-1").cash == Decimal("51.2")
+    assert ledger.portfolio("run-1").reserved == Decimal(0)
+    assert position.quantity == Decimal(0)
+    assert position.exposed is False
+    assert position.realized_pnl == Decimal("1.2")
+
+
+def test_resolution_is_idempotent(database, now):
+    ledger = LedgerRepository(database)
+    funded(ledger, now)
+    ledger.record_intent("run-1", intent(now))
+    ledger.record_fill("run-1", buy_fill(now, fill_id="buy", intent_id="intent-1", token_id="yes-token"))
+
+    ledger.resolve_market("run-1", "market-1", "yes-token", now + timedelta(hours=1))
+    settled_cash = ledger.portfolio("run-1").cash
+    second = ledger.resolve_market("run-1", "market-1", "yes-token", now + timedelta(hours=2))
+
+    assert second == Decimal(0)
+    assert ledger.portfolio("run-1").cash == settled_cash
+
+
+def test_mark_position_records_mark_and_unrealized_pnl(database, now):
+    ledger = LedgerRepository(database)
+    funded(ledger, now)
+    ledger.record_intent("run-1", intent(now))
+    ledger.record_fill("run-1", buy_fill(now, fill_id="buy", intent_id="intent-1", token_id="yes-token"))
+
+    ledger.mark_position("run-1", "market-1", "yes-token", Decimal("0.6"), now + timedelta(minutes=1))
+
+    position = ledger.load_run("run-1").positions[0]
+    assert position.mark_price == Decimal("0.6")
+    assert position.marked_at == now + timedelta(minutes=1)
+    assert position.unrealized_pnl == Decimal("0.4")
+
+
+def test_set_conversion_records_eur_metadata(database, now):
+    ledger = LedgerRepository(database)
+    funded(ledger, now)
+
+    ledger.set_conversion("run-1", Decimal("0.92"), now + timedelta(hours=1))
+
+    state = ledger.portfolio("run-1")
+    assert state.eur_per_quote == Decimal("0.92")
+    assert state.conversion_at == now + timedelta(hours=1)
+
+
+def test_v4_schema_is_migrated_to_v5_with_portfolio_and_exposure_columns(tmp_path):
+    path = tmp_path / "paper.sqlite3"
+    database = Database.open(path)
+    assert database.schema_version == 5
+    connection = database.connection
+    connection.execute("DROP TABLE portfolio")
+    for column in ("exposed", "potential_loss", "mark_price", "marked_at"):
+        connection.execute(f"ALTER TABLE positions DROP COLUMN {column}")
+    connection.execute("DELETE FROM schema_migrations WHERE version >= 5")
+    database.close()
+
+    reopened = Database.open(path)
+    assert reopened.schema_version == 5
+    versions = [row[0] for row in reopened.connection.execute("SELECT version FROM schema_migrations ORDER BY version")]
+    assert versions == [1, 2, 3, 4, 5]
+    assert "portfolio" in reopened.table_names()
+    columns = {row[1] for row in reopened.connection.execute("PRAGMA table_info(positions)")}
+    assert {"exposed", "potential_loss", "mark_price", "marked_at"} <= columns
+    reopened.close()

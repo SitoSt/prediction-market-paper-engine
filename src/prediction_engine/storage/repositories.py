@@ -39,6 +39,20 @@ class LoadedRun:
     positions: list[Position]
 
 
+@dataclass(frozen=True)
+class PortfolioState:
+    """Cash, reserved capital, and EUR conversion metadata for one paper run."""
+
+    run_id: str
+    cash: Decimal
+    reserved: Decimal
+    eur_per_quote: Decimal | None
+    conversion_at: datetime | None
+
+
+PAYOUT_PER_SHARE = Decimal(1)
+
+
 class EventRepository:
     def __init__(self, database: Database):
         self.database = database
@@ -197,6 +211,93 @@ class LedgerRepository:
         )
         return cursor.rowcount == 1
 
+    def open_portfolio(
+        self, run_id: str, cash: Decimal, *,
+        eur_per_quote: Decimal | None = None, conversion_at: datetime | None = None,
+    ) -> bool:
+        """Seed a run's paper cash in the venue's native quote currency."""
+        cursor = self.database.connection.execute(
+            """INSERT INTO portfolio(run_id, cash, reserved, eur_per_quote, conversion_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(run_id) DO NOTHING""",
+            (run_id, str(cash), str(Decimal(0)),
+             str(eur_per_quote) if eur_per_quote is not None else None,
+             _timestamp(conversion_at) if conversion_at is not None else None, _now()),
+        )
+        return cursor.rowcount == 1
+
+    def portfolio(self, run_id: str) -> PortfolioState:
+        row = self.database.connection.execute("SELECT * FROM portfolio WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"no open portfolio for run {run_id}")
+        return PortfolioState(
+            run_id=run_id, cash=Decimal(row["cash"]), reserved=Decimal(row["reserved"]),
+            eur_per_quote=Decimal(row["eur_per_quote"]) if row["eur_per_quote"] is not None else None,
+            conversion_at=datetime.fromisoformat(row["conversion_at"]) if row["conversion_at"] is not None else None,
+        )
+
+    def set_conversion(self, run_id: str, eur_per_quote: Decimal, conversion_at: datetime) -> None:
+        cursor = self.database.connection.execute(
+            "UPDATE portfolio SET eur_per_quote = ?, conversion_at = ?, updated_at = ? WHERE run_id = ?",
+            (str(eur_per_quote), _timestamp(conversion_at), _now(), run_id),
+        )
+        if cursor.rowcount == 0:
+            raise KeyError(f"no open portfolio for run {run_id}")
+
+    def mark_position(self, run_id: str, market_id: str, token_id: str, mark_price: Decimal, marked_at: datetime) -> None:
+        cursor = self.database.connection.execute(
+            "UPDATE positions SET mark_price = ?, marked_at = ? WHERE run_id = ? AND market_id = ? AND token_id = ?",
+            (str(mark_price), _timestamp(marked_at), run_id, market_id, token_id),
+        )
+        if cursor.rowcount == 0:
+            raise KeyError(f"unknown position for run {run_id}: {market_id}/{token_id}")
+
+    def resolve_market(self, run_id: str, market_id: str, winning_token_id: str, resolved_at: datetime) -> Decimal:
+        """Settle every open position in a market at the structural binary payout.
+
+        A winning share pays one unit of quote currency and a losing share pays
+        zero; realized PnL moves by ``payout - cost_basis * quantity``. Positions
+        are marked closed (quantity zero, exposure cleared) and the payout
+        credits cash in the same transaction. Re-running is a no-op because
+        closed positions carry no quantity.
+        """
+        connection = self.database.connection
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            portfolio_row = connection.execute("SELECT cash FROM portfolio WHERE run_id = ?", (run_id,)).fetchone()
+            if portfolio_row is None:
+                raise ValueError(f"no open portfolio for run {run_id}")
+            rows = connection.execute(
+                "SELECT token_id, quantity, cost_basis, realized_pnl FROM positions "
+                "WHERE run_id = ? AND market_id = ? AND quantity != '0' ORDER BY token_id",
+                (run_id, market_id),
+            ).fetchall()
+            cash = Decimal(portfolio_row["cash"])
+            total_payout = Decimal(0)
+            with localcontext(LEDGER_DECIMAL_CONTEXT):
+                for row in rows:
+                    quantity = Decimal(row["quantity"])
+                    cost_basis = Decimal(row["cost_basis"])
+                    realized = Decimal(row["realized_pnl"]) if row["realized_pnl"] is not None else Decimal(0)
+                    payout = quantity * PAYOUT_PER_SHARE if row["token_id"] == winning_token_id else Decimal(0)
+                    realized += payout - (cost_basis * quantity)
+                    total_payout += payout
+                    cash += payout
+                    connection.execute(
+                        "UPDATE positions SET quantity = ?, realized_pnl = ?, exposed = 0, potential_loss = '0', "
+                        "updated_at = ? WHERE run_id = ? AND market_id = ? AND token_id = ?",
+                        (str(Decimal(0)), str(realized), _timestamp(resolved_at), run_id, market_id, row["token_id"]),
+                    )
+            reserved = self._recompute_reserved(connection, run_id)
+            connection.execute(
+                "UPDATE portfolio SET cash = ?, reserved = ?, updated_at = ? WHERE run_id = ?",
+                (str(cash), str(reserved), _timestamp(resolved_at), run_id),
+            )
+            connection.execute("COMMIT")
+            return total_payout
+        except BaseException:
+            connection.execute("ROLLBACK")
+            raise
+
     def record_fill(self, run_id: str, fill: Fill) -> bool:
         connection = self.database.connection
         connection.execute("BEGIN IMMEDIATE")
@@ -215,20 +316,30 @@ class LedgerRepository:
             intent = OrderIntent.model_validate_json(intent_row["intent_json"])
             if intent.market_id != fill.market_id or intent.token_id != fill.token_id:
                 raise ValueError("fill does not match its intent market and token")
+            portfolio_row = connection.execute(
+                "SELECT cash FROM portfolio WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if portfolio_row is None:
+                raise ValueError(f"no open portfolio for run {run_id}")
             connection.execute(
                 """INSERT INTO fills(fill_id, run_id, intent_id, market_id, token_id, filled_at, quantity, price, fee, fill_json)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (fill.fill_id, run_id, fill.intent_id, fill.market_id, fill.token_id, _timestamp(fill.filled_at),
                  str(fill.quantity), str(fill.price), str(fill.fee), _json(fill)),
             )
-            self._update_position(connection, run_id, intent, fill)
+            cash = self._apply_fill(connection, run_id, intent, fill, Decimal(portfolio_row["cash"]))
+            reserved = self._recompute_reserved(connection, run_id)
+            connection.execute(
+                "UPDATE portfolio SET cash = ?, reserved = ?, updated_at = ? WHERE run_id = ?",
+                (str(cash), str(reserved), _timestamp(fill.filled_at), run_id),
+            )
             connection.execute("COMMIT")
             return True
         except BaseException:
             connection.execute("ROLLBACK")
             raise
 
-    def _update_position(self, connection, run_id: str, intent: OrderIntent, fill: Fill) -> None:
+    def _apply_fill(self, connection, run_id: str, intent: OrderIntent, fill: Fill, cash: Decimal) -> Decimal:
         current = connection.execute(
             "SELECT quantity, cost_basis, realized_pnl FROM positions WHERE run_id = ? AND market_id = ? AND token_id = ?",
             (run_id, fill.market_id, fill.token_id),
@@ -239,22 +350,60 @@ class LedgerRepository:
         # Ledger values use this fixed precision and banker's rounding regardless of a caller's Decimal context.
         with localcontext(LEDGER_DECIMAL_CONTEXT):
             if intent.side == "buy":
+                cost = (fill.quantity * fill.price) + fill.fee
+                if cash < cost:
+                    raise ValueError(f"insufficient paper cash for run {run_id}: need {cost}, have {cash}")
+                cash -= cost
                 new_quantity = quantity + fill.quantity
                 new_cost_basis = ((quantity * cost_basis) + (fill.quantity * fill.price) + fill.fee) / new_quantity
             else:
                 if fill.quantity > quantity:
                     raise ValueError("sell fill exceeds open paper position")
+                cash += (fill.quantity * fill.price) - fill.fee
                 new_quantity = quantity - fill.quantity
                 new_cost_basis = cost_basis
                 realized += ((fill.price - cost_basis) * fill.quantity) - fill.fee
+            exposed, potential_loss = self._exposure(
+                connection, run_id, intent, fill.market_id, fill.token_id, new_quantity, new_cost_basis
+            )
         connection.execute(
-            """INSERT INTO positions(run_id, market_id, token_id, outcome, quantity, cost_basis, realized_pnl, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """INSERT INTO positions(run_id, market_id, token_id, outcome, quantity, cost_basis, realized_pnl,
+               exposed, potential_loss, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(run_id, market_id, token_id) DO UPDATE SET outcome=excluded.outcome,
                quantity=excluded.quantity, cost_basis=excluded.cost_basis, realized_pnl=excluded.realized_pnl,
-               updated_at=excluded.updated_at""",
-            (run_id, fill.market_id, fill.token_id, intent.outcome, str(new_quantity), str(new_cost_basis), str(realized), _timestamp(fill.filled_at)),
+               exposed=excluded.exposed, potential_loss=excluded.potential_loss, updated_at=excluded.updated_at""",
+            (run_id, fill.market_id, fill.token_id, intent.outcome, str(new_quantity), str(new_cost_basis),
+             str(realized), 1 if exposed else 0, str(potential_loss), _timestamp(fill.filled_at)),
         )
+        return cash
+
+    def _exposure(
+        self, connection, run_id: str, intent: OrderIntent, market_id: str, token_id: str,
+        quantity: Decimal, cost_basis: Decimal,
+    ) -> tuple[bool, Decimal]:
+        exposed = quantity > 0
+        potential_loss = cost_basis * quantity
+        pair_id = intent.risk_constraints.get("pair_id")
+        if exposed and isinstance(pair_id, str) and pair_id:
+            sibling = connection.execute(
+                "SELECT 1 FROM positions WHERE run_id = ? AND market_id = ? AND token_id != ? AND quantity != '0'",
+                (run_id, market_id, token_id),
+            ).fetchone()
+            if sibling is not None:
+                connection.execute(
+                    "UPDATE positions SET exposed = 0, potential_loss = '0' "
+                    "WHERE run_id = ? AND market_id = ? AND token_id != ?",
+                    (run_id, market_id, token_id),
+                )
+                exposed = False
+        return exposed, potential_loss if exposed else Decimal(0)
+
+    def _recompute_reserved(self, connection, run_id: str) -> Decimal:
+        rows = connection.execute(
+            "SELECT cost_basis, quantity FROM positions WHERE run_id = ? AND exposed = 1", (run_id,)
+        ).fetchall()
+        with localcontext(LEDGER_DECIMAL_CONTEXT):
+            return sum((Decimal(row["cost_basis"]) * Decimal(row["quantity"]) for row in rows), Decimal(0))
 
     def load_run(self, run_id: str) -> LoadedRun:
         row = self.database.connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
@@ -275,6 +424,8 @@ class LedgerRepository:
             position_id=f"{item['run_id']}:{item['market_id']}:{item['token_id']}", market_id=item["market_id"],
             token_id=item["token_id"], outcome=item["outcome"], quantity=item["quantity"],
             cost_basis=item["cost_basis"], updated_at=item["updated_at"], realized_pnl=item["realized_pnl"],
+            exposed=bool(item["exposed"]), potential_loss=item["potential_loss"],
+            mark_price=item["mark_price"], marked_at=item["marked_at"],
         ) for item in self.database.connection.execute(
             "SELECT * FROM positions WHERE run_id = ? ORDER BY market_id, token_id", (run_id,)
         )]

@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal
 
 from pydantic import Field
 
@@ -14,5 +15,6 @@ class Fill(DomainModel):
     price: ProbabilityPrice
     fee: NonNegativeDecimal
     filled_at: datetime
-    latency_ms: NonNegativeDecimal = 0
+    latency_ms: NonNegativeDecimal = Decimal(0)
     status: str = "filled"
+    fee_schedule: dict[str, object] | None = None

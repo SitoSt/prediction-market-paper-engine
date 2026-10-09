@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 _V1_SCHEMA = """
@@ -188,6 +188,9 @@ class Database:
             current = 3
         if current == 3:
             self._migrate_v4()
+            current = 4
+        if current == 4:
+            self._migrate_v5()
 
     def _migrate_v2(self) -> None:
         """Give every historical raw event the same identity used by new appends."""
@@ -324,6 +327,39 @@ class Database:
             raise
         finally:
             self.connection.execute("PRAGMA foreign_keys = ON")
+
+    def _migrate_v5(self) -> None:
+        """Add paper-portfolio cash accounting and per-position exposure state.
+
+        The portfolio row carries the run's native-quote cash, the reserved
+        (exposed) capital recomputed from positions, and explicit EUR
+        conversion metadata; positions gain exposure flags, potential loss, and
+        mark-to-market fields. Purely additive column additions keep every
+        existing run readable.
+        """
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.connection.execute(
+                """CREATE TABLE portfolio (
+                    run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+                    cash TEXT NOT NULL,
+                    reserved TEXT NOT NULL,
+                    eur_per_quote TEXT,
+                    conversion_at TEXT,
+                    updated_at TEXT NOT NULL
+                )"""
+            )
+            self.connection.execute("ALTER TABLE positions ADD COLUMN exposed INTEGER NOT NULL DEFAULT 0")
+            self.connection.execute("ALTER TABLE positions ADD COLUMN potential_loss TEXT NOT NULL DEFAULT '0'")
+            self.connection.execute("ALTER TABLE positions ADD COLUMN mark_price TEXT")
+            self.connection.execute("ALTER TABLE positions ADD COLUMN marked_at TEXT")
+            self.connection.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (5, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
+            )
+            self.connection.execute("COMMIT")
+        except BaseException:
+            self.connection.execute("ROLLBACK")
+            raise
 
     @property
     def schema_version(self) -> int:
