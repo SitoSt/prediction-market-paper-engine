@@ -2,6 +2,8 @@
 
 Orders decided on a snapshot at time t execute on the first snapshot of the SAME pool received at or
 after t + latency (latency 0 executes on the deciding snapshot), priced off that later snapshot.
+A pool is entered at most once per run (a filled entry is final; a rejected entry may be retried), so
+repeated entries on one pump, each quoted against an independent snapshot, cannot inflate the result.
 Cash and the open-position cap are enforced at decision time; pending buys reserve cash. A position
 that can never be sold (`is_unsellable`) stays held, is not retried, and is marked at zero at the end.
 """
@@ -68,6 +70,7 @@ class MemeEngine:
         self.trades: list[MemeTrade] = []
         self._reserved = ZERO
         self._positions: dict[str, _Position] = {}
+        self._entered: set[PoolKey] = set()
         self._pending: list[_Pending] = []
         self._last: dict[PoolKey, PoolSnapshot] = {}
         self._trade_counter = 0
@@ -106,7 +109,7 @@ class MemeEngine:
     # ---------------------------------------------------------------- decisions
 
     def _decide_enter(self, action: Enter, snapshot: PoolSnapshot, key: PoolKey) -> None:
-        if any(order.key == key and order.kind == "buy" for order in self._pending):
+        if key in self._entered or any(order.key == key and order.kind == "buy" for order in self._pending):
             return
         self._position_counter += 1
         position_id = f"p{self._position_counter}"
@@ -155,6 +158,7 @@ class MemeEngine:
             self._record_rejected_buy(order, snapshot.received_timestamp, "insufficient_cash")
             return
         self.cash -= need
+        self._entered.add(order.key)
         self._positions[order.position_id] = _Position(
             order.position_id, order.key, quote.quantity, need, quote.price_usd, snapshot.received_timestamp,
         )

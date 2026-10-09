@@ -205,3 +205,24 @@ def test_no_crash_on_zero_liquidity_snapshots(latency):
     engine = MemeEngine(settings(latency_seconds=latency), Scripted(target="0.02"), run_id="r")
     run(engine, [make_snapshot(at=0, liquidity="0"), make_snapshot(at=6, liquidity="0")])
     assert all(t.status != "filled" for t in engine.trades if t.side == "buy")
+
+
+def test_a_pool_is_entered_at_most_once_per_run():
+    # After a completed round trip the strategy wants back in on the same pump; repeated entries on one
+    # pool would be quoted against independent snapshots and inflate the result.
+    engine = MemeEngine(settings(latency_seconds=0), Scripted(target="0.02"), run_id="r")
+    liquidity = "1000000000000"
+    run(engine, [
+        make_snapshot(at=0, price="0.01", liquidity=liquidity),
+        make_snapshot(at=10, price="0.02", liquidity=liquidity),      # exit
+        make_snapshot(at=20, price="0.01", liquidity=liquidity),      # the strategy would enter again here
+        make_snapshot(at=30, price="0.01", liquidity=liquidity),
+    ])
+    assert [t.side for t in engine.trades if t.status == "filled"] == ["buy", "sell"]
+    assert not [t for t in engine.trades if t.side == "mark"]
+
+
+def test_a_rejected_entry_may_be_retried_on_a_later_snapshot():
+    engine = MemeEngine(settings(latency_seconds=0, max_slippage=0.05), Scripted(), run_id="r")
+    run(engine, [make_snapshot(at=0, liquidity="100"), make_snapshot(at=10, liquidity="100")])
+    assert [t.reason for t in engine.trades if t.status == "rejected"] == ["slippage", "slippage"]
