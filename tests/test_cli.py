@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import pytest
@@ -9,7 +10,6 @@ from prediction_engine.storage.database import Database
 @pytest.mark.parametrize(
     "args, expected",
     [
-        (["replay", "--from", "2026-01-01", "--to", "2026-01-02", "--speed", "2"], "replay service is not implemented"),
         (["report", "--run-id", "abc"], "report service is not implemented"),
     ],
 )
@@ -18,6 +18,51 @@ def test_unimplemented_commands_fail_clearly(args, expected, capsys):
         main(args)
     assert error.value.code == 2
     assert expected in capsys.readouterr().err
+
+
+def test_replay_rejects_a_timestamp_without_timezone(capsys):
+    with pytest.raises(SystemExit) as error:
+        main(["replay", "--from", "2026-01-01", "--to", "2026-01-02"])
+    assert error.value.code == 2
+    assert "must include a timezone" in capsys.readouterr().err
+
+
+def test_replay_rejects_an_inverted_range(capsys):
+    with pytest.raises(SystemExit) as error:
+        main(["replay", "--from", "2026-01-02T00:00:00Z", "--to", "2026-01-01T00:00:00Z"])
+    assert error.value.code == 2
+    assert "must not be earlier" in capsys.readouterr().err
+
+
+def test_replay_requires_a_recorded_database(tmp_path, capsys):
+    with pytest.raises(SystemExit) as error:
+        main(["replay", "--from", "2026-01-01T00:00:00Z", "--to", "2026-01-02T00:00:00Z", "--data-dir", str(tmp_path)])
+    assert error.value.code == 2
+    assert "no paper database" in capsys.readouterr().err
+
+
+def test_replay_writes_a_separate_run_and_never_overwrites_it(tmp_path, capsys):
+    from test_service import (
+        ScriptedConnection,
+        build_service,
+        crossing_messages,
+        run_service,
+    )
+
+    asyncio.run(run_service(build_service(tmp_path, connections=[ScriptedConnection(crossing_messages())])))
+    argv = ["replay", "--from", "2000-01-01T00:00:00Z", "--to", "2100-01-01T00:00:00Z", "--data-dir", str(tmp_path)]
+
+    main([*argv, "--run-id", "replay-cli"])
+
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["run_id"] == "replay-cli"
+    assert summary["status"] == "completed"
+    assert summary["database"] == str(tmp_path / "replay-cli.db")
+    assert (tmp_path / "replay-cli.db").exists()
+    with pytest.raises(SystemExit) as error:
+        main([*argv, "--run-id", "replay-cli"])
+    assert error.value.code == 2
+    assert "already exists" in capsys.readouterr().err
 
 
 def test_record_parser_accepts_storage_and_resume_options():

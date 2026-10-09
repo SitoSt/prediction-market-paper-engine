@@ -165,6 +165,25 @@ class Database:
         database._migrate()
         return database
 
+    @classmethod
+    def open_readonly(cls, path: str | Path) -> Database:
+        """Open an existing, current-schema database without ever writing to it (replay sources)."""
+        database_path = Path(path)
+        if not database_path.exists():
+            raise FileNotFoundError(f"no paper database at {database_path}")
+        connection = sqlite3.connect(f"file:{database_path.resolve().as_posix()}?mode=ro", uri=True, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        database = cls(database_path, connection)
+        try:
+            version = database.schema_version
+        except sqlite3.DatabaseError as exc:
+            connection.close()
+            raise RuntimeError(f"{database_path} is not a paper database: {exc}") from exc
+        if version != SCHEMA_VERSION:
+            connection.close()
+            raise RuntimeError(f"database schema {version} differs from supported schema {SCHEMA_VERSION}; open it with `record` first")
+        return database
+
     def _migrate(self) -> None:
         has_migrations = self.connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"

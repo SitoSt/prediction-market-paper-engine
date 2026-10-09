@@ -15,12 +15,13 @@ Copy `config/example.toml` as a starting point for local settings. Optional read
 ## Commands
 
 ```sh
-prediction-engine record
-prediction-engine replay --from 2026-01-01T00:00:00Z --to 2026-01-02T00:00:00Z --speed 0
-prediction-engine report --run-id RUN_ID
+prediction-engine record [--config FILE] [--data-dir DIR] [--resume RUN_ID]
+prediction-engine status [--run-id RUN_ID]
+prediction-engine replay --from 2026-01-01T00:00:00Z --to 2026-01-02T00:00:00Z [--speed 0] [--run-id ID]
+prediction-engine report --run-id RUN_ID   # not implemented yet
 ```
 
-The project shell currently exposes these commands before their services are implemented, so each exits with a clear not-implemented message.
+`replay` feeds the stored raw events and reference prices of the range (by receipt time) through the same strategy, risk, executor and ledger code as `record`, and writes the result to a separate `DATA_DIR/<run-id>.db`; the source `paper.db` is opened read-only. `--speed 0` is instantaneous, a positive value scales the recorded inter-event delays. `report` still exits with a not-implemented message.
 
 ## Paper assumptions
 

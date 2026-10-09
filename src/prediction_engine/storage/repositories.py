@@ -18,6 +18,7 @@ from prediction_engine.domain import (
     Opportunity,
     OrderIntent,
     Position,
+    ReferencePrice,
     StrategyRun,
 )
 from prediction_engine.risk import RiskDecision
@@ -97,9 +98,34 @@ class EventRepository:
             )
 
 
+    def iter_replay(self, start: datetime, end: datetime) -> Iterator[MarketEvent]:
+        """Events received in ``[start, end]`` in the order the live pipeline processed them.
+
+        Every event is persisted before it is routed, so ``event_row_id`` is the
+        live processing order; receipt time leads so the stream merges correctly
+        with reference prices. Tie-break at equal receipt time: insertion id.
+        """
+        rows = self.database.connection.execute(
+            """SELECT * FROM raw_events WHERE received_timestamp >= ? AND received_timestamp <= ?
+               ORDER BY received_timestamp, event_row_id""",
+            (_timestamp(start), _timestamp(end)),
+        )
+        for row in rows:
+            yield MarketEvent(
+                event_id=row["event_id"], event_type=row["event_type"], raw_payload=json.loads(row["raw_payload_json"]),
+                provider_timestamp=row["provider_timestamp"], received_timestamp=row["received_timestamp"],
+                source=row["source"], schema_version=row["schema_version"], sequence=row["provider_sequence"],
+            )
+
+
 class MarketRepository:
     def __init__(self, database: Database):
         self.database = database
+
+    def load_all(self) -> list[Market]:
+        """Every discovered market as last stored, in a stable order."""
+        rows = self.database.connection.execute("SELECT market_json FROM markets ORDER BY market_id")
+        return [Market.model_validate_json(row["market_json"]) for row in rows]
 
     def upsert(self, market: Market) -> None:
         self.database.connection.execute(
@@ -154,6 +180,23 @@ class ReferencePriceRepository:
             (symbol, provider, value_kind, str(price), _timestamp(provider_timestamp),
              _timestamp(received_timestamp), _json(metadata or {})),
         )
+
+
+    def iter_range(self, start: datetime, end: datetime) -> Iterator[ReferencePrice]:
+        """Reference prices received in ``[start, end]``, in receipt order (insertion id breaks ties)."""
+        rows = self.database.connection.execute(
+            """SELECT * FROM reference_prices WHERE received_timestamp >= ? AND received_timestamp <= ?
+               ORDER BY received_timestamp, reference_id""",
+            (_timestamp(start), _timestamp(end)),
+        )
+        for row in rows:
+            metadata = json.loads(row["metadata_json"])
+            yield ReferencePrice(
+                symbol=row["symbol"], provider=row["provider"], source=metadata.get("source") or row["provider"],
+                value_kind=row["value_kind"], price=Decimal(row["price"]),
+                provider_timestamp=row["provider_timestamp"], received_timestamp=row["received_timestamp"],
+                is_snapshot=bool(metadata.get("is_snapshot", False)),
+            )
 
 
 class OpportunityRepository:

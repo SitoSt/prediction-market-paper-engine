@@ -52,6 +52,7 @@ from prediction_engine.domain import (
     MarketEvent,
     OrderIntent,
     Position,
+    ReferenceFeedAvailability,
     ReferencePrice,
     StrategyRun,
 )
@@ -161,6 +162,26 @@ class HealthState:
         return self.as_dict()
 
 
+class _OfflineReferenceFeed:
+    """Stand-in reference feed for replay: available once a stored price has been ingested."""
+
+    def __init__(self, clock: Callable[[], datetime]):
+        self._clock = clock
+        self._since: datetime | None = None
+
+    def mark_available(self) -> None:
+        if self._since is None:
+            self._since = self._clock()
+
+    @property
+    def availability(self) -> ReferenceFeedAvailability:
+        return ReferenceFeedAvailability(
+            available=self._since is not None,
+            reason=None if self._since is not None else "no reference price replayed yet",
+            since=self._since or self._clock(),
+        )
+
+
 @dataclass
 class _TokenBook:
     state: BookState
@@ -211,6 +232,7 @@ class RecordService:
         self._reference_last_event_at: datetime | None = None
         self._reference_was_usable = False
         self._reference_failure: str | None = None
+        self._extra_metrics: dict[str, object] = {}
         self._momentum_disabled_logged = False
         self._live_pairs: dict[str, tuple[str, datetime]] = {}
         self._filled_pair_legs: dict[str, set[str]] = {}
@@ -268,7 +290,7 @@ class RecordService:
         self.risk_decisions = RiskDecisionRepository(self._db)
         self.ledger = LedgerRepository(self._db)
 
-    def _start_run(self, resume_run_id: str | None) -> None:
+    def _start_run(self, resume_run_id: str | None, *, run_id: str | None = None) -> None:
         started = self._clock()
         if resume_run_id is not None:
             self.run_id = resume_run_id
@@ -279,7 +301,7 @@ class RecordService:
             )
             self._log(logging.INFO, "run_resumed", positions=len(self.ledger.open_positions(self.run_id)), status=loaded.run.status)
             return
-        self.run_id = f"run-{started:%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:8]}"
+        self.run_id = run_id or f"run-{started:%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:8]}"
         bankroll = Decimal(str(self.config.paper_bankrolls_eur[0]))
         run = StrategyRun(
             run_id=self.run_id, strategy=RUN_STRATEGY_NAME, strategy_version=RUN_STRATEGY_VERSION,
@@ -296,7 +318,51 @@ class RecordService:
             "config_identity": config_fingerprint(self.config),
             "strategies": {strategy.name: strategy.config_identity for strategy in self.strategies},
             "eur_conversion": "parity: 1 quote = 1 EUR (paper assumption, not market data)",
+            **self._extra_metrics,
         }
+
+    # ---------------------------------------------------------- offline session
+
+    def begin_offline_session(
+        self, markets: Sequence[Market], *, run_id: str, metrics: dict[str, object] | None = None,
+    ) -> None:
+        """Open a feedless session that replays stored events through the live pipeline.
+
+        Used by replay: the same routing, strategy, risk, executor, and ledger
+        code runs as in ``run``, but events come from ``ingest`` and nothing
+        touches the network. The injected clock supplies the run's lifecycle times.
+        """
+        self._extra_metrics = dict(metrics or {})
+        self._db = Database.open(self._db_path)
+        self._init_repositories()
+        try:
+            self._start_run(None, run_id=run_id)
+            for market in markets:
+                self._markets[market.market_id] = market
+                for token_id in market.token_ids:
+                    self._token_market[token_id] = market.market_id
+                self.markets.upsert(market)
+        except BaseException:
+            self._close_database()
+            raise
+        self._reference_feed = _OfflineReferenceFeed(self._clock)
+
+    def ingest(self, item: MarketEvent | ReferencePrice) -> None:
+        """Route one stored event or reference price exactly as the live loop would."""
+        if isinstance(item, ReferencePrice):
+            assert isinstance(self._reference_feed, _OfflineReferenceFeed)
+            self._reference_feed.mark_available()
+            self._accept_reference_price(item)
+        else:
+            self._process_market_event(item)
+
+    def end_offline_session(self, status: str, stop_reason: str) -> StrategyRun:
+        self._finalize(status, stop_reason)
+        database = Database.open_readonly(self._db_path)
+        try:
+            return LedgerRepository(database).load_run(self.run_id).run
+        finally:
+            database.connection.close()
 
     # -------------------------------------------------------------- supervise
 
@@ -405,7 +471,7 @@ class RecordService:
     def _accept_reference_price(self, price: ReferencePrice) -> None:
         self.references.record(
             price.symbol, price.provider, price.value_kind, price.price,
-            price.provider_timestamp, price.received_timestamp, metadata={"is_snapshot": price.is_snapshot},
+            price.provider_timestamp, price.received_timestamp, metadata={"is_snapshot": price.is_snapshot, "source": price.source},
         )
         self.risk.observe_reference(price)
         history = self._reference_history.setdefault(price.symbol, deque(maxlen=REFERENCE_HISTORY_LIMIT))
