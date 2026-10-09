@@ -111,11 +111,11 @@ def pair_intent(now: datetime, *, intent_id: str, token_id: str, outcome: str, p
 def test_open_migrates_current_schema_and_reopens_existing_database(tmp_path, now):
     path = tmp_path / "paper.sqlite3"
     first = Database.open(path)
-    assert first.schema_version == 5
+    assert first.schema_version == 6
     first.close()
 
     reopened = Database.open(path)
-    assert reopened.schema_version == 5
+    assert reopened.schema_version == 6
     assert "raw_events" in reopened.table_names()
     assert "risk_decisions" in reopened.table_names()
     assert "portfolio" in reopened.table_names()
@@ -220,7 +220,7 @@ def test_checkpoint_backup_and_recovery_preserve_committed_ledger(tmp_path, now)
     database.close()
 
     recovered = Database.open(backup)
-    assert recovered.schema_version == 5
+    assert recovered.schema_version == 6
     assert LedgerRepository(recovered).load_run("run-1").fills == [fill(now)]
     recovered.close()
 
@@ -254,10 +254,10 @@ def test_v2_schema_is_migrated_to_v3_with_risk_decisions(tmp_path):
 
     reopened = Database.open(path)
     # The v3 step runs (risk_decisions returns) and the chain continues to the current version.
-    assert reopened.schema_version == 5
+    assert reopened.schema_version == 6
     assert "risk_decisions" in reopened.table_names()
     versions = [row[0] for row in reopened.connection.execute("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2, 3, 4, 5]
+    assert versions == [1, 2, 3, 4, 5, 6]
     reopened.close()
 
 
@@ -351,7 +351,7 @@ def test_fill_for_an_intent_unknown_to_the_run_still_fails_loudly(database, now)
 def test_v3_schema_is_migrated_to_v4_with_run_scoped_primary_keys(tmp_path):
     path = tmp_path / "paper.sqlite3"
     database = Database.open(path)
-    assert database.schema_version == 5
+    assert database.schema_version == 6
     connection = database.connection
     connection.execute("PRAGMA foreign_keys = OFF")
     connection.executescript(
@@ -401,6 +401,7 @@ def test_v3_schema_is_migrated_to_v4_with_run_scoped_primary_keys(tmp_path):
         ALTER TABLE positions DROP COLUMN potential_loss;
         ALTER TABLE positions DROP COLUMN mark_price;
         ALTER TABLE positions DROP COLUMN marked_at;
+        ALTER TABLE risk_decisions DROP COLUMN blocked_by;
         DELETE FROM schema_migrations WHERE version >= 4;
         """
     )
@@ -408,9 +409,9 @@ def test_v3_schema_is_migrated_to_v4_with_run_scoped_primary_keys(tmp_path):
     database.close()
 
     reopened = Database.open(path)
-    assert reopened.schema_version == 5
+    assert reopened.schema_version == 6
     versions = [row[0] for row in reopened.connection.execute("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2, 3, 4, 5]
+    assert versions == [1, 2, 3, 4, 5, 6]
     assert reopened.connection.execute("SELECT COUNT(*) FROM opportunities").fetchone()[0] == 1
     assert reopened.connection.execute("SELECT COUNT(*) FROM intents").fetchone()[0] == 1
     assert reopened.connection.execute("SELECT COUNT(*) FROM fills").fetchone()[0] == 1
@@ -597,22 +598,62 @@ def test_set_conversion_records_eur_metadata(database, now):
 def test_v4_schema_is_migrated_to_v5_with_portfolio_and_exposure_columns(tmp_path):
     path = tmp_path / "paper.sqlite3"
     database = Database.open(path)
-    assert database.schema_version == 5
+    assert database.schema_version == 6
     connection = database.connection
     connection.execute("DROP TABLE portfolio")
     for column in ("exposed", "potential_loss", "mark_price", "marked_at"):
         connection.execute(f"ALTER TABLE positions DROP COLUMN {column}")
+    connection.execute("ALTER TABLE risk_decisions DROP COLUMN blocked_by")
     connection.execute("DELETE FROM schema_migrations WHERE version >= 5")
     database.close()
 
     reopened = Database.open(path)
-    assert reopened.schema_version == 5
+    assert reopened.schema_version == 6
     versions = [row[0] for row in reopened.connection.execute("SELECT version FROM schema_migrations ORDER BY version")]
-    assert versions == [1, 2, 3, 4, 5]
+    assert versions == [1, 2, 3, 4, 5, 6]
     assert "portfolio" in reopened.table_names()
     columns = {row[1] for row in reopened.connection.execute("PRAGMA table_info(positions)")}
     assert {"exposed", "potential_loss", "mark_price", "marked_at"} <= columns
     reopened.close()
+
+
+def test_v5_schema_is_migrated_to_v6_with_blocked_by_column(tmp_path):
+    path = tmp_path / "paper.sqlite3"
+    database = Database.open(path)
+    assert database.schema_version == 6
+    connection = database.connection
+    connection.execute("ALTER TABLE risk_decisions DROP COLUMN blocked_by")
+    connection.execute("DELETE FROM schema_migrations WHERE version >= 6")
+    database.close()
+
+    reopened = Database.open(path)
+    assert reopened.schema_version == 6
+    versions = [row[0] for row in reopened.connection.execute("SELECT version FROM schema_migrations ORDER BY version")]
+    assert versions == [1, 2, 3, 4, 5, 6]
+    columns = {row[1] for row in reopened.connection.execute("PRAGMA table_info(risk_decisions)")}
+    assert "blocked_by" in columns
+    reopened.close()
+
+
+def test_reopen_run_clears_terminal_lifecycle_fields(database, now):
+    ledger = LedgerRepository(database)
+    ledger.record_run(run(now))
+    ledger.close_run("run-1", ended_at=now, status="stopped", stop_reason="market_feed_ended")
+    started_before = database.connection.execute("SELECT started_at FROM runs WHERE run_id = 'run-1'").fetchone()["started_at"]
+
+    ledger.reopen_run("run-1")
+
+    row = database.connection.execute("SELECT * FROM runs WHERE run_id = 'run-1'").fetchone()
+    assert row["status"] == "running"
+    assert row["ended_at"] is None
+    assert row["stop_reason"] is None
+    assert row["started_at"] == started_before, "a resume keeps the run's original identity and start time"
+
+
+def test_reopen_run_rejects_an_unknown_run(database):
+    ledger = LedgerRepository(database)
+    with pytest.raises(KeyError):
+        ledger.reopen_run("missing-run")
 
 
 def test_unequal_pair_legs_expose_only_the_naked_excess(database, now):

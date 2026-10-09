@@ -117,6 +117,20 @@ class ScriptedWebSocket:
         return connection
 
 
+class AclosingTransport:
+    """Wraps a websocket transport and counts ``aclose`` teardown calls."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.closed = 0
+
+    async def connect(self, url):
+        return await self._inner.connect(url)
+
+    async def aclose(self):
+        self.closed += 1
+
+
 class RaisingStrategy:
     name = "fixture-raising"
     version = "1"
@@ -252,13 +266,18 @@ def make_config(tmp_path):
     )
 
 
-def build_service(tmp_path, *, connections, strategies=None, config=None, http_pages=None, reference_connections=None, **overrides):
+def build_service(
+    tmp_path, *, connections=None, strategies=None, config=None, http_pages=None,
+    reference_connections=None, discovery_transport=None, market_transport=None, **overrides,
+):
     config = config or make_config(tmp_path)
     service = RecordService(
         config,
         database_path=tmp_path / "paper.db",
-        market_ws_transport=ScriptedWebSocket(connections),
-        discovery_transport=FixtureHttp(http_pages or [{"markets": [MARKET], "next_cursor": None}]),
+        market_ws_transport=market_transport if market_transport is not None else ScriptedWebSocket(connections or []),
+        discovery_transport=discovery_transport if discovery_transport is not None else FixtureHttp(
+            http_pages or [{"markets": [MARKET], "next_cursor": None}]
+        ),
         reference_ws_transport=ScriptedWebSocket(reference_connections) if reference_connections is not None else None,
         strategies=strategies,
         heartbeat_seconds=overrides.pop("heartbeat_seconds", 3600.0),
@@ -465,6 +484,13 @@ async def test_resume_skips_intent_when_fills_already_exist(tmp_path):
     db = open_db(tmp_path)
     after = rows(db, "SELECT fill_id FROM fills ORDER BY fill_id")
     assert after == before, "an intent with existing fills must never be executed again"
+    skipped = db.connection.execute(
+        "SELECT allowed, blocked_by, reason_code FROM risk_decisions WHERE intent_id = ? ORDER BY decision_id DESC LIMIT 1",
+        (intent_id,),
+    ).fetchone()
+    assert skipped["allowed"] == 1
+    assert skipped["blocked_by"] == "existing_fills", "the resume skip must be persisted as a gated decision"
+    assert skipped["reason_code"] is None
     db.close()
 
 
@@ -942,3 +968,266 @@ async def test_health_reports_disconnected_after_feed_ends(tmp_path):
 
     assert service.health().market_connected is False
     assert service.health().synchronized_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelling_run_reaps_child_tasks_without_closed_db_writes(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG, logger="prediction_engine")
+    connection = ScriptedConnection([], linger=5.0)
+    service = build_service(tmp_path, connections=[connection])
+
+    task = asyncio.create_task(service.run())
+    for _ in range(200):
+        await asyncio.sleep(0.005)
+        if any(candidate.get_name() == "market-feed" for candidate in asyncio.all_tasks()):
+            break
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # Let any cancelled child finish unwinding before inspecting the task set.
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    leaked = {
+        candidate.get_name()
+        for candidate in asyncio.all_tasks()
+        if candidate is not asyncio.current_task() and not candidate.done()
+    }
+    assert "market-feed" not in leaked, f"supervisor cancellation leaked feed tasks: {leaked}"
+    assert "heartbeat" not in leaked, f"supervisor cancellation leaked the heartbeat task: {leaked}"
+    assert service.is_closed
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert "Cannot operate on a closed database" not in logged
+
+
+def bankroll_config(tmp_path, bankroll, **limits):
+    return AppConfig(
+        assets=["BTC"],
+        data_dir=tmp_path,
+        feed=FeedSettings(reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001, timeout_seconds=1),
+        reference_feed=ReferenceFeedSettings(reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001, timeout_seconds=1),
+        latency_ms=500,
+        max_book_age_seconds=5,
+        paper_bankrolls_eur=[bankroll],
+        risk=RiskLimits(**limits),
+    )
+
+
+@pytest.mark.asyncio
+async def test_cash_exhaustion_does_not_kill_the_run(tmp_path):
+    events = [
+        [{"intent_id": f"buy-{index}", "token_id": "yes-token", "opportunity_id": f"o{index}", "pair_id": None,
+          "quantity": "1", "limit_price": "0.50"}]
+        for index in range(6)
+    ]
+    messages = [book_message("yes-token", event_id=f"ev{index}") for index in range(6)]
+    service = build_service(
+        tmp_path,
+        connections=[ScriptedConnection(messages)],
+        strategies=[ScriptedIntentsStrategy(events)],
+        config=bankroll_config(tmp_path, 1.0),
+    )
+
+    run_id = await run_service(service)
+
+    db = open_db(tmp_path)
+    run = db.connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    assert run["status"] == "stopped", "running out of paper cash must never fail the run"
+    assert run["stop_reason"] == "market_feed_ended"
+    decisions = rows(db, "SELECT reason_code FROM risk_decisions")
+    assert any(decision["reason_code"] == "insufficient_cash" for decision in decisions), (
+        "the cash bound must surface as a persisted rejection, not a crash"
+    )
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_ledger_cash_shortfall_is_rejected_not_fatal(tmp_path, caplog):
+    caplog.set_level(logging.ERROR, logger="prediction_engine")
+    strategy = ScriptedIntentsStrategy([[
+        {"intent_id": "edge-buy", "token_id": "yes-token", "opportunity_id": "edge", "pair_id": None,
+         "quantity": "1", "limit_price": "0.50"},
+    ]])
+    # limit == cash == 0.50 so the risk cash gate passes exactly; the taker fee
+    # makes the ledger cost 0.505 and only the service-level catch can save it.
+    message = book_message("yes-token", bid=("0.48", "10"), ask=("0.50", "10"), event_id="edge-ev")
+    service = build_service(
+        tmp_path,
+        connections=[ScriptedConnection([message])],
+        strategies=[strategy],
+        config=bankroll_config(tmp_path, 0.5),
+    )
+
+    run_id = await run_service(service)
+
+    db = open_db(tmp_path)
+    run = db.connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    assert run["status"] == "stopped"
+    rejected = [decision for decision in rows(db, "SELECT allowed, reason_code FROM risk_decisions")
+                if decision["reason_code"] == "insufficient_cash"]
+    assert rejected, "the ledger's cash shortfall must be persisted as a rejection"
+    assert rejected[0]["allowed"] == 0
+    assert rows(db, "SELECT * FROM fills") == []
+    db.close()
+    assert any("execution_rejected_insufficient_cash" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_reference_feed_escape_marks_unavailable_with_reason(tmp_path, caplog):
+    caplog.set_level(logging.ERROR, logger="prediction_engine")
+    config = make_config(tmp_path)
+    config = config.model_copy(update={
+        "reference_feed": ReferenceFeedSettings(
+            api_key=SecretStr("read-key-abc"), api_secret=SecretStr("read-secret-xyz"),
+            api_passphrase=SecretStr("read-pass-123"),
+            reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001, timeout_seconds=1,
+        ),
+    })
+    # A RuntimeError is outside the reference feed's reconnect vocabulary, so it
+    # escapes ``subscribe``; availability must still drop with the reason.
+    connection = ScriptedConnection([], error=RuntimeError("protocol blew up"))
+    service = build_service(
+        tmp_path,
+        connections=[ScriptedConnection(crossing_messages(), linger=0.1)],
+        config=config,
+        reference_connections=[connection],
+    )
+
+    await run_service(service)
+
+    assert service.health().reference_available is False
+    assert "protocol blew up" in (service.health().reference_reason or "")
+    assert any("reference_feed_failed" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_unrealized_naked_loss_marks_equity_and_trips_daily_loss(tmp_path):
+    strategy = ScriptedIntentsStrategy([
+        [{"intent_id": "long", "token_id": "yes-token", "opportunity_id": "o1", "pair_id": None,
+          "quantity": "1", "limit_price": "0.40"}],
+        [{"intent_id": "after-drop", "token_id": "yes-token", "opportunity_id": "o2", "pair_id": None,
+          "quantity": "1", "limit_price": "0.40"}],
+    ])
+    messages = [
+        book_message("yes-token", event_id="mark-0"),
+        book_message("yes-token", bid=("0.10", "10"), ask=("0.12", "10"), event_id="mark-1"),
+    ]
+    service = build_service(
+        tmp_path,
+        connections=[ScriptedConnection(messages)],
+        strategies=[strategy],
+        config=risk_config(tmp_path, max_daily_loss_eur=0.1, max_drawdown_eur=10),
+    )
+
+    await run_service(service)
+
+    db = open_db(tmp_path)
+    decisions = {decision["intent_id"]: decision for decision in rows(
+        db, "SELECT intent_id, allowed, reason_code FROM risk_decisions")}
+    assert decisions["long"]["allowed"] == 1
+    assert decisions["after-drop"]["allowed"] == 0
+    assert decisions["after-drop"]["reason_code"] == "daily_loss_exceeded", (
+        "an unrealized naked loss marked from the book must move equity and trip the daily-loss circuit"
+    )
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_pair_gate_skip_is_persisted_as_a_blocked_decision(tmp_path):
+    strategy = ScriptedIntentsStrategy([
+        [{"intent_id": "pair-a:yes-token", "token_id": "yes-token", "opportunity_id": "pair-a", "limit_price": "0.40"}],
+        [{"intent_id": "pair-b:no-token", "token_id": "no-token", "opportunity_id": "pair-b", "limit_price": "0.55"}],
+    ])
+    service = build_service(
+        tmp_path,
+        connections=[ScriptedConnection(crossing_messages())],
+        strategies=[strategy],
+    )
+
+    await run_service(service)
+
+    db = open_db(tmp_path)
+    row = db.connection.execute(
+        "SELECT allowed, blocked_by, reason_code FROM risk_decisions WHERE intent_id = 'pair-b:no-token'"
+    ).fetchone()
+    assert row is not None, "the gated intent must still leave a decision row"
+    assert row["allowed"] == 1, "the risk verdict itself was allowed"
+    assert row["blocked_by"] == "pair_in_flight"
+    assert row["reason_code"] is None
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_run_closes_injected_transports_on_normal_exit(tmp_path):
+    transport = AclosingTransport(ScriptedWebSocket([ScriptedConnection(crossing_messages())]))
+    service = build_service(tmp_path, market_transport=transport)
+
+    await run_service(service)
+
+    assert transport.closed == 1, "the injected transport pool must be released on exit"
+
+
+@pytest.mark.asyncio
+async def test_run_closes_injected_transports_on_failure(tmp_path):
+    transport = AclosingTransport(ScriptedWebSocket([RuntimeError("connect boom")]))
+    service = build_service(tmp_path, market_transport=transport)
+
+    with pytest.raises(RuntimeError):
+        await run_service(service)
+
+    assert transport.closed == 1, "a failed run must still release the injected transport pool"
+
+
+@pytest.mark.asyncio
+async def test_market_feed_failure_finalizes_run_failed_with_reason(tmp_path):
+    service = build_service(tmp_path, connections=[RuntimeError("connect boom")])
+
+    with pytest.raises(RuntimeError):
+        await run_service(service)
+
+    db = open_db(tmp_path)
+    run = db.connection.execute("SELECT * FROM runs").fetchone()
+    assert run["status"] == "failed"
+    assert run["stop_reason"] == "RuntimeError"
+    assert run["ended_at"] is not None
+    db.close()
+    assert service.is_closed
+
+
+@pytest.mark.asyncio
+async def test_injected_clock_sets_run_lifecycle_timestamps(tmp_path):
+    fixed = datetime(2026, 10, 8, 12, 0, 0, tzinfo=UTC)
+    service = build_service(
+        tmp_path,
+        connections=[ScriptedConnection(crossing_messages())],
+        clock=lambda: fixed,
+    )
+
+    run_id = await run_service(service)
+
+    db = open_db(tmp_path)
+    run = db.connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    assert run["started_at"] == "2026-10-08T12:00:00+00:00"
+    assert run["ended_at"] == "2026-10-08T12:00:00+00:00"
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_resumed_complete_set_does_not_double_buy(tmp_path):
+    messages = crossing_messages()
+    first = build_service(tmp_path, connections=[ScriptedConnection(list(messages))])
+    run_id = await run_service(first)
+
+    db = open_db(tmp_path)
+    before = rows(db, "SELECT fill_id FROM fills ORDER BY fill_id")
+    db.close()
+    assert before, "the first session must record fills to make the resume guard meaningful"
+
+    resumed = build_service(tmp_path, connections=[ScriptedConnection(list(messages))])
+    await run_service(resumed, resume_run_id=run_id)
+
+    db = open_db(tmp_path)
+    after = rows(db, "SELECT fill_id FROM fills ORDER BY fill_id")
+    assert after == before, "replaying the same crossing book after a resume must not buy the pair twice"
+    db.close()

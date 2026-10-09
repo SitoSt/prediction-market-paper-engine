@@ -414,6 +414,39 @@ def test_aggregate_exposure_over_limit_blocks(now):
     assert rejection(decision) is RiskReason.AGGREGATE_LIMIT_EXCEEDED
 
 
+def test_buy_over_available_cash_blocks(now):
+    decision = make_engine().evaluate(
+        make_intent(now), make_market(), make_book(now),
+        make_portfolio(available_cash_eur=Decimal("4.99")), now,
+    )
+    assert rejection(decision) is RiskReason.INSUFFICIENT_CASH
+
+
+def test_buy_at_available_cash_allows(now):
+    decision = make_engine().evaluate(
+        make_intent(now), make_market(), make_book(now),
+        make_portfolio(available_cash_eur=Decimal("5")), now,
+    )
+    assert decision.allowed is True
+
+
+def test_missing_available_cash_skips_the_gate(now):
+    decision = make_engine().evaluate(
+        make_intent(now), make_market(), make_book(now), make_portfolio(), now,
+    )
+    assert decision.allowed is True
+
+
+def test_sell_is_not_gated_by_available_cash(now):
+    book = make_book(now, snapshot=BookSnapshot(
+        token_id="yes-token", sequence=1, bids={"0.51": "100"}, asks={"0.55": "100"}))
+    decision = make_engine().evaluate(
+        make_intent(now, side="sell"), make_market(), book,
+        make_portfolio(available_cash_eur=Decimal(0)), now,
+    )
+    assert decision.allowed is True
+
+
 def test_spread_at_limit_allows(now):
     engine = make_engine(max_spread=0.04)
     decision = engine.evaluate(make_intent(now), make_market(), make_book(now), make_portfolio(), now)

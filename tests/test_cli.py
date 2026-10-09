@@ -54,6 +54,41 @@ def test_status_reports_missing_database(tmp_path, capsys):
     assert "no paper database" in json.loads(capsys.readouterr().out)["error"]
 
 
+def test_record_config_load_error_exits_clearly(tmp_path, capsys):
+    with pytest.raises(SystemExit) as error:
+        main(["record", "--config", str(tmp_path / "missing.toml")])
+    assert error.value.code == 2
+    assert "Invalid configuration" in capsys.readouterr().err
+
+
+def test_run_record_applies_data_dir_override(tmp_path, monkeypatch):
+    captured = {}
+
+    class StubService:
+        def __init__(self, config, **kwargs):
+            captured["config"] = config
+
+        async def run(self, resume_run_id=None, stop_event=None):
+            captured["resume_run_id"] = resume_run_id
+            return "run-stub"
+
+    class NoopTransport:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr("prediction_engine.cli.RecordService", StubService)
+    monkeypatch.setattr("prediction_engine.cli.WebsocketsTransport", NoopTransport)
+    monkeypatch.setattr("prediction_engine.cli.HttpxTransport", NoopTransport)
+
+    main(["record", "--data-dir", str(tmp_path), "--log-level", "ERROR"])
+
+    assert captured["config"].data_dir == tmp_path
+    assert captured["resume_run_id"] is None
+
+
 def test_status_summarizes_the_latest_run(tmp_path, capsys):
     database = Database.open(tmp_path / "paper.db")
     database.connection.execute(
