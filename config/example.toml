@@ -18,6 +18,8 @@ reconnect_max_seconds = 30
 
 [paper]
 paper_bankrolls_eur = [50, 100]
+# Canonical book-age bound (seconds) enforced by the paper executor at execution time.
+max_book_age_seconds = 5
 
 [strategy]
 # Experimental placeholders only. No strategy is proven profitable.

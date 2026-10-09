@@ -37,11 +37,15 @@ def make_intent(now, **overrides) -> OrderIntent:
     return OrderIntent(**fields)
 
 
-def make_book(now, asks=None, **overrides) -> BookObservation:
+def make_book(now, asks=None, bids=None, **overrides) -> BookObservation:
     token_id = overrides.get("token_id", "yes-token")
     fields = {
         "market_id": "market-1", "token_id": token_id,
-        "snapshot": BookSnapshot(token_id=token_id, sequence=1, bids={}, asks=asks or {"0.40": "10"}),
+        "snapshot": BookSnapshot(
+            token_id=token_id, sequence=1,
+            bids=bids if bids is not None else {},
+            asks=asks if asks is not None else {"0.40": "10"},
+        ),
         "provider_timestamp": now, "received_timestamp": now,
         "connected": True, "synchronized": True,
     }
@@ -461,3 +465,40 @@ def test_identical_inputs_produce_identical_results(now):
 
     assert first == second
     assert [fill.fill_id for fill in first.fills] == [fill.fill_id for fill in second.fills]
+
+
+# --- price cap at-limit boundaries -------------------------------------------------
+
+def test_a_buy_level_exactly_at_the_price_cap_fills(now):
+    intent = make_intent(now, limit_price="0.40", quantity="4")
+    result = make_executor().execute(intent, now, make_book(now, asks={"0.40": "10"}), make_schedule())
+
+    assert result.status is ExecutionStatus.FILLED
+    assert result.filled_quantity == Decimal(4)
+    assert result.average_price == Decimal("0.40")
+
+
+def test_a_sell_level_exactly_at_the_price_cap_fills(now):
+    intent = make_intent(now, side="sell", limit_price="0.40", quantity="4")
+    result = make_executor().execute(
+        intent, now, make_book(now, asks={}, bids={"0.40": "10"}), make_schedule(),
+    )
+
+    assert result.status is ExecutionStatus.FILLED
+    assert result.filled_quantity == Decimal(4)
+    assert result.average_price == Decimal("0.40")
+
+
+def test_expired_attempts_are_pruned_from_the_in_flight_guard(now):
+    executor = make_executor()
+    executor.execute(make_intent(now), now, make_book(now), make_schedule())
+    assert "intent-1" in executor.consumed_intent_ids
+
+    later = now + timedelta(seconds=31)
+    executor.execute(
+        make_intent(later, intent_id="intent-2", expires_at=later + timedelta(seconds=30)),
+        later, make_book(later), make_schedule(),
+    )
+
+    assert "intent-1" not in executor.consumed_intent_ids
+    assert "intent-2" in executor.consumed_intent_ids

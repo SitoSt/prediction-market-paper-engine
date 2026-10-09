@@ -1,5 +1,5 @@
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 import pytest
 
@@ -131,3 +131,23 @@ def test_fee_schedule_round_trips_through_the_ledger(ledger, now):
     assert loaded.fills[0].fee == expected_fee
     expected_cost = (Decimal(4) * Decimal("0.40")) + expected_fee
     assert ledger.portfolio("run-1").cash == Decimal(50) - expected_cost
+
+
+def test_execution_ledger_and_resolution_ignore_a_hostile_decimal_context(ledger, now):
+    funded_run(ledger, now)
+    intent = make_intent(now)
+    ledger.record_intent("run-1", intent)
+    schedule = make_schedule(rate="0.02")
+
+    with localcontext() as context:
+        context.prec = 1
+        result = make_executor().execute(intent, now, make_book(now), schedule)
+        for fill in result.fills:
+            ledger.record_fill("run-1", fill)
+        payout = ledger.resolve_market("run-1", "market-1", "yes-token", now + timedelta(hours=1))
+
+    assert result.total_fee == Decimal("0.0192")
+    assert result.average_price == Decimal("0.40")
+    assert payout == Decimal(4)
+    assert ledger.portfolio("run-1").cash == Decimal(50) - Decimal("1.6192") + Decimal(4)
+    assert ledger.load_run("run-1").positions[0].realized_pnl == Decimal("2.3808")

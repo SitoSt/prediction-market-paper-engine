@@ -184,6 +184,7 @@ class PaperExecutor:
         fee_schedule: FeeSchedule | UnknownFee,
     ) -> ExecutionResult:
         execution_at = self._validate_inputs(intent, decision_time, book_at_execution)
+        self._prune_attempts(execution_at)
         requested = intent.quantity
         base: dict = {
             "intent_id": intent.intent_id,
@@ -348,6 +349,13 @@ class PaperExecutor:
             and execution_at <= attempt.expires_at
             for attempt in self._attempts.values()
         )
+
+    def _prune_attempts(self, execution_at: datetime) -> None:
+        self._attempts = {
+            intent_id: attempt
+            for intent_id, attempt in self._attempts.items()
+            if attempt.expires_at >= execution_at
+        }
 
     def _record_attempt(self, intent: OrderIntent) -> None:
         self._attempts[intent.intent_id] = _Attempt(

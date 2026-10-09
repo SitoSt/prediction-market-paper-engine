@@ -26,6 +26,15 @@ def test_checked_in_example_config_loads():
     assert config.feed.timeout_seconds == 10
     assert config.strategy.momentum_threshold_bps == 25
     assert config.risk.max_order_eur == 10
+    assert config.max_book_age_seconds == 5
+
+
+def test_paper_max_book_age_seconds_defaults_and_loads(tmp_path: Path):
+    assert AppConfig().max_book_age_seconds == 5
+
+    config_file = tmp_path / "paper.toml"
+    config_file.write_text("[paper]\nmax_book_age_seconds = 2.5\n")
+    assert load_config(config_file).max_book_age_seconds == 2.5
 
 
 def test_risk_limits_cover_every_configurable_gate():

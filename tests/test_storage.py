@@ -613,3 +613,122 @@ def test_v4_schema_is_migrated_to_v5_with_portfolio_and_exposure_columns(tmp_pat
     columns = {row[1] for row in reopened.connection.execute("PRAGMA table_info(positions)")}
     assert {"exposed", "potential_loss", "mark_price", "marked_at"} <= columns
     reopened.close()
+
+
+def test_unequal_pair_legs_expose_only_the_naked_excess(database, now):
+    ledger = LedgerRepository(database)
+    funded(ledger, now)
+    ledger.record_intent("run-1", pair_intent(now, intent_id="pair-1:yes", token_id="yes-token", outcome="Yes"))
+    ledger.record_intent("run-1", pair_intent(now, intent_id="pair-1:no", token_id="no-token", outcome="No"))
+
+    ledger.record_fill("run-1", buy_fill(now, fill_id="yes", intent_id="pair-1:yes", token_id="yes-token", quantity="3", price="0.4"))
+    ledger.record_fill("run-1", buy_fill(now, fill_id="no", intent_id="pair-1:no", token_id="no-token", quantity="4", price="0.5"))
+
+    positions = {item.token_id: item for item in ledger.load_run("run-1").positions}
+    assert positions["yes-token"].exposed is False
+    assert positions["yes-token"].potential_loss == Decimal(0)
+    assert positions["no-token"].exposed is True
+    assert positions["no-token"].potential_loss == Decimal("0.5")
+    assert ledger.portfolio("run-1").reserved == Decimal("0.5")
+
+    ledger.resolve_market("run-1", "market-1", "yes-token", now + timedelta(hours=1))
+    resolved = {item.token_id: item for item in ledger.load_run("run-1").positions}
+    assert resolved["yes-token"].realized_pnl == Decimal("1.8")
+    assert resolved["no-token"].realized_pnl == Decimal("-2.0")
+
+
+def test_complete_set_into_a_larger_position_exposes_the_true_excess(database, now):
+    ledger = LedgerRepository(database)
+    funded(ledger, now)
+    ledger.record_intent("run-1", intent(now))
+    ledger.record_intent("run-1", pair_intent(now, intent_id="pair-1:no", token_id="no-token", outcome="No"))
+    ledger.record_fill("run-1", buy_fill(now, fill_id="momentum", intent_id="intent-1", token_id="yes-token", quantity="5", price="0.3"))
+
+    ledger.record_fill("run-1", buy_fill(now, fill_id="pair-1:no:0", intent_id="pair-1:no", token_id="no-token", quantity="2", price="0.5"))
+
+    positions = {item.token_id: item for item in ledger.load_run("run-1").positions}
+    assert positions["yes-token"].exposed is True
+    assert positions["yes-token"].potential_loss == Decimal("0.9")
+    assert positions["no-token"].exposed is False
+    assert ledger.portfolio("run-1").reserved == Decimal("0.9")
+
+
+def test_smaller_second_leg_does_not_clear_the_larger_existing_exposure(database, now):
+    ledger = LedgerRepository(database)
+    funded(ledger, now)
+    ledger.record_intent("run-1", pair_intent(now, intent_id="pair-1:no", token_id="no-token", outcome="No"))
+    ledger.record_intent("run-1", pair_intent(now, intent_id="pair-1:yes", token_id="yes-token", outcome="Yes"))
+
+    ledger.record_fill("run-1", buy_fill(now, fill_id="no", intent_id="pair-1:no", token_id="no-token", quantity="4", price="0.5"))
+    ledger.record_fill("run-1", buy_fill(now, fill_id="yes", intent_id="pair-1:yes", token_id="yes-token", quantity="2", price="0.4"))
+
+    positions = {item.token_id: item for item in ledger.load_run("run-1").positions}
+    assert positions["no-token"].exposed is True
+    assert positions["no-token"].potential_loss == Decimal("1.0")
+    assert positions["yes-token"].exposed is False
+    assert ledger.portfolio("run-1").reserved == Decimal("1.0")
+
+
+def test_fully_closed_leg_does_not_phantom_hedge_a_naked_rebuy(database, now):
+    ledger = LedgerRepository(database)
+    funded(ledger, now)
+    ledger.record_intent("run-1", pair_intent(now, intent_id="pair-1:no", token_id="no-token", outcome="No"))
+    ledger.record_intent("run-1", pair_intent(now, intent_id="pair-1:yes", token_id="yes-token", outcome="Yes"))
+    ledger.record_intent("run-1", OrderIntent(
+        intent_id="pair-1:no:sell", market_id="market-1", token_id="no-token", outcome="No", side="sell",
+        quantity="2", limit_price="0.5", decision_at=now, expires_at=now + timedelta(seconds=30),
+    ))
+
+    ledger.record_fill("run-1", buy_fill(now, fill_id="no", intent_id="pair-1:no", token_id="no-token", quantity="2.0", price="0.5"))
+    ledger.record_fill("run-1", buy_fill(now, fill_id="no:sell", intent_id="pair-1:no:sell", token_id="no-token", quantity="2.0", price="0.5"))
+    assert database.connection.execute("SELECT quantity FROM positions WHERE token_id = 'no-token'").fetchone()[0] == "0.0"
+    ledger.record_fill("run-1", buy_fill(now, fill_id="yes", intent_id="pair-1:yes", token_id="yes-token", quantity="3", price="0.4"))
+
+    positions = {item.token_id: item for item in ledger.load_run("run-1").positions}
+    assert positions["yes-token"].exposed is True
+    assert positions["yes-token"].potential_loss == Decimal("1.2")
+    assert positions["no-token"].exposed is False
+    assert ledger.portfolio("run-1").reserved == Decimal("1.2")
+
+
+def test_resolution_of_the_losing_side_pays_zero_and_realizes_the_loss(database, now):
+    ledger = LedgerRepository(database)
+    funded(ledger, now)
+    ledger.record_intent("run-1", intent(now))
+    ledger.record_fill("run-1", buy_fill(now, fill_id="buy", intent_id="intent-1", token_id="yes-token"))
+
+    payout = ledger.resolve_market("run-1", "market-1", "no-token", now + timedelta(hours=1))
+
+    position = ledger.load_run("run-1").positions[0]
+    assert payout == Decimal(0)
+    assert ledger.portfolio("run-1").cash == Decimal("49.2")
+    assert ledger.portfolio("run-1").reserved == Decimal(0)
+    assert position.quantity == Decimal(0)
+    assert position.realized_pnl == Decimal("-0.8")
+    assert ledger.resolve_market("run-1", "market-1", "no-token", now + timedelta(hours=2)) == Decimal(0)
+
+
+def test_resolving_an_unknown_market_fails_loudly(database, now):
+    ledger = LedgerRepository(database)
+    funded(ledger, now)
+
+    with pytest.raises(ValueError, match="unknown market for run run-1: market-x"):
+        ledger.resolve_market("run-1", "market-x", "yes-token", now)
+
+
+def test_mark_position_rejects_prices_outside_the_probability_range(database, now):
+    ledger = LedgerRepository(database)
+    funded(ledger, now)
+    ledger.record_intent("run-1", intent(now))
+    ledger.record_fill("run-1", buy_fill(now, fill_id="buy", intent_id="intent-1", token_id="yes-token"))
+
+    with pytest.raises(ValueError, match="mark_price must be within"):
+        ledger.mark_position("run-1", "market-1", "yes-token", Decimal("1.5"), now)
+
+
+def test_set_conversion_rejects_a_negative_rate(database, now):
+    ledger = LedgerRepository(database)
+    funded(ledger, now)
+
+    with pytest.raises(ValueError, match="eur_per_quote must be non-negative"):
+        ledger.set_conversion("run-1", Decimal("-0.5"), now)

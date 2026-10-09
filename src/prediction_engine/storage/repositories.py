@@ -236,6 +236,8 @@ class LedgerRepository:
         )
 
     def set_conversion(self, run_id: str, eur_per_quote: Decimal, conversion_at: datetime) -> None:
+        if eur_per_quote < 0:
+            raise ValueError(f"eur_per_quote must be non-negative: {eur_per_quote}")
         cursor = self.database.connection.execute(
             "UPDATE portfolio SET eur_per_quote = ?, conversion_at = ?, updated_at = ? WHERE run_id = ?",
             (str(eur_per_quote), _timestamp(conversion_at), _now(), run_id),
@@ -244,6 +246,8 @@ class LedgerRepository:
             raise KeyError(f"no open portfolio for run {run_id}")
 
     def mark_position(self, run_id: str, market_id: str, token_id: str, mark_price: Decimal, marked_at: datetime) -> None:
+        if not (Decimal(0) <= mark_price <= Decimal(1)):
+            raise ValueError(f"mark_price must be within [0, 1]: {mark_price}")
         cursor = self.database.connection.execute(
             "UPDATE positions SET mark_price = ?, marked_at = ? WHERE run_id = ? AND market_id = ? AND token_id = ?",
             (str(mark_price), _timestamp(marked_at), run_id, market_id, token_id),
@@ -268,14 +272,18 @@ class LedgerRepository:
                 raise ValueError(f"no open portfolio for run {run_id}")
             rows = connection.execute(
                 "SELECT token_id, quantity, cost_basis, realized_pnl FROM positions "
-                "WHERE run_id = ? AND market_id = ? AND quantity != '0' ORDER BY token_id",
+                "WHERE run_id = ? AND market_id = ? ORDER BY token_id",
                 (run_id, market_id),
             ).fetchall()
+            if not rows:
+                raise ValueError(f"unknown market for run {run_id}: {market_id}")
             cash = Decimal(portfolio_row["cash"])
             total_payout = Decimal(0)
             with localcontext(LEDGER_DECIMAL_CONTEXT):
                 for row in rows:
                     quantity = Decimal(row["quantity"])
+                    if quantity == 0:
+                        continue
                     cost_basis = Decimal(row["cost_basis"])
                     realized = Decimal(row["realized_pnl"]) if row["realized_pnl"] is not None else Decimal(0)
                     payout = quantity * PAYOUT_PER_SHARE if row["token_id"] == winning_token_id else Decimal(0)
@@ -363,9 +371,6 @@ class LedgerRepository:
                 new_quantity = quantity - fill.quantity
                 new_cost_basis = cost_basis
                 realized += ((fill.price - cost_basis) * fill.quantity) - fill.fee
-            exposed, potential_loss = self._exposure(
-                connection, run_id, intent, fill.market_id, fill.token_id, new_quantity, new_cost_basis
-            )
         connection.execute(
             """INSERT INTO positions(run_id, market_id, token_id, outcome, quantity, cost_basis, realized_pnl,
                exposed, potential_loss, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -373,37 +378,45 @@ class LedgerRepository:
                quantity=excluded.quantity, cost_basis=excluded.cost_basis, realized_pnl=excluded.realized_pnl,
                exposed=excluded.exposed, potential_loss=excluded.potential_loss, updated_at=excluded.updated_at""",
             (run_id, fill.market_id, fill.token_id, intent.outcome, str(new_quantity), str(new_cost_basis),
-             str(realized), 1 if exposed else 0, str(potential_loss), _timestamp(fill.filled_at)),
+             str(realized), 0, "0", _timestamp(fill.filled_at)),
         )
+        self._recompute_market_exposure(connection, run_id, fill.market_id)
         return cash
 
-    def _exposure(
-        self, connection, run_id: str, intent: OrderIntent, market_id: str, token_id: str,
-        quantity: Decimal, cost_basis: Decimal,
-    ) -> tuple[bool, Decimal]:
-        exposed = quantity > 0
-        potential_loss = cost_basis * quantity
-        pair_id = intent.risk_constraints.get("pair_id")
-        if exposed and isinstance(pair_id, str) and pair_id:
-            sibling = connection.execute(
-                "SELECT 1 FROM positions WHERE run_id = ? AND market_id = ? AND token_id != ? AND quantity != '0'",
-                (run_id, market_id, token_id),
-            ).fetchone()
-            if sibling is not None:
-                connection.execute(
-                    "UPDATE positions SET exposed = 0, potential_loss = '0' "
-                    "WHERE run_id = ? AND market_id = ? AND token_id != ?",
-                    (run_id, market_id, token_id),
+    def _recompute_market_exposure(self, connection, run_id: str, market_id: str) -> None:
+        """Rebalance exposure from quantities, independent of which strategy opened the legs.
+
+        For every token in the market the naked quantity is the position minus the
+        opposite token's quantity; only that excess is exposed, and it is reserved at
+        the row's averaged cost basis. This nets any number of legs and ignores fully
+        closed rows (quantity zero) instead of treating them as live hedges.
+        """
+        rows = connection.execute(
+            "SELECT token_id, quantity, cost_basis FROM positions WHERE run_id = ? AND market_id = ?",
+            (run_id, market_id),
+        ).fetchall()
+        quantities = {row["token_id"]: Decimal(row["quantity"]) for row in rows}
+        with localcontext(LEDGER_DECIMAL_CONTEXT):
+            for row in rows:
+                quantity = quantities[row["token_id"]]
+                sibling = sum(
+                    (other for token, other in quantities.items() if token != row["token_id"]), Decimal(0)
                 )
-                exposed = False
-        return exposed, potential_loss if exposed else Decimal(0)
+                excess = quantity - sibling
+                exposed = excess > 0
+                potential_loss = Decimal(row["cost_basis"]) * excess if exposed else Decimal(0)
+                connection.execute(
+                    "UPDATE positions SET exposed = ?, potential_loss = ? "
+                    "WHERE run_id = ? AND market_id = ? AND token_id = ?",
+                    (1 if exposed else 0, str(potential_loss), run_id, market_id, row["token_id"]),
+                )
 
     def _recompute_reserved(self, connection, run_id: str) -> Decimal:
         rows = connection.execute(
-            "SELECT cost_basis, quantity FROM positions WHERE run_id = ? AND exposed = 1", (run_id,)
+            "SELECT potential_loss FROM positions WHERE run_id = ? AND exposed = 1", (run_id,)
         ).fetchall()
         with localcontext(LEDGER_DECIMAL_CONTEXT):
-            return sum((Decimal(row["cost_basis"]) * Decimal(row["quantity"]) for row in rows), Decimal(0))
+            return sum((Decimal(row["potential_loss"]) for row in rows), Decimal(0))
 
     def load_run(self, run_id: str) -> LoadedRun:
         row = self.database.connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()

@@ -78,6 +78,7 @@ class AppConfig(StrictModel):
     reference_feed: ReferenceFeedSettings = Field(default_factory=ReferenceFeedSettings)
     strategy: StrategySettings = Field(default_factory=StrategySettings)
     paper_bankrolls_eur: list[float] = Field(default_factory=lambda: [50, 100])
+    max_book_age_seconds: float = Field(default=5, gt=0)
     risk: RiskLimits = Field(default_factory=RiskLimits)
     latency_ms: int = Field(default=500, ge=0, le=60000)
 
@@ -118,7 +119,7 @@ def load_config(path: Path | None) -> AppConfig:
         "feed": {"timeout_seconds", "reconnect_initial_seconds", "reconnect_max_seconds", "api_key"},
         "reference_feed": {"timeout_seconds", "reconnect_initial_seconds", "reconnect_max_seconds", "api_key", "api_secret", "api_passphrase"},
         "strategy": {"complete_set_enabled", "momentum_enabled", "momentum_window_seconds", "momentum_threshold_bps", "momentum_delay_ms", "momentum_max_price_age_ms", "momentum_max_entry_price", "momentum_intent_ttl_seconds", "minimum_net_edge", "complete_set_max_size", "complete_set_size_step", "complete_set_execution_reserve", "complete_set_risk_reserve", "complete_set_max_book_age_seconds", "complete_set_intent_ttl_seconds"},
-        "paper": {"paper_bankrolls_eur"},
+        "paper": {"paper_bankrolls_eur", "max_book_age_seconds"},
         "risk": {"max_order_eur", "max_market_exposure_eur", "max_aggregate_exposure_eur", "max_daily_loss_eur", "max_drawdown_eur", "max_data_age_seconds", "minimum_net_edge", "max_spread", "max_slippage", "min_book_depth"},
     }
     flattened: dict = {}
