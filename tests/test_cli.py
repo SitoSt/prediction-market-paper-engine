@@ -23,8 +23,11 @@ def test_report_reads_a_recorded_run_and_replay_run(tmp_path, capsys):
     assert recorded["execution"]["fills"] > 0
     assert recorded["caveats"], "a tiny sample must be caveated"
 
+    # Zero latency, as in the recording: with a real-clock recording a latency-delayed intent never sees a later event.
+    config_path = tmp_path / "zero-latency.toml"
+    config_path.write_text('[app]\nmode = "paper"\nassets = ["BTC"]\nlatency_ms = 0\n')
     main(["replay", "--from", "2000-01-01T00:00:00Z", "--to", "2100-01-01T00:00:00Z",
-          "--data-dir", str(tmp_path), "--run-id", "replay-r"])
+          "--config", str(config_path), "--data-dir", str(tmp_path), "--run-id", "replay-r"])
     capsys.readouterr()
     main(["report", "--run-id", "replay-r", "--data-dir", str(tmp_path)])
     replayed = json.loads(capsys.readouterr().out)

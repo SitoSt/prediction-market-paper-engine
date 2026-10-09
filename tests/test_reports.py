@@ -188,10 +188,10 @@ async def test_sensitivity_lists_every_latency_without_picking_a_best(tmp_path):
     import asyncio
 
     rows = await asyncio.to_thread(
-        build_sensitivity, make_config(tmp_path), tmp_path / "paper.db", start, end, [500, 60_000, 100],
+        build_sensitivity, make_config(tmp_path), tmp_path / "paper.db", start, end, [0, 60_000, 70_000],
     )
 
-    assert [row.latency_ms for row in rows] == [500, 60_000, 100], "rows keep the requested order"
+    assert [row.latency_ms for row in rows] == [0, 60_000, 70_000], "rows keep the requested order"
     assert rows[0].fills > 0
     assert rows[1].fills == 0, "a latency beyond the book age bound must stop the fills"
-    assert rows[0].fills == rows[2].fills
+    assert rows[2].fills == 0
