@@ -51,6 +51,7 @@ from prediction_engine.domain import (
     Market,
     MarketEvent,
     OrderIntent,
+    Position,
     ReferencePrice,
     StrategyRun,
 )
@@ -59,7 +60,13 @@ from prediction_engine.feeds.reference import (
     ReferencePriceFeed,
     credentials_from_settings,
 )
-from prediction_engine.risk import BookObservation, PortfolioSnapshot, RiskEngine
+from prediction_engine.risk import (
+    BookObservation,
+    PortfolioSnapshot,
+    RiskDecision,
+    RiskEngine,
+    RiskReason,
+)
 from prediction_engine.storage import (
     BookRepository,
     Database,
@@ -100,7 +107,6 @@ RUN_STRATEGY_NAME = "paper-record"
 RUN_STRATEGY_VERSION = "1"
 DEFAULT_DATABASE_NAME = "paper.db"
 REFERENCE_HISTORY_LIMIT = 1000
-MARKET_EVENT_WITHOUT_STRATEGY = frozenset({"connection_state"})
 
 
 def _utc_now() -> datetime:
@@ -204,6 +210,7 @@ class RecordService:
         self._reference_history: dict[str, deque[ReferencePrice]] = {}
         self._reference_last_event_at: datetime | None = None
         self._reference_was_usable = False
+        self._reference_failure: str | None = None
         self._momentum_disabled_logged = False
         self._live_pairs: dict[str, tuple[str, datetime]] = {}
         self._filled_pair_legs: dict[str, set[str]] = {}
@@ -219,22 +226,37 @@ class RecordService:
 
     async def run(self, resume_run_id: str | None = None, stop_event: asyncio.Event | None = None) -> str:
         """Record until the feeds end or a stop is requested, then shut down."""
-        self._db = Database.open(self._db_path)
-        self._init_repositories()
         try:
-            self._start_run(resume_run_id)
-        except BaseException:
-            self._close_database()
-            raise
-        try:
-            await self._supervise(stop_event)
-        except asyncio.CancelledError:
-            self._finalize("stopped", "cancelled")
-            raise
-        except BaseException as exc:
-            self._finalize("failed", type(exc).__name__)
-            raise
-        return self.run_id
+            self._db = Database.open(self._db_path)
+            self._init_repositories()
+            try:
+                self._start_run(resume_run_id)
+            except BaseException:
+                self._close_database()
+                raise
+            try:
+                await self._supervise(stop_event)
+            except asyncio.CancelledError:
+                self._finalize("stopped", "cancelled")
+                raise
+            except BaseException as exc:
+                self._finalize("failed", type(exc).__name__)
+                raise
+            return self.run_id
+        finally:
+            await self._close_transports()
+
+    async def _close_transports(self) -> None:
+        # Injected transports may own a connection pool (the real httpx client);
+        # release it on every exit path, never letting a teardown error mask the run's own outcome.
+        for transport in (self._market_ws_transport, self._discovery_transport, self._reference_ws_transport):
+            aclose = getattr(transport, "aclose", None)
+            if aclose is None:
+                continue
+            try:
+                await aclose()
+            except Exception as exc:  # noqa: BLE001
+                self._log(logging.WARNING, "transport_close_failed", error=type(exc).__name__, detail=str(exc))
 
     def _init_repositories(self) -> None:
         assert self._db is not None
@@ -251,6 +273,7 @@ class RecordService:
         if resume_run_id is not None:
             self.run_id = resume_run_id
             loaded = self.ledger.load_run(resume_run_id)
+            self.ledger.reopen_run(resume_run_id)
             self.ledger.open_portfolio(
                 self.run_id, loaded.run.bankroll, eur_per_quote=EUR_PER_QUOTE_PARITY, conversion_at=loaded.run.started_at,
             )
@@ -287,17 +310,24 @@ class RecordService:
         tasks = [market_task, reference_task, heartbeat_task]
         stop_task = asyncio.create_task(stop_event.wait(), name="stop-wait") if stop_event is not None else None
         wait_for = [market_task, *([stop_task] if stop_task is not None else [])]
-        await asyncio.wait(wait_for, return_when=asyncio.FIRST_COMPLETED)
-        for task in tasks:
-            task.cancel()
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        if stop_task is not None:
-            stop_task.cancel()
-            await asyncio.gather(stop_task, return_exceptions=True)
+        try:
+            await asyncio.wait(wait_for, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # Every exit, including a cancellation delivered to the supervisor
+            # itself, reaps the children before the caller closes the database.
+            for task in tasks:
+                task.cancel()
+            if stop_task is not None:
+                stop_task.cancel()
+            reaped = await asyncio.gather(*tasks, *([stop_task] if stop_task is not None else []), return_exceptions=True)
+        results = reaped[: len(tasks)]
         failure: BaseException | None = None
         for task, result in zip(tasks, results, strict=True):
             if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
-                self._log(logging.ERROR, "task_failed", task=task.get_name(), error=type(result).__name__)
+                self._log(
+                    logging.ERROR, "task_failed", task=task.get_name(),
+                    error=type(result).__name__, detail=str(result),
+                )
                 if task is market_task and failure is None:
                     failure = result
         if failure is not None:
@@ -365,9 +395,12 @@ class RecordService:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - a reference outage must never stop book recording
-            self._log(logging.ERROR, "reference_feed_failed", error=type(exc).__name__)
+            # The feed's own availability can still read True when the failure
+            # escaped its reconnect loop, so the service pins it unavailable.
+            self._reference_failure = f"{type(exc).__name__}: {exc}"
+            self._log(logging.ERROR, "reference_feed_failed", error=type(exc).__name__, detail=str(exc))
         finally:
-            self._log(logging.INFO, "reference_feed_stopped", reason=feed.availability.reason)
+            self._log(logging.INFO, "reference_feed_stopped", reason=self._reference_failure or feed.availability.reason)
 
     def _accept_reference_price(self, price: ReferencePrice) -> None:
         self.references.record(
@@ -492,7 +525,8 @@ class RecordService:
             except Exception as exc:  # noqa: BLE001 - one bad strategy must not stop recording
                 self._log(
                     logging.ERROR, "strategy_failed", strategy=strategy.name,
-                    market_id=market.market_id, event_type=event.event_type, error=type(exc).__name__,
+                    market_id=market.market_id, event_type=event.event_type,
+                    error=type(exc).__name__, detail=str(exc),
                 )
         return intents
 
@@ -519,11 +553,17 @@ class RecordService:
             yield strategy
 
     def _reference_usable(self) -> bool:
-        return self._reference_feed is not None and self._reference_feed.availability.available
+        return (
+            self._reference_feed is not None
+            and self._reference_failure is None
+            and self._reference_feed.availability.available
+        )
 
     def _reference_reason(self) -> str:
         if self._reference_feed is None:
             return "reference feed transport is not configured"
+        if self._reference_failure is not None:
+            return self._reference_failure
         return self._reference_feed.availability.reason or "reference feed is unavailable"
 
     def _drain_outboxes(self) -> None:
@@ -544,28 +584,63 @@ class RecordService:
         book = self._book_observation(market.market_id, intent.token_id)
         portfolio = self._portfolio_snapshot(now)
         decision = self.risk.evaluate(intent, market, book, portfolio, now)
-        self.risk_decisions.record(self.run_id, decision)
         if not decision.allowed:
+            self.risk_decisions.record(self.run_id, decision)
             self._log(
                 logging.INFO, "risk_rejected", market_id=intent.market_id, intent_id=intent.intent_id,
-                reason=decision.reason.value if decision.reason else None, event_type="risk_decision",
+                reason=decision.reason.value if decision.reason else None,
             )
             return
-        self._log(logging.DEBUG, "risk_allowed", market_id=intent.market_id, intent_id=intent.intent_id, event_type="risk_decision")
         pair_id = self._constraint(intent, "pair_id")
         opportunity_id = self._constraint(intent, "opportunity_id")
+        gate: str | None = None
         if pair_id is not None and self._pair_gate_blocks(market.market_id, opportunity_id or pair_id, intent.expires_at, now):
+            gate = "pair_in_flight"
             self._log(logging.INFO, "pair_in_flight_blocked", market_id=intent.market_id, opportunity_id=opportunity_id or pair_id)
+        elif self.ledger.has_fills(self.run_id, intent.intent_id):
+            gate = "existing_fills"
+        if gate is not None:
+            # The risk verdict was allowed; the gate is persisted alongside it so
+            # reports never count a gated intent as executed.
+            self.risk_decisions.record(self.run_id, decision.model_copy(update={"blocked_by": gate}))
+            self._log(
+                logging.INFO, "intent_gated", gate=gate, market_id=intent.market_id,
+                intent_id=intent.intent_id, opportunity_id=opportunity_id or pair_id,
+            )
             return
-        if self.ledger.has_fills(self.run_id, intent.intent_id):
-            self._log(logging.INFO, "intent_skipped_existing_fills", market_id=intent.market_id, intent_id=intent.intent_id)
-            return
+        self._log(logging.DEBUG, "risk_allowed", market_id=intent.market_id, intent_id=intent.intent_id)
         self.ledger.record_intent(self.run_id, intent)
         result = self.executor.execute(
             intent, intent.decision_at, self._book_observation(market.market_id, intent.token_id), self._fee_schedule(market),
         )
+        applied = 0
+        shortfall: str | None = None
         for fill in result.fills:
-            self.ledger.record_fill(self.run_id, fill)
+            try:
+                self.ledger.record_fill(self.run_id, fill)
+            except ValueError as exc:
+                if not str(exc).startswith("insufficient paper cash"):
+                    raise
+                # Paper cash running out is an expected financial outcome, not a crash.
+                shortfall = str(exc)
+                break
+            applied += 1
+        if shortfall is not None and applied == 0:
+            self.risk_decisions.record(self.run_id, RiskDecision(
+                intent_id=intent.intent_id, market_id=intent.market_id, allowed=False,
+                reason=RiskReason.INSUFFICIENT_CASH, detail=shortfall, evaluated_at=now,
+            ))
+            self._log(
+                logging.ERROR, "execution_rejected_insufficient_cash",
+                market_id=intent.market_id, intent_id=intent.intent_id, detail=shortfall,
+            )
+            return
+        self.risk_decisions.record(self.run_id, decision)
+        if shortfall is not None:
+            self._log(
+                logging.WARNING, "execution_partially_funded",
+                market_id=intent.market_id, intent_id=intent.intent_id, detail=shortfall,
+            )
         self._log_execution(intent, result)
         self._track_pair(market, pair_id, opportunity_id, intent, result, now)
 
@@ -639,6 +714,9 @@ class RecordService:
     def _portfolio_snapshot(self, now: datetime) -> PortfolioSnapshot:
         state = self.ledger.portfolio(self.run_id)
         positions = self.ledger.open_positions(self.run_id)
+        quantity_by_market: dict[str, dict[str, Decimal]] = {}
+        for position in positions:
+            quantity_by_market.setdefault(position.market_id, {})[position.token_id] = position.quantity
         exposure_by_market: dict[str, Decimal] = {}
         equity_quote = state.cash
         for position in positions:
@@ -652,8 +730,13 @@ class RecordService:
                 exposure_by_market[position.market_id] = (
                     exposure_by_market.get(position.market_id, ZERO) + position.potential_loss
                 )
-            mark = position.mark_price if position.mark_price is not None else position.cost_basis
-            equity_quote += position.quantity * mark
+            # The hedged part of a held set stays at cost (its edge is only
+            # realized at resolution); the naked excess is marked to the book so
+            # unrealized losses move equity and reach the circuit breakers.
+            hedged = self._hedged_quantity(position.market_id, quantity_by_market)
+            naked = position.quantity - hedged if position.quantity > hedged else ZERO
+            mark = self._mark_position(position, now)
+            equity_quote += hedged * position.cost_basis + naked * mark
         rate = state.eur_per_quote
         market_exposure_eur = {market_id: value * rate for market_id, value in exposure_by_market.items()}
         total_exposure_eur = sum(market_exposure_eur.values(), ZERO)
@@ -676,7 +759,25 @@ class RecordService:
             peak_equity_eur=self._peak_equity_eur,
             equity_eur=equity_eur,
             eur_per_quote=rate,
+            available_cash_eur=state.cash * rate if rate is not None else None,
         )
+
+    def _hedged_quantity(self, market_id: str, quantity_by_market: dict[str, dict[str, Decimal]]) -> Decimal:
+        market = self._markets.get(market_id)
+        held = quantity_by_market.get(market_id, {})
+        if market is None or not market.token_ids or not set(market.token_ids) <= held.keys():
+            return ZERO
+        return min(held[token_id] for token_id in market.token_ids)
+
+    def _mark_position(self, position: Position, now: datetime) -> Decimal:
+        """Liquidation value of a long share: the best bid, else the last mark, else cost."""
+        book = self._books.get(position.token_id)
+        if book is not None and book.state.bids:
+            mark = max(book.state.bids)
+            if position.mark_price != mark:
+                self.ledger.mark_position(self.run_id, position.market_id, position.token_id, mark, now)
+            return mark
+        return position.mark_price if position.mark_price is not None else position.cost_basis
 
     def health(self) -> HealthState:
         open_positions = len(self.ledger.open_positions(self.run_id)) if self._db is not None and self.run_id else 0

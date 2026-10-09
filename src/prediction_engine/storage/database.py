@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 _V1_SCHEMA = """
@@ -191,6 +191,9 @@ class Database:
             current = 4
         if current == 4:
             self._migrate_v5()
+            current = 5
+        if current == 5:
+            self._migrate_v6()
 
     def _migrate_v2(self) -> None:
         """Give every historical raw event the same identity used by new appends."""
@@ -355,6 +358,19 @@ class Database:
             self.connection.execute("ALTER TABLE positions ADD COLUMN marked_at TEXT")
             self.connection.execute(
                 "INSERT INTO schema_migrations(version, applied_at) VALUES (5, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
+            )
+            self.connection.execute("COMMIT")
+        except BaseException:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def _migrate_v6(self) -> None:
+        """Record which non-risk gate stopped an allowed decision (pair in flight, existing fills)."""
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.connection.execute("ALTER TABLE risk_decisions ADD COLUMN blocked_by TEXT")
+            self.connection.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (6, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
             )
             self.connection.execute("COMMIT")
         except BaseException:

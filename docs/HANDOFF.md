@@ -19,12 +19,18 @@ Documento adicional de revisión: [revisión de calidad de Task 10](superpowers/
 
 ## ESTADO ACTUAL — LEER PRIMERO (8 de octubre de 2026)
 
-- **Rama `main`, sin push.** Último commit de producto: `9d79864 Harden record service contracts and tests`. La rama local está **34 commits por delante de `origin/main`**.
-- **Tasks 1–9: COMPLETAS y aprobadas.** Task 10 (orquestación de grabación) está implementada y aprobada por revisión de spec, pero **la revisión de calidad la dejó NO lista para fusionar**.
-- **Fase RED commiteada, implementación pendiente.** El subagente que debía implementar los arreglos de calidad dejó escritos los tests (fase RED) y luego falló por un error de infraestructura (`Bad Request: {"model":"big-pickle"}`) antes de tocar `src/`. Por eso el árbol tenía 24 tests en rojo con solo los tests modificados. Esa fase RED ya se commiteó en `Add failing regression tests for Task 10 quality fixes (red phase)`.
-- **Estado de la suite ahora mismo: `python3 -m pytest -q` → 452 pasan, 24 fallan** (los 24 rojos son exactamente la fase RED de los arreglos de Task 10). `ruff` → 3 avisos preexistentes (`config.py` I001; `database.py` I001+UP037); no añadir ninguno.
-- **Qué hay que hacer ahora:** ejecutar la fase GREEN de los arreglos de Task 10 (implementar el código que pone en verde los 24 tests), re-correr la suite, commitear en estilo del repo y hacer una re-revisión acotada contra el documento de revisión. El orden recomendado y todos los detalles están en [la revisión de calidad de Task 10](superpowers/reviews/2026-10-08-task-10-quality-review.md).
-- **Aviso de infraestructura:** el despacho de subagentes `general` con prompts largos falló repetidamente con `Bad Request: {"model":"big-pickle"}` (un PING corto sí funcionó). Si vuelve a pasar, partir el trabajo en prompts más cortos o mover el detalle a un fichero y dar al subagente una ruta de fichero.
+- **Rama `main`, sin push.** Task 10 (arreglos de calidad, fase GREEN) implementada el 9 de octubre de 2026 sobre la fase RED existente.
+- **Tasks 1–10: implementadas.** Pendiente solo la re-revisión acotada de Task 10 contra su [documento de revisión](superpowers/reviews/2026-10-08-task-10-quality-review.md). Siguiente: Task 11 (replay), Task 12 (métricas/reporte go/no-go), Task 13 (servidor).
+- **Suite: `python3 -m pytest -q` → 476 pasan, 0 fallan.** `ruff` → los 3 avisos preexistentes (`config.py` I001; `database.py` I001+UP037); no añadir ninguno.
+- **Cómo se resolvió cada hallazgo:**
+  - **B1**: `WebsocketsTransport` convierte `WebSocketException` en `WebsocketsProtocolError(ConnectionError)` (connect/send/recv) → los bucles de reconexión de ambos feeds lo capturan. El heartbeat de mercado también tolera `ConnectionError`. Un escape del feed de referencia fija `_reference_failure` (el feed pasa a no disponible con razón y se registra el detalle).
+  - **B2**: nuevo `RiskReason.INSUFFICIENT_CASH` y `PortfolioSnapshot.available_cash_eur` (gate en `_sizing`, solo compras, permitido en el límite exacto). Si el ledger aun así lanza "insufficient paper cash", `_handle_intent` lo persiste como decisión rechazada y la run sigue viva. **No se añadió un gate de "un set por mercado"** (contradice `test_distinct_pair_is_allowed_after_previous_pair_completes`): ver pregunta abierta abajo.
+  - **I1**: `_supervise` cancela y espera a las hijas en un `finally`. **I3**: `LedgerRepository.reopen_run` en resume. **I5**: migración **v6** (`risk_decisions.blocked_by`) y `RiskDecision.blocked_by` (`pair_in_flight`, `existing_fills`); la decisión sigue `allowed=1`. **I6**: `run()` cierra con `aclose()` los transportes inyectados en todas las salidas.
+  - **I2**: los ids de oportunidad de `complete_set` y `momentum` ya no incluyen el reloj (derivados del contenido), así que `has_fills` reconoce el mismo evento tras un resume/replay. No protege frente a eventos nuevos (ver pregunta abierta).
+  - **I4**: `_portfolio_snapshot` marca el exceso desnudo de cada posición al mejor bid (se persiste con `mark_position` si cambia); la parte cubierta de un set completo se valora a coste (su edge solo se realiza al resolver). Los circuit breakers ya ven pérdidas no realizadas.
+- **Pregunta abierta (validez de resultados):** los fills paper no consumen el libro, así que mientras un libro siga cruzando, `complete_set` puede apilar sets (cada evento nuevo = oportunidad nueva), acotado solo por el cash. Para medir ventaja real conviene decidir una política (un set por mercado y ventana, o consumir liquidez simulada). Hasta entonces, el PnL de `complete_set` es optimista.
+- **Menores no hechos**: ver la sección Menores del documento de revisión (query de `status`, warning con cero mercados, citar valores de log, etc.).
+- **Aviso de infraestructura:** el despacho de subagentes con prompts largos falló antes con `Bad Request: {"model":"big-pickle"}`.
 
 ### Resumen de la revisión de calidad de Task 10 (ver el documento completo)
 
@@ -242,7 +248,7 @@ TDD rojo primero (fallo de importación de `RecordService` en la colección; des
 **Diferido (Task 10):**
 - `replay` y `report` siguen siendo stubs de la CLI; se implementan en Tasks 11–12.
 - Guardar/persistir los anclajes de riesgo para sobrevivir a un reinicio a mitad de día → decisión de Task 12 (métricas/no-go) o posterior.
-- El mark price de posición toma el libro mid/último snapshot disponible; fijar su fuente canónica → Task 12. **CORRECCIÓN (revisión de calidad Task 10, I4): esta afirmación es FALSA como comportamiento actual** — `mark_position` no tiene llamadores de producción y `_portfolio_snapshot` (`service.py:655`) siempre cae a `cost_basis`. Los circuit breakers de pérdida diaria/drawdown son hoy SOLO-REALIZADO; la pérdida desnuda no realizada NO mueve el equity. La fase RED ya exige marcarlo desde el libro; ver el documento de revisión.
+- El mark price de posición toma el libro mid/último snapshot disponible; fijar su fuente canónica → Task 12. **CORRECCIÓN (revisión de calidad Task 10, I4): esta afirmación era FALSA hasta el 9-oct-2026; ahora el exceso desnudo se marca al mejor bid (ver ESTADO ACTUAL). Texto histórico:** — `mark_position` no tiene llamadores de producción y `_portfolio_snapshot` (`service.py:655`) siempre cae a `cost_basis`. Los circuit breakers de pérdida diaria/drawdown son hoy SOLO-REALIZADO; la pérdida desnuda no realizada NO mueve el equity. La fase RED ya exige marcarlo desde el libro; ver el documento de revisión.
 
 #### Revisión de calidad de Task 10 (commit `Harden record service contracts and tests`)
 

@@ -38,6 +38,7 @@ class RiskReason(str, Enum):
     EXCESSIVE_SPREAD = "excessive_spread"
     INSUFFICIENT_LIQUIDITY = "insufficient_liquidity"
     EXCESSIVE_SLIPPAGE = "excessive_slippage"
+    INSUFFICIENT_CASH = "insufficient_cash"
 
 
 class BookObservation(DomainModel):
@@ -78,6 +79,9 @@ class PortfolioSnapshot(DomainModel):
       approved-but-unfilled intent exposure (pending orders). The engine is
       stateless about fills, so the caller refreshes the snapshot between
       evaluations with every pending approved intent already counted.
+    - ``available_cash_eur`` is the paper cash left to fund buys; when set, a
+      buy whose order value exceeds it is rejected as ``INSUFFICIENT_CASH``.
+      ``None`` skips the gate (callers that do not track cash).
     """
 
     market_exposure_eur: dict[str, NonNegativeDecimal] = Field(default_factory=dict)
@@ -86,6 +90,7 @@ class PortfolioSnapshot(DomainModel):
     peak_equity_eur: NonNegativeDecimal = Decimal(0)
     equity_eur: FiniteDecimal = Decimal(0)
     eur_per_quote: Decimal | None = None
+    available_cash_eur: NonNegativeDecimal | None = None
 
 
 class RiskDecision(DomainModel):
@@ -98,11 +103,16 @@ class RiskDecision(DomainModel):
     detail: str | None = None
     evaluated_at: datetime
     tripped_by: RiskReason | None = None
+    # Set by the orchestrator when an allowed verdict was stopped by a
+    # non-risk gate (e.g. pair in flight); the risk verdict itself stays allowed.
+    blocked_by: str | None = None
 
     @model_validator(mode="after")
     def align_reason_with_outcome(self):
         if self.allowed and (self.reason is not None or self.tripped_by is not None):
             raise ValueError("an allowed decision carries no reason or trip")
+        if self.blocked_by is not None and not self.allowed:
+            raise ValueError("only an allowed decision can be blocked by a non-risk gate")
         if not self.allowed and self.reason is None:
             raise ValueError("a rejected decision requires a reason")
         if self.reason is RiskReason.KILL_SWITCH_TRIPPED and self.tripped_by is None:

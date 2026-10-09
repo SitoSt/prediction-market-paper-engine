@@ -183,11 +183,11 @@ class RiskDecisionRepository:
     def record(self, run_id: str, decision: RiskDecision) -> bool:
         cursor = self.database.connection.execute(
             """INSERT INTO risk_decisions(run_id, intent_id, market_id, allowed, reason_code,
-               tripped_by, evaluated_at, detail, decision_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               tripped_by, evaluated_at, detail, decision_json, blocked_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (run_id, decision.intent_id, decision.market_id, 1 if decision.allowed else 0,
              decision.reason.value if decision.reason else None,
              decision.tripped_by.value if decision.tripped_by else None,
-             _timestamp(decision.evaluated_at), decision.detail, _json(decision)),
+             _timestamp(decision.evaluated_at), decision.detail, _json(decision), decision.blocked_by),
         )
         return cursor.rowcount == 1
 
@@ -322,6 +322,9 @@ class LedgerRepository:
         The orchestrator uses this to skip re-executing an intent after a
         restart; the executor's in-memory attempt state does not survive a
         restart and a divergent book would otherwise produce phantom fills.
+        It only matches an intent id that is reproduced exactly: the real
+        strategies embed the event time in their ids, so a resumed run that sees
+        new events is guarded by the orchestrator's held-pair gate instead.
         """
         row = self.database.connection.execute(
             "SELECT 1 FROM fills WHERE run_id = ? AND intent_id = ? LIMIT 1", (run_id, intent_id)
@@ -351,6 +354,15 @@ class LedgerRepository:
         cursor = self.database.connection.execute(
             "UPDATE runs SET ended_at = ?, status = ?, stop_reason = ? WHERE run_id = ?",
             (_timestamp(ended_at), status, stop_reason, run_id),
+        )
+        if cursor.rowcount == 0:
+            raise KeyError(f"unknown run: {run_id}")
+
+    def reopen_run(self, run_id: str) -> None:
+        """Return a finished run to ``running`` for a resume, keeping its identity and start time."""
+        cursor = self.database.connection.execute(
+            "UPDATE runs SET ended_at = NULL, status = 'running', stop_reason = NULL WHERE run_id = ?",
+            (run_id,),
         )
         if cursor.rowcount == 0:
             raise KeyError(f"unknown run: {run_id}")

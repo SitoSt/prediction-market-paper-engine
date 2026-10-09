@@ -425,7 +425,7 @@ def test_buy_over_available_cash_blocks(now):
 def test_buy_at_available_cash_allows(now):
     decision = make_engine().evaluate(
         make_intent(now), make_market(), make_book(now),
-        make_portfolio(available_cash_eur=Decimal("5")), now,
+        make_portfolio(available_cash_eur=Decimal(5)), now,
     )
     assert decision.allowed is True
 

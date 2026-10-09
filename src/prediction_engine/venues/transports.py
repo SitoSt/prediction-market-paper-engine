@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 import websockets
+from websockets.exceptions import WebSocketException
 
 from prediction_engine.venues.polymarket import GAMMA_BASE_URL
 
@@ -33,18 +34,36 @@ class HttpxTransport:
             await self._client.aclose()
 
 
+class WebsocketsProtocolError(ConnectionError):
+    """A websockets protocol-level failure, surfaced as a reconnectable ``ConnectionError``.
+
+    ``WebSocketException`` subclasses (closed connections, failed handshakes)
+    do not inherit from ``OSError``, so the feeds' reconnect loops would let
+    them escape and end the session.
+    """
+
+
 class WebsocketsConnection:
     def __init__(self, connection: Any):
         self._connection = connection
 
     async def send(self, message: str) -> None:
-        await self._connection.send(message)
+        try:
+            await self._connection.send(message)
+        except WebSocketException as exc:
+            raise WebsocketsProtocolError(f"{type(exc).__name__}: {exc}") from exc
 
     async def recv(self) -> str | bytes:
-        return await self._connection.recv()
+        try:
+            return await self._connection.recv()
+        except WebSocketException as exc:
+            raise WebsocketsProtocolError(f"{type(exc).__name__}: {exc}") from exc
 
     async def close(self) -> None:
-        await self._connection.close()
+        try:
+            await self._connection.close()
+        except WebSocketException:
+            pass
 
 
 class WebsocketsTransport:
@@ -54,5 +73,8 @@ class WebsocketsTransport:
         self._open_timeout = open_timeout
 
     async def connect(self, url: str) -> WebsocketsConnection:
-        connection = await websockets.connect(url, open_timeout=self._open_timeout)
+        try:
+            connection = await websockets.connect(url, open_timeout=self._open_timeout)
+        except WebSocketException as exc:
+            raise WebsocketsProtocolError(f"{type(exc).__name__}: {exc}") from exc
         return WebsocketsConnection(connection)

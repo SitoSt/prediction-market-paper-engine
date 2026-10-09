@@ -145,7 +145,7 @@ class CompleteSetDetector:
             first_label = _leg_label(market.outcomes[0])
             second_label = _leg_label(market.outcomes[1])
             opportunity = Opportunity(
-                opportunity_id=self._opportunity_id(market, causal_event_id, now, quantity),
+                opportunity_id=self._opportunity_id(market, causal_event_id, quantity),
                 market_id=market.market_id,
                 strategy=COMPLETE_SET_STRATEGY_NAME,
                 observed_at=now,
@@ -224,8 +224,10 @@ class CompleteSetDetector:
         return best
 
     @staticmethod
-    def _opportunity_id(market: Market, causal_event_id: str, now: datetime, quantity: Decimal) -> str:
-        payload = f"{market.market_id}|{causal_event_id}|{now.isoformat()}|{quantity}"
+    def _opportunity_id(market: Market, causal_event_id: str, quantity: Decimal) -> str:
+        # Content-derived (no clock): the same provider event always yields the same id,
+        # so a resumed or replayed run recognizes intents it already filled.
+        payload = f"{market.market_id}|{causal_event_id}|{quantity}"
         return f"complete-set-{hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]}"
 
 

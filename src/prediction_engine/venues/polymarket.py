@@ -180,7 +180,7 @@ class MarketFeed:
                     heartbeat.cancel()
                     try:
                         await heartbeat
-                    except asyncio.CancelledError:
+                    except (asyncio.CancelledError, ConnectionError, OSError):
                         pass
                 if connection is not None:
                     await connection.close()

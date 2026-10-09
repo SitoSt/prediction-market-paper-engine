@@ -271,6 +271,15 @@ class RiskEngine:
                 intent, now, RiskReason.PER_ORDER_LIMIT_EXCEEDED,
                 f"order value {order_value_eur} EUR exceeds the {self._max_order_eur} EUR per-order limit",
             )
+        if (
+            intent.side == "buy"
+            and portfolio.available_cash_eur is not None
+            and order_value_eur > portfolio.available_cash_eur
+        ):
+            return self._reject(
+                intent, now, RiskReason.INSUFFICIENT_CASH,
+                f"order value {order_value_eur} EUR exceeds the {portfolio.available_cash_eur} EUR of available paper cash",
+            )
         market_exposure = portfolio.market_exposure_eur.get(intent.market_id, Decimal(0))
         if market_exposure + order_value_eur > self._max_market_exposure_eur:
             return self._reject(

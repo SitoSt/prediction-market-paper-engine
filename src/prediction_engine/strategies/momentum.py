@@ -196,7 +196,7 @@ class MomentumStrategy:
         state.entered = True
         causal_event_id = _causal_event_id(event)
         opportunity = Opportunity(
-            opportunity_id=_opportunity_id(market, causal_event_id, now, signal),
+            opportunity_id=_opportunity_id(market, causal_event_id, signal),
             market_id=market.market_id,
             strategy=self.name,
             observed_at=now,
@@ -331,9 +331,10 @@ def _outcome_mapping(market: Market) -> OutcomeMapping | None:
     )
 
 
-def _opportunity_id(market: Market, causal_event_id: str, now: datetime, signal: MomentumSignal) -> str:
+def _opportunity_id(market: Market, causal_event_id: str, signal: MomentumSignal) -> str:
+    # Content-derived (no clock) so a resumed or replayed run reproduces the same id.
     payload = (
-        f"{market.market_id}|{causal_event_id}|{now.isoformat()}|"
+        f"{market.market_id}|{causal_event_id}|"
         f"{signal.direction}|{signal.start.price}|{signal.end.price}"
     )
     return f"momentum-{hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]}"
