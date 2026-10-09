@@ -1,6 +1,9 @@
+import json
+
 import pytest
 
 from prediction_engine.cli import build_parser, main
+from prediction_engine.storage.database import Database
 
 
 @pytest.mark.parametrize(
@@ -37,3 +40,42 @@ def test_replay_rejects_negative_speed(capsys):
         main(["replay", "--from", "start", "--to", "end", "--speed", "-1"])
     assert error.value.code == 2
     assert "must be non-negative" in capsys.readouterr().err
+
+
+def test_status_parser_accepts_run_and_storage_options():
+    args = build_parser().parse_args(["status", "--data-dir", "/tmp/data", "--run-id", "run-1"])
+    assert args.command == "status"
+    assert str(args.data_dir) == "/tmp/data"
+    assert args.run_id == "run-1"
+
+
+def test_status_reports_missing_database(tmp_path, capsys):
+    main(["status", "--data-dir", str(tmp_path)])
+    assert "no paper database" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_status_summarizes_the_latest_run(tmp_path, capsys):
+    database = Database.open(tmp_path / "paper.db")
+    database.connection.execute(
+        """INSERT INTO runs(run_id, strategy, strategy_version, started_at, ended_at, bankroll, status, metrics_json, stop_reason, created_at)
+           VALUES ('run-1', 'paper-record', '1', '2026-01-01T00:00:00Z', '2026-01-01T01:00:00Z', '50', 'stopped', '{}', 'market_feed_ended', '2026-01-01T00:00:00Z')"""
+    )
+    database.connection.execute(
+        """INSERT INTO positions(run_id, market_id, token_id, outcome, quantity, cost_basis, updated_at)
+           VALUES ('run-1', 'm1', 't1', 'Yes', '1', '0.5', '2026-01-01T00:00:00Z')"""
+    )
+    database.connection.execute(
+        """INSERT INTO raw_events(event_type, raw_payload_json, provider_timestamp, received_timestamp, source, schema_version, inserted_at, dedupe_key)
+           VALUES ('book', '{}', '2026-01-01T00:30:00Z', '2026-01-01T00:30:00Z', 's', '1', '2026-01-01T00:30:00Z', 'k')"""
+    )
+    database.close()
+
+    main(["status", "--data-dir", str(tmp_path)])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["run_id"] == "run-1"
+    assert payload["status"] == "stopped"
+    assert payload["stop_reason"] == "market_feed_ended"
+    assert payload["open_positions"] == 1
+    assert payload["fills"] == 0
+    assert payload["last_event_at"] == "2026-01-01T00:30:00Z"

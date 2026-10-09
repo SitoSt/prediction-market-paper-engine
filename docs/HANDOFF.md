@@ -212,6 +212,41 @@ Suite completa 423 tests verdes (410 + 13 nuevos de la revisión, rojo primero);
 - **Minor — guard de pareja inerte**: documentado para Task 10 (ver la viñeta de guards más arriba).
 - **Minor — contexto hostil**: test que envuelve executor → ledger → resolución en `localcontext(prec=1)` y verifica valores exactos.
 
+### Tarea 10 — orquestación de grabación y operación continua
+
+TDD rojo primero (fallo de importación de `RecordService` en la colección; después los tests de integración fallan por comportamiento ausente). Commit base: `Add record service orchestration and CLI wiring`. Tras la revisión de calidad, commit `Harden record service contracts and tests`. Suite completa 452 tests verdes; ruff limpio en los ficheros tocados (quedan 3 avisos preexistentes en `config.py` y `storage/database.py`).
+
+- **`RecordService` (orquestador)** en `prediction_engine.service`: descubre mercados (Gamma), lanza en paralelo el feed de mercado y el de referencia con supervisión de tareas cancelables, y enruta cada evento por un pipeline de consumidor único y determinista. Todo evento entrante del proveedor se persiste en el log crudo ANTES de cualquier estado derivado; un fallo de estrategia o ejecución nunca pierde la grabación (se registra `strategy_failed` y se continúa). Feeds y reloj se inyectan, de modo que los tests no tocan red ni reloj de pared.
+- **Desviación de interfaz (documentada en el docstring)**: el plan pedía `run(config) -> None`; se implementó `await RecordService(config, market_ws_transport=…, discovery_transport=…, reference_ws_transport=…).run(resume_run_id=None, stop_event=None) -> str`. La config queda fija en el constructor y `run` recibe solo las entradas por sesión (objetivo de resume y stop), devolviendo el `run_id`. La CLI conecta `stop_event` a SIGINT/SIGTERM.
+- **Dedup de eventos crudos**: `_process_market_event` honra el retorno de `events.append` (identidad de `event_dedupe_key`: `{source, event_id}` si el proveedor da un id estable, si no la huella de campos estables). Un duplicado no se re-enruta (`event_duplicate_ignored`) y aun así se vacían los outboxes de las estrategias en un `finally`, para no perder oportunidades acumuladas cuando el evento no tiene mercado conocido.
+- **Puerta de pareja (pair gate)**: antes de ejecutar un intent con `pair_id`, si ya existe una pareja viva para `opportunity_id`/`pair_id` en el mismo mercado y no ha expirado, se bloquea (`pair_in_flight_blocked`). La segunda pata de la misma pareja sí pasa; una pareja distinta o una vez completada la anterior también.
+- **Resync en resume**: `record --resume RUN_ID` reabre el portfolio (idempotente) y arranca el feed en estado no sincronizado; las estrategias no pueden emitir intents ejecutables hasta que llegue un snapshot fresco del token (`feed_unsynced` bloquea), y el portfolio no se re-siembra ni se resetea.
+- **Exposición para el risk engine: SOLO desnuda** (decisión de la revisión). `_portfolio_snapshot` usa `position.exposed` y `position.potential_loss` del ledger, no el nocional bruto por pata. Una pareja complete-set totalmente cubierta consume CERO exposición, de modo que los límites por mercado/agregados no penalizan una posición sin riesgo direccional. `reserved` agregado = `SUM(potential_loss)`.
+- **Sin "pending intents"**: como la ejecución es síncrona, un intent aprobado se llena (y sus fills se persisten) antes de cualquier evaluación posterior del mismo evento, así que su exposición ya es visible vía posiciones abiertas. No hay ventana observable de "aprobado sin llenar" y no se mantiene un registro pendiente separado; si la ejecución pasara a ser diferida, habría que reintroducirlo.
+- **Límite de reinicio (documentado con aviso)**: los anclajes en memoria del risk engine (pérdida diaria, pico de equity, kill switch) se re-inicializan al arrancar un proceso nuevo, de modo que reiniciar a mitad de día RE-ANCLA los límites al equity actual y puede eludir un trip. Se fija con test el comportamiento actual (no persistido) para que un cambio futuro sea deliberado.
+- **Health/heartbeat y CLI**: `health()` reporta `run_id`, `market_connected`, `synchronized_tokens`, `last_market_event_at`, `open_positions` y estado/reason del feed de referencia; un fin NORMAL del feed (o cualquier fallo) se reporta como `market_connected=False` y limpia los tokens sincronizados (`finally`). El heartbeat se emite a baja cadencia con `event=heartbeat`. La CLI gana `status` (solo lectura): `--config/--data-dir/--run-id`, imprime JSON con run/status/stop_reason/timestamps/conteos, y degrada a `no paper database at …` / `no paper runs recorded` / `unknown run: …`. Los secretos de CLOB nunca aparecen en logs (test explícito).
+- **Contabilidad**: el pipeline es persistencia-primero por evento y el orden es append raw → estado book/reference → evaluación de estrategia → risk (evalúa y registra CADA decisión) → pair gate → skip si ya hay fills para el intent → registrar intent → ejecutar → registrar fill → vaciar outboxes. `run_id = f"run-{started:%Y%m%dT%H%M%S}-{uuid4().hex[:8]}"`; `StrategyRun(strategy="paper-record", strategy_version="1")`; paridad EUR `EUR_PER_QUOTE_PARITY = Decimal(1)`.
+
+**Diferido (Task 10):**
+- `replay` y `report` siguen siendo stubs de la CLI; se implementan en Tasks 11–12.
+- Guardar/persistir los anclajes de riesgo para sobrevivir a un reinicio a mitad de día → decisión de Task 12 (métricas/no-go) o posterior.
+- El mark price de posición toma el libro mid/último snapshot disponible; fijar su fuente canónica → Task 12.
+
+#### Revisión de calidad de Task 10 (commit `Harden record service contracts and tests`)
+
+Suite completa 452 tests verdes (441 previos + 11 nuevos/reescritos, rojo primero); ruff limpio en los ficheros tocados, 3 avisos preexistentes.
+
+- **Important — exposición pendiente muerta ni testeada**: el mecanismo `_pending_intents` no tenía ventana observable (la ejecución es síncrona y los fills se persisten antes de cualquier evaluación posterior). Se ELIMINA y se documenta que el contrato observable es "una evaluación posterior ve la exposición ya comprometida vía el ledger". Tests: un intent posterior en el MISMO evento ve la exposición del intent anterior; y la nota de "reintroducir si la ejecución se difiere".
+- **Important — falta de test de la puerta de pareja**: tests explícitos de que una pareja competidora del mismo mercado se bloquea y de que una pareja distinta se permite una vez completada la anterior.
+- **Important — falta de test del gate de resync**: `test_resume_blocks_until_fresh_snapshot_then_allows` usa una estrategia guionada que emite un intent sin token en cada evento de libro: con snapshot (evento 0) → `feed_unsynced` y NO se registra; sin snapshot (evento 1) → permitido y registrado. Códigos de razón `["feed_unsynced", None]`.
+- **Important — semántica de exposición (desnuda vs. bruta)**: se fija en SOLO desnuda (`potential_loss`), con comentario junto al snapshot y este HANDOFF; test que demuestra que una pareja completamente cubierta consume cero y que un intent nuevo no se bloquea por el límite por mercado que sí lo bloquearía con nocional bruto.
+- **Important — reinicio re-ancla límites de riesgo**: documentado con aviso + test que fija el re-anclaje actual de pérdida diaria y drawdown tras reiniciar.
+- **Minor 6 — CLI `status`**: nuevo subcomando de solo lectura (ver arriba) + tests de parser, base de datos ausente y resumen de la última corrida.
+- **Minor 7 — desviación de interfaz**: documentada en el docstring de `RecordService` y aquí.
+- **Minor 8 — dedup ignorado**: `events.append` ahora se honra; un evento crudo duplicado (mismo id estable) no se re-enruta. Test: dos eventos con el mismo `hash` producen UN solo snapshot.
+- **Minor 9 — outboxes no vaciados**: se vacían SIEMPRE en un `finally` de `_process_market_event`, también para eventos sin mercado conocido. (No hay cambio de semántica: la estrategia solo se invoca para eventos con mercado conocido.)
+- **Minor 10 — health decía conectado tras el fin del feed**: `_run_market_feed` marca `market_connected=False` y limpia los tokens sincronizados en un `finally`; test tras el fin normal del feed.
+
 ## Fuentes y hechos de API actuales ya confirmados
 
 Documentación oficial consultada el 8 de octubre de 2026:

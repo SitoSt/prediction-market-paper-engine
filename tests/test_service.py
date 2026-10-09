@@ -43,14 +43,17 @@ def provider_ms(offset_seconds: float = 0.0) -> int:
     return int((datetime.now(UTC) + timedelta(seconds=offset_seconds)).timestamp() * 1000)
 
 
-def book_message(asset_id: str, *, bid=("0.38", "10"), ask=("0.40", "10"), offset_seconds: float = -0.05) -> str:
-    return json.dumps({
+def book_message(asset_id: str, *, bid=("0.38", "10"), ask=("0.40", "10"), offset_seconds: float = -0.05, event_id=None) -> str:
+    payload = {
         "event_type": "book",
         "asset_id": asset_id,
         "bids": [{"price": bid[0], "size": bid[1]}],
         "asks": [{"price": ask[0], "size": ask[1]}],
         "timestamp": provider_ms(offset_seconds),
-    })
+    }
+    if event_id is not None:
+        payload["hash"] = event_id
+    return json.dumps(payload)
 
 
 def delta_message(asset_id: str, *, price="0.39", size="10", offset_seconds: float = -0.01) -> str:
@@ -127,14 +130,15 @@ class RaisingStrategy:
 
 
 class AlwaysEmitStrategy:
-    """Emits one buy intent per book event, ignoring book usability."""
+    """Emits one buy intent per routed event, ignoring book usability."""
 
-    def __init__(self, *, fixed_intent_id=None, net_edge="0.05", token_index=0):
+    def __init__(self, *, fixed_intent_id=None, net_edge="0.05", token_index=0, event_types=frozenset({"book_snapshot", "book_delta"})):
         self.name = "fixture-always"
         self.version = "1"
         self.fixed_intent_id = fixed_intent_id
         self.net_edge = net_edge
         self.token_index = token_index
+        self.event_types = frozenset(event_types)
         self.emitted = 0
 
     @property
@@ -142,7 +146,7 @@ class AlwaysEmitStrategy:
         return "fixture-always-v1"
 
     def on_event(self, event, context):
-        if event.event_type not in {"book_snapshot", "book_delta"}:
+        if event.event_type not in self.event_types:
             return []
         market = context.market
         token_id = market.token_ids[self.token_index]
@@ -160,6 +164,53 @@ class AlwaysEmitStrategy:
             expires_at=context.now + timedelta(seconds=30),
             risk_constraints={"net_edge": self.net_edge, "strategy": self.name, "strategy_version": self.version},
         )]
+
+
+class ScriptedIntentsStrategy:
+    """Emits a fixed per-routed-event batch of intents for orchestration tests."""
+
+    name = "fixture-scripted"
+    version = "1"
+
+    def __init__(self, events):
+        self.events = list(events)
+        self.calls = 0
+
+    @property
+    def config_identity(self):
+        return "fixture-scripted-v1"
+
+    def on_event(self, event, context):
+        if event.event_type not in {"book_snapshot", "book_delta"}:
+            return []
+        index = self.calls
+        self.calls += 1
+        if index >= len(self.events):
+            return []
+        intents = []
+        for spec in self.events[index]:
+            token_id = spec["token_id"]
+            outcome = context.market.outcomes[context.market.token_ids.index(token_id)]
+            opportunity_id = spec["opportunity_id"]
+            intents.append(OrderIntent(
+                intent_id=spec["intent_id"],
+                market_id=context.market.market_id,
+                token_id=token_id,
+                outcome=outcome,
+                side=spec.get("side", "buy"),
+                quantity=Decimal(str(spec.get("quantity", 1))),
+                limit_price=Decimal(str(spec["limit_price"])),
+                decision_at=context.now,
+                expires_at=context.now + timedelta(seconds=spec.get("ttl", 30)),
+                risk_constraints={
+                    "net_edge": str(spec.get("net_edge", "0.05")),
+                    "opportunity_id": opportunity_id,
+                    "pair_id": spec.get("pair_id", opportunity_id),
+                    "strategy": self.name,
+                    "strategy_version": self.version,
+                },
+            ))
+        return intents
 
 
 class EmitBothLegsStrategy(AlwaysEmitStrategy):
@@ -324,7 +375,8 @@ async def test_reconnect_requires_fresh_snapshot_and_blocks_unsynced_token(tmp_p
     allowed = [d for d in decisions if d["allowed"] == 1]
     assert allowed, "the re-synchronized token should still be tradeable after its fresh snapshot"
     db.close()
-    assert service.health().synchronized_tokens == 1
+    assert service.health().market_connected is False
+    assert service.health().synchronized_tokens == 0
 
 
 @pytest.mark.asyncio
@@ -418,11 +470,20 @@ async def test_resume_skips_intent_when_fills_already_exist(tmp_path):
 
 @pytest.mark.asyncio
 async def test_resume_recovers_positions_into_risk_exposure_and_keeps_portfolio(tmp_path):
-    first_service = build_service(tmp_path, connections=[ScriptedConnection(crossing_messages())])
+    first_service = build_service(
+        tmp_path,
+        connections=[ScriptedConnection(crossing_messages())],
+        strategies=[AlwaysEmitStrategy()],
+    )
     run_id = await run_service(first_service)
 
     db = open_db(tmp_path)
     cash_before = Decimal(db.connection.execute("SELECT cash FROM portfolio WHERE run_id = ?", (run_id,)).fetchone()["cash"])
+    naked = db.connection.execute(
+        "SELECT quantity, exposed FROM positions WHERE run_id = ? AND token_id = 'yes-token'", (run_id,)
+    ).fetchone()
+    assert Decimal(naked["quantity"]) == 2
+    assert naked["exposed"] == 1
     db.close()
 
     tight = AppConfig(
@@ -437,7 +498,10 @@ async def test_resume_recovers_positions_into_risk_exposure_and_keeps_portfolio(
     resumed = build_service(
         tmp_path,
         connections=[ScriptedConnection(crossing_messages())],
-        strategies=[AlwaysEmitStrategy()],
+        strategies=[ScriptedIntentsStrategy([
+            [{"intent_id": "resume-0", "token_id": "yes-token", "opportunity_id": "r0", "pair_id": None, "limit_price": "0.50"}],
+            [{"intent_id": "resume-1", "token_id": "yes-token", "opportunity_id": "r1", "pair_id": None, "limit_price": "0.50"}],
+        ])],
         config=tight,
     )
 
@@ -448,7 +512,7 @@ async def test_resume_recovers_positions_into_risk_exposure_and_keeps_portfolio(
     assert run["status"] == "stopped"
     cash_after = Decimal(db.connection.execute("SELECT cash FROM portfolio WHERE run_id = ?", (run_id,)).fetchone()["cash"])
     assert cash_after == cash_before, "resume must not re-seed or reset the paper portfolio"
-    decisions = rows(db, "SELECT allowed, reason_code FROM risk_decisions WHERE intent_id LIKE 'always-%'")
+    decisions = rows(db, "SELECT allowed, reason_code FROM risk_decisions WHERE intent_id LIKE 'resume-%'")
     assert decisions, "the resumed service must still evaluate intents"
     assert all(decision["allowed"] == 0 for decision in decisions)
     assert all(decision["reason_code"] == "per_market_limit_exceeded" for decision in decisions)
@@ -595,7 +659,8 @@ async def test_heartbeat_logs_health_at_low_cadence(tmp_path, caplog):
     assert "market_connected=" in messages[0]
     snapshot = service.health().as_dict()
     assert snapshot["run_id"]
-    assert snapshot["synchronized_tokens"] == 2
+    assert snapshot["market_connected"] is False, "a normal feed end is reported as disconnected"
+    assert snapshot["synchronized_tokens"] == 0
     assert snapshot["last_market_event_at"]
 
 
@@ -669,3 +734,211 @@ async def test_unknown_fee_market_blocks_execution(tmp_path):
     assert decisions and all(decision["reason_code"] == "unknown_fee" for decision in decisions)
     assert rows(db, "SELECT * FROM fills") == []
     db.close()
+
+
+def risk_config(tmp_path, **limits):
+    return AppConfig(
+        assets=["BTC"],
+        data_dir=tmp_path,
+        feed=FeedSettings(reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001, timeout_seconds=1),
+        reference_feed=ReferenceFeedSettings(reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001, timeout_seconds=1),
+        latency_ms=500,
+        max_book_age_seconds=5,
+        risk=RiskLimits(**limits),
+    )
+
+
+@pytest.mark.asyncio
+async def test_later_intent_in_same_event_sees_earlier_intent_exposure(tmp_path):
+    strategy = ScriptedIntentsStrategy([[
+        {"intent_id": "first", "token_id": "yes-token", "opportunity_id": "o1", "pair_id": None, "quantity": "0.1", "limit_price": "0.40"},
+        {"intent_id": "second", "token_id": "yes-token", "opportunity_id": "o2", "pair_id": None, "quantity": "0.1", "limit_price": "0.40"},
+    ]])
+    service = build_service(
+        tmp_path,
+        connections=[ScriptedConnection([book_message("yes-token")])],
+        strategies=[strategy],
+        config=risk_config(tmp_path, max_market_exposure_eur=0.05, max_aggregate_exposure_eur=0.05),
+    )
+
+    await run_service(service)
+
+    db = open_db(tmp_path)
+    decisions = {decision["intent_id"]: decision for decision in rows(
+        db, "SELECT intent_id, allowed, reason_code FROM risk_decisions")}
+    assert decisions["first"]["allowed"] == 1
+    assert decisions["second"]["allowed"] == 0
+    assert decisions["second"]["reason_code"] == "per_market_limit_exceeded", (
+        "a later evaluation must see the exposure committed by the earlier intent in the same event"
+    )
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_competing_pair_for_same_market_is_blocked(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="prediction_engine")
+    strategy = ScriptedIntentsStrategy([
+        [{"intent_id": "pair-a:yes-token", "token_id": "yes-token", "opportunity_id": "pair-a", "limit_price": "0.40"}],
+        [{"intent_id": "pair-b:no-token", "token_id": "no-token", "opportunity_id": "pair-b", "limit_price": "0.55"}],
+    ])
+    service = build_service(
+        tmp_path,
+        connections=[ScriptedConnection(crossing_messages())],
+        strategies=[strategy],
+    )
+
+    await run_service(service)
+
+    db = open_db(tmp_path)
+    intent_ids = [row["intent_id"] for row in rows(db, "SELECT intent_id FROM intents")]
+    assert intent_ids == ["pair-a:yes-token"], "the competing pair must not reach the ledger"
+    assert rows(db, "SELECT * FROM fills WHERE intent_id = 'pair-b:no-token'") == []
+    db.close()
+    messages = [record.getMessage() for record in caplog.records]
+    blocked = [message for message in messages if "pair_in_flight_blocked" in message]
+    assert blocked, "the competing pair must be refused with a diagnostic"
+    assert "pair-b" in blocked[0]
+
+
+@pytest.mark.asyncio
+async def test_distinct_pair_is_allowed_after_previous_pair_completes(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="prediction_engine")
+    strategy = ScriptedIntentsStrategy([
+        [{"intent_id": "pair-a:yes-token", "token_id": "yes-token", "opportunity_id": "pair-a", "limit_price": "0.40"}],
+        [{"intent_id": "pair-a:no-token", "token_id": "no-token", "opportunity_id": "pair-a", "limit_price": "0.55"}],
+        [{"intent_id": "pair-c:yes-token", "token_id": "yes-token", "opportunity_id": "pair-c", "limit_price": "0.40"}],
+    ])
+    service = build_service(
+        tmp_path,
+        connections=[ScriptedConnection([*crossing_messages(), book_message("yes-token")])],
+        strategies=[strategy],
+    )
+
+    await run_service(service)
+
+    db = open_db(tmp_path)
+    intent_ids = sorted(row["intent_id"] for row in rows(db, "SELECT intent_id FROM intents"))
+    assert intent_ids == ["pair-a:no-token", "pair-a:yes-token", "pair-c:yes-token"]
+    db.close()
+    messages = [record.getMessage() for record in caplog.records]
+    assert not [message for message in messages if "pair_in_flight_blocked" in message]
+
+
+@pytest.mark.asyncio
+async def test_resume_blocks_until_fresh_snapshot_then_allows(tmp_path):
+    first_service = build_service(tmp_path, connections=[ScriptedConnection(crossing_messages())])
+    run_id = await run_service(first_service)
+
+    resumed = build_service(
+        tmp_path,
+        connections=[ScriptedConnection(crossing_messages())],
+        strategies=[ScriptedIntentsStrategy([
+            [{"intent_id": "resume-0", "token_id": "no-token", "opportunity_id": "r0", "pair_id": None, "limit_price": "0.55"}],
+            [{"intent_id": "resume-1", "token_id": "no-token", "opportunity_id": "r1", "pair_id": None, "limit_price": "0.55"}],
+        ])],
+    )
+
+    await run_service(resumed, resume_run_id=run_id)
+
+    db = open_db(tmp_path)
+    decisions = rows(db, "SELECT intent_id, allowed, reason_code FROM risk_decisions WHERE intent_id LIKE 'resume-%' ORDER BY decision_id")
+    assert [decision["reason_code"] for decision in decisions] == ["feed_unsynced", None]
+    assert [decision["allowed"] for decision in decisions] == [0, 1]
+    recorded = [row["intent_id"] for row in rows(db, "SELECT intent_id FROM intents WHERE intent_id LIKE 'resume-%'")]
+    assert recorded == ["resume-1"], "no intent may be recorded before a fresh snapshot arrives"
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_hedged_pair_consumes_zero_exposure_for_risk_limits(tmp_path):
+    strategy = ScriptedIntentsStrategy([
+        [{"intent_id": "hedge-yes", "token_id": "yes-token", "opportunity_id": "h-yes", "pair_id": None, "quantity": "0.1", "limit_price": "0.40"}],
+        [{"intent_id": "hedge-no", "token_id": "no-token", "opportunity_id": "h-no", "pair_id": None, "quantity": "0.1", "limit_price": "0.55"}],
+        [{"intent_id": "after-hedge", "token_id": "yes-token", "opportunity_id": "h-after", "pair_id": None, "quantity": "0.2", "limit_price": "0.40"}],
+    ])
+    service = build_service(
+        tmp_path,
+        connections=[ScriptedConnection([*crossing_messages(), book_message("yes-token")])],
+        strategies=[strategy],
+        config=risk_config(tmp_path, max_market_exposure_eur=0.10, max_aggregate_exposure_eur=0.10),
+    )
+
+    await run_service(service)
+
+    db = open_db(tmp_path)
+    decisions = {decision["intent_id"]: decision for decision in rows(
+        db, "SELECT intent_id, allowed, reason_code FROM risk_decisions")}
+    assert decisions["hedge-yes"]["allowed"] == 1
+    assert decisions["hedge-no"]["allowed"] == 1
+    assert decisions["after-hedge"]["allowed"] == 1, (
+        "a fully hedged pair leaves no naked exposure, so the per-market limit must not block a new intent "
+        "(gross per-leg notional would already exceed the limit and reject it here)"
+    )
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_reanchors_daily_loss_and_drawdown_after_restart(tmp_path):
+    first = ScriptedIntentsStrategy([
+        [{"intent_id": "loss:buy", "token_id": "yes-token", "opportunity_id": "loss-b", "pair_id": None, "quantity": "1", "limit_price": "0.40"}],
+        [{"intent_id": "loss:sell", "token_id": "yes-token", "opportunity_id": "loss-s", "pair_id": None, "side": "sell", "quantity": "1", "limit_price": "0.30"}],
+    ])
+    first_service = build_service(
+        tmp_path, connections=[ScriptedConnection(crossing_messages())], strategies=[first],
+    )
+    run_id = await run_service(first_service)
+
+    db = open_db(tmp_path)
+    realized = Decimal(db.connection.execute(
+        "SELECT realized_pnl FROM positions WHERE run_id = ? AND token_id = 'yes-token'", (run_id,)).fetchone()["realized_pnl"])
+    assert realized < 0, "the first run must realize an intraday loss to exercise the restart re-anchor"
+    db.close()
+
+    resumed = build_service(
+        tmp_path,
+        connections=[ScriptedConnection([book_message("yes-token")])],
+        strategies=[ScriptedIntentsStrategy(
+            [[{"intent_id": "after-restart", "token_id": "yes-token", "opportunity_id": "r", "pair_id": None, "quantity": "1", "limit_price": "0.40"}]])],
+        config=risk_config(tmp_path, max_daily_loss_eur=0.001, max_drawdown_eur=0.001),
+    )
+
+    await run_service(resumed, resume_run_id=run_id)
+
+    db = open_db(tmp_path)
+    decision = db.connection.execute(
+        "SELECT allowed, reason_code FROM risk_decisions WHERE intent_id = 'after-restart'").fetchone()
+    assert decision is not None
+    assert decision["allowed"] == 1 and decision["reason_code"] is None, (
+        "on restart the daily-loss/drawdown anchors re-anchor to current equity; the intraday trip is NOT recovered "
+        "(documented limitation, see HANDOFF)"
+    )
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_raw_event_is_not_routed_twice(tmp_path):
+    duplicate = book_message("yes-token", event_id="provider-hash-1")
+    service = build_service(
+        tmp_path,
+        connections=[ScriptedConnection([duplicate, duplicate])],
+        strategies=[AlwaysEmitStrategy()],
+    )
+
+    await run_service(service)
+
+    db = open_db(tmp_path)
+    raw = rows(db, "SELECT event_type FROM raw_events WHERE event_type = 'book_snapshot'")
+    assert len(raw) == 1, "a retried provider event must be stored once"
+    snapshots = rows(db, "SELECT * FROM book_snapshots")
+    assert len(snapshots) == 1, "a deduplicated event must not be re-routed through book state"
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_health_reports_disconnected_after_feed_ends(tmp_path):
+    service = build_service(tmp_path, connections=[ScriptedConnection(crossing_messages())])
+
+    await run_service(service)
+
+    assert service.health().market_connected is False
+    assert service.health().synchronized_tokens == 0

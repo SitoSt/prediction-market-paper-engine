@@ -4,7 +4,31 @@ The service wires the market discovery/feed, reference feed, storage
 repositories, strategies, risk gate, and paper executor into one deterministic
 single-consumer pipeline. Every incoming provider event is persisted to the
 append-only raw log BEFORE any derived state runs, so a strategy or execution
-failure can never lose the recording.
+failure can never lose the recording. A duplicate provider event (stable id)
+that the raw log already holds is skipped entirely rather than re-routed.
+
+Interface note (deviation from the plan's ``run(config) -> None``): the
+configuration is injected through the constructor and ``run`` takes the two
+per-session inputs, returning the run id::
+
+    await RecordService(config, market_ws_transport=..., discovery_transport=...).run(
+        resume_run_id=None, stop_event=None,
+    ) -> str
+
+This keeps ``config`` fixed for the service's lifetime while letting callers
+seed a resume target and request a graceful stop, which the CLI wires to
+SIGINT/SIGTERM. Feeds and the clock are injected so tests never touch the
+network or the wall clock.
+
+Pending-exposure note (Task 6 ``PortfolioSnapshot`` contract): the contract
+requires approved-but-unfilled intent exposure to be counted. Because execution
+is synchronous, an approved intent is filled (and its fills persisted to the
+ledger) before any later evaluation in the same event, so its exposure is
+already visible through open positions. There is therefore no observable
+approved-but-unfilled window and no separate pending ledger is kept; the risk
+snapshot reads the ledger's naked-only exposure directly. If execution is ever
+deferred (e.g. an async order queue), pending approved intents MUST be counted
+again.
 """
 
 from __future__ import annotations
@@ -181,7 +205,6 @@ class RecordService:
         self._reference_last_event_at: datetime | None = None
         self._reference_was_usable = False
         self._momentum_disabled_logged = False
-        self._pending_intents: dict[str, tuple[str, Decimal]] = {}
         self._live_pairs: dict[str, tuple[str, datetime]] = {}
         self._filled_pair_legs: dict[str, set[str]] = {}
         self._day_date: date | None = None
@@ -314,8 +337,15 @@ class RecordService:
             reconnect_max_seconds=self.config.feed.reconnect_max_seconds,
             heartbeat_seconds=10,
         )
-        async for event in feed.subscribe(markets):
-            self._process_market_event(event)
+        try:
+            async for event in feed.subscribe(markets):
+                self._process_market_event(event)
+        finally:
+            # The feed only emits an explicit ``disconnected`` event on a
+            # reconnectable transport error; a normal end of stream (or any
+            # failure) is still a disconnect for health reporting.
+            self._market_connected = False
+            self._synced_tokens.clear()
 
     async def _run_reference_feed(self) -> None:
         if self._reference_ws_transport is None:
@@ -358,9 +388,23 @@ class RecordService:
     # -------------------------------------------------------- market pipeline
 
     def _process_market_event(self, event: MarketEvent) -> None:
-        self.events.append(event)
+        if not self.events.append(event):
+            # A retried provider event (stable id) is already stored; re-routing
+            # it would double-apply book state and re-run strategies.
+            self._log(logging.DEBUG, "event_duplicate_ignored", event_type=event.event_type)
+            return
         now = event.received_timestamp
         self._market_last_event_at = now
+        try:
+            self._route_market_event(event, now)
+        finally:
+            # The outbox is drained for EVERY persisted event, including
+            # connection_state and unknown-market events that never reach a
+            # strategy, so a pending opportunity can never be stranded by an
+            # early routing return.
+            self._drain_outboxes()
+
+    def _route_market_event(self, event: MarketEvent, now: datetime) -> None:
         if event.event_type == "connection_state":
             self._apply_connection_state(event)
             return
@@ -374,7 +418,6 @@ class RecordService:
         intents = self._collect_intents(market, event, now)
         for intent in intents:
             self._handle_intent(intent, market, now)
-        self._drain_outboxes()
         if event.event_type == "market_resolved":
             self._settle_market(event, now)
 
@@ -517,19 +560,14 @@ class RecordService:
         if self.ledger.has_fills(self.run_id, intent.intent_id):
             self._log(logging.INFO, "intent_skipped_existing_fills", market_id=intent.market_id, intent_id=intent.intent_id)
             return
-        rate = portfolio.eur_per_quote or ZERO
-        self._pending_intents[intent.intent_id] = (intent.market_id, intent.quantity * intent.limit_price * rate)
-        try:
-            self.ledger.record_intent(self.run_id, intent)
-            result = self.executor.execute(
-                intent, intent.decision_at, self._book_observation(market.market_id, intent.token_id), self._fee_schedule(market),
-            )
-            for fill in result.fills:
-                self.ledger.record_fill(self.run_id, fill)
-            self._log_execution(intent, result)
-            self._track_pair(market, pair_id, opportunity_id, intent, result, now)
-        finally:
-            self._pending_intents.pop(intent.intent_id, None)
+        self.ledger.record_intent(self.run_id, intent)
+        result = self.executor.execute(
+            intent, intent.decision_at, self._book_observation(market.market_id, intent.token_id), self._fee_schedule(market),
+        )
+        for fill in result.fills:
+            self.ledger.record_fill(self.run_id, fill)
+        self._log_execution(intent, result)
+        self._track_pair(market, pair_id, opportunity_id, intent, result, now)
 
     @staticmethod
     def _constraint(intent: OrderIntent, key: str) -> str | None:
@@ -604,24 +642,20 @@ class RecordService:
         exposure_by_market: dict[str, Decimal] = {}
         equity_quote = state.cash
         for position in positions:
-            # Risk exposure uses the full open notional at cost basis, not the
-            # ledger's naked-only `reserved`; pending approved intents are added
-            # below so the risk engine sees committed-but-unfilled capital.
-            exposure_by_market[position.market_id] = exposure_by_market.get(position.market_id, ZERO) + (
-                position.quantity * position.cost_basis
-            )
+            # Risk limits consume the ledger's NAKED-ONLY exposure, never gross
+            # per-leg notional: `potential_loss` is the row's cost basis times
+            # the unhedged excess recomputed on every fill, so a fully filled
+            # complete-set pair contributes zero. Gross notional would charge a
+            # riskless hedged pair against the per-market/aggregate limits and
+            # is deliberately not used here (see HANDOFF Task 10).
+            if position.exposed:
+                exposure_by_market[position.market_id] = (
+                    exposure_by_market.get(position.market_id, ZERO) + position.potential_loss
+                )
             mark = position.mark_price if position.mark_price is not None else position.cost_basis
             equity_quote += position.quantity * mark
-        pending_by_market: dict[str, Decimal] = {}
-        for market_id, value in self._pending_intents.values():
-            pending_by_market[market_id] = pending_by_market.get(market_id, ZERO) + value
         rate = state.eur_per_quote
-        market_exposure_eur = {
-            market_id: (value + pending_by_market.get(market_id, ZERO)) * rate
-            for market_id, value in exposure_by_market.items()
-        }
-        for market_id, value in pending_by_market.items():
-            market_exposure_eur.setdefault(market_id, value * rate)
+        market_exposure_eur = {market_id: value * rate for market_id, value in exposure_by_market.items()}
         total_exposure_eur = sum(market_exposure_eur.values(), ZERO)
         equity_eur = equity_quote * rate
         day = now.astimezone(UTC).date()
