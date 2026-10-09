@@ -262,7 +262,9 @@ def make_config(tmp_path):
         data_dir=tmp_path,
         feed=FeedSettings(reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001, timeout_seconds=1),
         reference_feed=ReferenceFeedSettings(reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001, timeout_seconds=1),
-        latency_ms=500,
+        # Zero latency: these tests run on the real clock, where a deferred intent would never see a
+        # later event; latency-faithful execution is covered in test_realism.py with controlled times.
+        latency_ms=0,
         max_book_age_seconds=5,
     )
 
@@ -518,7 +520,7 @@ async def test_resume_recovers_positions_into_risk_exposure_and_keeps_portfolio(
         data_dir=tmp_path,
         feed=FeedSettings(reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001, timeout_seconds=1),
         reference_feed=ReferenceFeedSettings(reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001, timeout_seconds=1),
-        latency_ms=500,
+        latency_ms=0,
         max_book_age_seconds=5,
         risk=RiskLimits(max_market_exposure_eur=0.5, max_aggregate_exposure_eur=40),
     )
@@ -769,7 +771,7 @@ def risk_config(tmp_path, **limits):
         data_dir=tmp_path,
         feed=FeedSettings(reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001, timeout_seconds=1),
         reference_feed=ReferenceFeedSettings(reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001, timeout_seconds=1),
-        latency_ms=500,
+        latency_ms=0,
         max_book_age_seconds=5,
         risk=RiskLimits(**limits),
     )
@@ -1008,7 +1010,7 @@ def bankroll_config(tmp_path, bankroll, **limits):
         data_dir=tmp_path,
         feed=FeedSettings(reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001, timeout_seconds=1),
         reference_feed=ReferenceFeedSettings(reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001, timeout_seconds=1),
-        latency_ms=500,
+        latency_ms=0,
         max_book_age_seconds=5,
         paper_bankrolls_eur=[bankroll],
         risk=RiskLimits(**limits),

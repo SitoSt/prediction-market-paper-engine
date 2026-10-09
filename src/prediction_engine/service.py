@@ -20,15 +20,31 @@ seed a resume target and request a graceful stop, which the CLI wires to
 SIGINT/SIGTERM. Feeds and the clock are injected so tests never touch the
 network or the wall clock.
 
-Pending-exposure note (Task 6 ``PortfolioSnapshot`` contract): the contract
-requires approved-but-unfilled intent exposure to be counted. Because execution
-is synchronous, an approved intent is filled (and its fills persisted to the
-ledger) before any later evaluation in the same event, so its exposure is
-already visible through open positions. There is therefore no observable
-approved-but-unfilled window and no separate pending ledger is kept; the risk
-snapshot reads the ledger's naked-only exposure directly. If execution is ever
-deferred (e.g. an async order queue), pending approved intents MUST be counted
-again.
+Latency-faithful execution (record and replay share this code path): with
+``latency_ms == 0`` an approved intent executes at once against the book it was
+decided on. With ``latency_ms > 0`` it is DEFERRED to ``decision_at + latency``
+and executes on the first market event whose ``received_timestamp`` is at or
+after that instant, against the book as it stood just BEFORE that event is
+applied (which is exactly the book as of the execution instant, because no
+event was received in between). Book movement during the latency therefore
+changes the fills. The executor is still handed ``decision_at`` and prices the
+fill at ``decision_at + latency``. Intents still pending when the session ends
+(feed end, stop, failure, end of replay) never execute: they keep their intent
+row and are persisted as allowed-but-gated with ``blocked_by =
+session_ended_before_execution``; nothing is guessed about a future book. A
+restart does not carry pending intents over.
+
+Pending approved intents are counted by the risk snapshot (exposure, with
+complete-set legs netted, and cash) and their depth is reserved, so neither the
+limits nor the book shown to strategies can be double-spent inside the window.
+
+Stacking policy (paper fills do not move the real book): the service tracks per
+run the quantity this session already took at each (token, side, price) level
+and shows strategies, risk and executor only the REMAINING visible depth
+(``size - taken - reserved by pending intents``). A level is replenished, i.e.
+its taken quantity forgotten, by a new snapshot of the token or by a delta that
+INCREASES the level's size; a delta that keeps or lowers the size does not.
+A level removed from the book forgets its taken quantity.
 """
 
 from __future__ import annotations
@@ -39,7 +55,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -182,6 +198,16 @@ class _OfflineReferenceFeed:
         )
 
 
+@dataclass(frozen=True)
+class _PendingExecution:
+    """An approved intent waiting for its latency-delayed execution instant."""
+
+    intent: OrderIntent
+    market: Market
+    decision: RiskDecision
+    due_at: datetime
+
+
 @dataclass
 class _TokenBook:
     state: BookState
@@ -237,6 +263,9 @@ class RecordService:
         self._momentum_disabled_logged = False
         self._live_pairs: dict[str, tuple[str, datetime]] = {}
         self._filled_pair_legs: dict[str, set[str]] = {}
+        self._consumed: dict[tuple[str, str, Decimal], Decimal] = {}
+        self._pending: list[_PendingExecution] = []
+        self._reservations: dict[str, list[tuple[str, str, Decimal, Decimal]]] = {}
         self._day_date: date | None = None
         self._day_start_equity_eur = ZERO
         self._peak_equity_eur = ZERO
@@ -406,6 +435,7 @@ class RecordService:
         if self._db is None:
             return
         try:
+            self._expire_pending()
             self.ledger.close_run(self.run_id, ended_at=self._clock(), status=status, stop_reason=stop_reason)
             self._db.checkpoint()
             self._log(logging.INFO, "run_finished", status=status, stop_reason=stop_reason)
@@ -580,6 +610,9 @@ class RecordService:
             return
         now = event.received_timestamp
         self._market_last_event_at = now
+        # Deferred intents due by this event's receipt time execute against the
+        # book as it was BEFORE this event changes anything.
+        self._execute_due(now)
         try:
             self._route_market_event(event, now)
         finally:
@@ -647,6 +680,7 @@ class RecordService:
             snapshot = book_snapshot_from_event(event)
             book = self._books.setdefault(snapshot.token_id, _TokenBook(BookState()))
             book.state.apply_snapshot(snapshot)
+            self._replenish_token(snapshot.token_id)
             book.provider_timestamp = event.provider_timestamp
             book.received_timestamp = event.received_timestamp
             self._synced_tokens.add(snapshot.token_id)
@@ -661,7 +695,12 @@ class RecordService:
                 book = self._books.get(delta.token_id)
                 if book is None:
                     continue
-                if book.state.apply_delta(delta) is ApplyResult.RESYNC_REQUIRED:
+                side_levels = book.state.bids if delta.side == "bid" else book.state.asks
+                previous_size = side_levels.get(delta.price, ZERO)
+                outcome = book.state.apply_delta(delta)
+                if outcome is ApplyResult.APPLIED and (delta.size > previous_size or delta.size == 0):
+                    self._consumed.pop((delta.token_id, "bid" if delta.side == "bid" else "ask", delta.price), None)
+                if outcome is ApplyResult.RESYNC_REQUIRED:
                     self._synced_tokens.discard(delta.token_id)
                     self._log(logging.WARNING, "book_resync_required", token_id=delta.token_id)
                     continue
@@ -751,6 +790,8 @@ class RecordService:
             self._log(logging.INFO, "pair_in_flight_blocked", market_id=intent.market_id, opportunity_id=opportunity_id or pair_id)
         elif self.ledger.has_fills(self.run_id, intent.intent_id):
             gate = "existing_fills"
+        elif any(item.intent.intent_id == intent.intent_id for item in self._pending):
+            gate = "pending_execution"
         if gate is not None:
             # The risk verdict was allowed; the gate is persisted alongside it so
             # reports never count a gated intent as executed.
@@ -762,11 +803,63 @@ class RecordService:
             return
         self._log(logging.DEBUG, "risk_allowed", market_id=intent.market_id, intent_id=intent.intent_id)
         self.ledger.record_intent(self.run_id, intent)
+        self._register_pair(market, pair_id, opportunity_id, intent)
+        if self.config.latency_ms == 0:
+            self._execute_intent(intent, market, decision)
+            return
+        self._reserve_depth(intent, book)
+        self._pending.append(_PendingExecution(
+            intent=intent, market=market, decision=decision,
+            due_at=intent.decision_at + timedelta(milliseconds=self.config.latency_ms),
+        ))
+        self._log(
+            logging.DEBUG, "execution_deferred", market_id=intent.market_id, intent_id=intent.intent_id,
+            due_at=self._pending[-1].due_at,
+        )
+
+    def _execute_due(self, now: datetime) -> None:
+        while self._pending and self._pending[0].due_at <= now:
+            item = self._pending.pop(0)
+            self._reservations.pop(item.intent.intent_id, None)
+            self._execute_intent(item.intent, item.market, item.decision)
+
+    def _expire_pending(self) -> None:
+        """Session over: deferred intents never execute and are persisted as gated."""
+        pending, self._pending = self._pending, []
+        self._reservations.clear()
+        for item in pending:
+            self.risk_decisions.record(
+                self.run_id, item.decision.model_copy(update={"blocked_by": "session_ended_before_execution"}),
+            )
+            self._log(
+                logging.WARNING, "deferred_intent_unexecuted", market_id=item.intent.market_id,
+                intent_id=item.intent.intent_id, due_at=item.due_at,
+            )
+
+    def _reserve_depth(self, intent: OrderIntent, book: BookObservation) -> None:
+        if book.snapshot is None:
+            return
+        side = "ask" if intent.side == "buy" else "bid"
+        self._reservations[intent.intent_id] = [
+            (intent.token_id, side, price, quantity)
+            for price, quantity in PaperExecutor.plan_levels(intent, book.snapshot)
+        ]
+
+    def _replenish_token(self, token_id: str) -> None:
+        for key in [key for key in self._consumed if key[0] == token_id]:
+            del self._consumed[key]
+
+    def _execute_intent(self, intent: OrderIntent, market: Market, decision: RiskDecision) -> None:
+        pair_id = self._constraint(intent, "pair_id")
+        opportunity_id = self._constraint(intent, "opportunity_id")
         result = self.executor.execute(
-            intent, intent.decision_at, self._book_observation(market.market_id, intent.token_id), self._fee_schedule(market),
+            intent, intent.decision_at,
+            self._book_observation(market.market_id, intent.token_id, exclude_intent=intent.intent_id),
+            self._fee_schedule(market),
         )
         applied = 0
         shortfall: str | None = None
+        side = "ask" if intent.side == "buy" else "bid"
         for fill in result.fills:
             try:
                 self.ledger.record_fill(self.run_id, fill)
@@ -777,10 +870,12 @@ class RecordService:
                 shortfall = str(exc)
                 break
             applied += 1
+            key = (fill.token_id, side, fill.price)
+            self._consumed[key] = self._consumed.get(key, ZERO) + fill.quantity
         if shortfall is not None and applied == 0:
             self.risk_decisions.record(self.run_id, RiskDecision(
                 intent_id=intent.intent_id, market_id=intent.market_id, allowed=False,
-                reason=RiskReason.INSUFFICIENT_CASH, detail=shortfall, evaluated_at=now,
+                reason=RiskReason.INSUFFICIENT_CASH, detail=shortfall, evaluated_at=intent.decision_at,
             ))
             self._log(
                 logging.ERROR, "execution_rejected_insufficient_cash",
@@ -794,7 +889,7 @@ class RecordService:
                 market_id=intent.market_id, intent_id=intent.intent_id, detail=shortfall,
             )
         self._log_execution(intent, result)
-        self._track_pair(market, pair_id, opportunity_id, intent, result, now)
+        self._complete_pair(market, pair_id, opportunity_id, intent, result)
 
     @staticmethod
     def _constraint(intent: OrderIntent, key: str) -> str | None:
@@ -822,16 +917,24 @@ class RecordService:
             return False
         return live_opportunity != opportunity_id
 
-    def _track_pair(
-        self, market: Market, pair_id: str | None, opportunity_id: str | None,
-        intent: OrderIntent, result: ExecutionResult, now: datetime,
+    def _register_pair(
+        self, market: Market, pair_id: str | None, opportunity_id: str | None, intent: OrderIntent,
     ) -> None:
+        # Registered when the intent is approved (not when it fills) so the pair
+        # gate also covers the latency window of a deferred first leg.
         if pair_id is None or opportunity_id is None:
             return
         live = self._live_pairs.get(market.market_id)
         if live is None or live[0] != opportunity_id:
             self._live_pairs[market.market_id] = (opportunity_id, intent.expires_at)
             self._filled_pair_legs[opportunity_id] = set()
+
+    def _complete_pair(
+        self, market: Market, pair_id: str | None, opportunity_id: str | None,
+        intent: OrderIntent, result: ExecutionResult,
+    ) -> None:
+        if pair_id is None or opportunity_id is None:
+            return
         if result.status is ExecutionStatus.FILLED:
             filled = self._filled_pair_legs.setdefault(opportunity_id, set())
             filled.add(intent.token_id)
@@ -841,9 +944,11 @@ class RecordService:
 
     # --------------------------------------------------------- health/context
 
-    def _book_observation(self, market_id: str, token_id: str) -> BookObservation:
+    def _book_observation(
+        self, market_id: str, token_id: str, *, exclude_intent: str | None = None,
+    ) -> BookObservation:
         book = self._books.get(token_id)
-        snapshot = self._current_snapshot(book) if book is not None else None
+        snapshot = self._visible_snapshot(book, exclude_intent) if book is not None else None
         return BookObservation(
             market_id=market_id,
             token_id=token_id,
@@ -854,13 +959,30 @@ class RecordService:
             synchronized=snapshot is not None and token_id in self._synced_tokens,
         )
 
-    @staticmethod
-    def _current_snapshot(book: _TokenBook | None) -> BookSnapshot | None:
+    def _visible_snapshot(self, book: _TokenBook | None, exclude_intent: str | None = None) -> BookSnapshot | None:
+        """The book minus depth this session already took or reserved (see the stacking policy)."""
         if book is None or book.state.token_id is None or book.state.sequence is None:
             return None
+        token_id = book.state.token_id
+        reserved: dict[tuple[str, Decimal], Decimal] = {}
+        for intent_id, levels in self._reservations.items():
+            if intent_id == exclude_intent:
+                continue
+            for level_token, side, price, quantity in levels:
+                if level_token == token_id:
+                    reserved[(side, price)] = reserved.get((side, price), ZERO) + quantity
+
+        def remaining(side: str, levels: dict[Decimal, Decimal]) -> dict[Decimal, Decimal]:
+            visible: dict[Decimal, Decimal] = {}
+            for price, size in levels.items():
+                left = size - self._consumed.get((token_id, side, price), ZERO) - reserved.get((side, price), ZERO)
+                if left > 0:
+                    visible[price] = left
+            return visible
+
         return BookSnapshot(
-            token_id=book.state.token_id, sequence=book.state.sequence,
-            bids=dict(book.state.bids), asks=dict(book.state.asks),
+            token_id=token_id, sequence=book.state.sequence,
+            bids=remaining("bid", book.state.bids), asks=remaining("ask", book.state.asks),
         )
 
     def _portfolio_snapshot(self, now: datetime) -> PortfolioSnapshot:
@@ -889,6 +1011,7 @@ class RecordService:
             naked = position.quantity - hedged if position.quantity > hedged else ZERO
             mark = self._mark_position(position, now)
             equity_quote += hedged * position.cost_basis + naked * mark
+        pending_cash = self._add_pending_exposure(exposure_by_market, quantity_by_market)
         rate = state.eur_per_quote
         market_exposure_eur = {market_id: value * rate for market_id, value in exposure_by_market.items()}
         total_exposure_eur = sum(market_exposure_eur.values(), ZERO)
@@ -911,8 +1034,43 @@ class RecordService:
             peak_equity_eur=self._peak_equity_eur,
             equity_eur=equity_eur,
             eur_per_quote=rate,
-            available_cash_eur=state.cash * rate if rate is not None else None,
+            available_cash_eur=(state.cash - pending_cash) * rate if rate is not None else None,
         )
+
+    def _add_pending_exposure(
+        self, exposure_by_market: dict[str, Decimal], quantity_by_market: dict[str, dict[str, Decimal]],
+    ) -> Decimal:
+        """Count approved-but-unexecuted buys as worst-case exposure; returns their cash need.
+
+        Pending complete-set legs are netted like held ones: the quantity a
+        pending leg adds to the hedged set is not charged as naked exposure.
+        """
+        pending_cash = ZERO
+        notional: dict[str, dict[str, Decimal]] = {}
+        quantity: dict[str, dict[str, Decimal]] = {}
+        for item in self._pending:
+            intent = item.intent
+            if intent.side != "buy":
+                continue
+            value = intent.quantity * intent.limit_price
+            pending_cash += value
+            notional.setdefault(intent.market_id, {}).setdefault(intent.token_id, ZERO)
+            notional[intent.market_id][intent.token_id] += value
+            quantity.setdefault(intent.market_id, {}).setdefault(intent.token_id, ZERO)
+            quantity[intent.market_id][intent.token_id] += intent.quantity
+        for market_id, per_token in notional.items():
+            exposure = sum(per_token.values(), ZERO)
+            market = self._markets.get(market_id)
+            if market is not None and market.token_ids:
+                held = quantity_by_market.get(market_id, {})
+                pending = quantity[market_id]
+                combined = min(held.get(t, ZERO) + pending.get(t, ZERO) for t in market.token_ids)
+                already = min(held.get(t, ZERO) for t in market.token_ids)
+                extra = combined - already
+                if extra > 0:
+                    exposure -= sum((extra * per_token[t] / pending[t] for t in per_token), ZERO)
+            exposure_by_market[market_id] = exposure_by_market.get(market_id, ZERO) + max(exposure, ZERO)
+        return pending_cash
 
     def _hedged_quantity(self, market_id: str, quantity_by_market: dict[str, dict[str, Decimal]]) -> Decimal:
         market = self._markets.get(market_id)

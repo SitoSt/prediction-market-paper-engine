@@ -281,23 +281,37 @@ class PaperExecutor:
                 return None, ExecutionReason.STALE_BOOK
         return snapshot, None
 
-    def _walk(
-        self, intent: OrderIntent, snapshot: BookSnapshot, execution_at: datetime, schedule: FeeSchedule,
-    ) -> dict:
+    @staticmethod
+    def plan_levels(intent: OrderIntent, snapshot: BookSnapshot) -> list[tuple[Decimal, Decimal]]:
+        """The (price, quantity) levels an intent would consume from ``snapshot``, best first.
+
+        Pure depth walk under the intent's price cap and quantity; used both by
+        the executor and by the service to reserve depth for deferred intents.
+        """
         if intent.side == "buy":
             eligible = [(price, size) for price, size in sorted(snapshot.asks.items())
                         if price <= intent.limit_price]
         else:
             eligible = [(price, size) for price, size in sorted(snapshot.bids.items(), reverse=True)
                         if price >= intent.limit_price]
-        taken: list[tuple[Decimal, Decimal, Decimal]] = []
+        levels: list[tuple[Decimal, Decimal]] = []
         filled = ZERO
         for price, size in eligible:
             if filled >= intent.quantity:
                 break
             quantity = size if filled + size <= intent.quantity else intent.quantity - filled
-            taken.append((price, quantity, taker_fee(quantity, price, schedule)))
+            levels.append((price, quantity))
             filled += quantity
+        return levels
+
+    def _walk(
+        self, intent: OrderIntent, snapshot: BookSnapshot, execution_at: datetime, schedule: FeeSchedule,
+    ) -> dict:
+        taken: list[tuple[Decimal, Decimal, Decimal]] = [
+            (price, quantity, taker_fee(quantity, price, schedule))
+            for price, quantity in self.plan_levels(intent, snapshot)
+        ]
+        filled = sum((quantity for _, quantity, _ in taken), ZERO)
         cost = sum((price * quantity for price, quantity, _ in taken), ZERO)
         fees = sum((fee for _, _, fee in taken), ZERO)
         return {

@@ -228,8 +228,8 @@ def build_report(database: Database, run_id: str) -> RunReport:
         caveats.append("empty run: no events fall inside the run window")
 
     assumptions = [
-        "paper fills walk the visible book but never consume it; repeated opportunities on one crossing book are not de-duplicated",
-        "latency only ages the book used for execution; later book movement during the latency is not simulated",
+        "paper fills do not move the real book; the session instead remembers the quantity it took per (token, side, price) level and offers only the remaining depth until a new snapshot or a size-increasing delta replenishes the level",
+        "with latency > 0 an approved intent executes against the book as of decision_at + latency (the book just before the first event received at or after that instant); intents still pending when the session ends never execute (gated as session_ended_before_execution)",
         "fees come from each market's stored schedule; unknown fees reject the entry",
         "open positions are marked at the best bid (liquidation value); payouts are realized only on a market_resolved event",
         f"EUR conversion: {metrics.get('eur_conversion', 'not recorded')}",
