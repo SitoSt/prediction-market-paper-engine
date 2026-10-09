@@ -223,6 +223,7 @@ class RecordService:
         self._db: Database | None = None
         self._markets: dict[str, Market] = {}
         self._token_market: dict[str, str] = {}
+        self._retired_market_ids: set[str] = set()
         self._books: dict[str, _TokenBook] = {}
         self._synced_tokens: set[str] = set()
         self._market_connected = False
@@ -419,13 +420,14 @@ class RecordService:
     # ------------------------------------------------------------------ feeds
 
     async def _run_market_feed(self) -> None:
-        discovery = MarketDiscovery(self._discovery_transport)
-        markets = [market async for market in discovery.list_active_assets(self.config.assets)]
+        interval = self.config.feed.discovery_interval_seconds
+        markets = await self._discover_with_retry()
+        while not markets:
+            self._log(logging.WARNING, "discovery_empty", reason="no target markets found; polling again", retry_in=interval)
+            await asyncio.sleep(interval)
+            markets = await self._discover_with_retry()
         for market in markets:
-            self._markets[market.market_id] = market
-            for token_id in market.token_ids:
-                self._token_market[token_id] = market.market_id
-            self.markets.upsert(market)
+            self._register_market(market)
         self._log(logging.INFO, "discovery_complete", markets=len(markets))
         feed = MarketFeed(
             self._market_ws_transport,
@@ -433,15 +435,99 @@ class RecordService:
             reconnect_max_seconds=self.config.feed.reconnect_max_seconds,
             heartbeat_seconds=10,
         )
+        rediscovery = asyncio.create_task(self._rediscovery_loop(feed), name="rediscovery")
         try:
             async for event in feed.subscribe(markets):
                 self._process_market_event(event)
         finally:
+            # The child must be reaped before the supervisor closes the database.
+            rediscovery.cancel()
+            await asyncio.gather(rediscovery, return_exceptions=True)
             # The feed only emits an explicit ``disconnected`` event on a
             # reconnectable transport error; a normal end of stream (or any
             # failure) is still a disconnect for health reporting.
             self._market_connected = False
             self._synced_tokens.clear()
+
+    async def _discover_with_retry(self) -> list[Market]:
+        """One complete discovery pass; any failure backs off and retries until it works.
+
+        Only cancellation (a stop request reaped by the supervisor) leaves this loop.
+        """
+        delay = self.config.feed.reconnect_initial_seconds
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                discovery = MarketDiscovery(self._discovery_transport)
+                return [market async for market in discovery.list_active_assets(self.config.assets)]
+            except Exception as exc:  # noqa: BLE001 - httpx errors, 429/5xx, timeouts, malformed JSON
+                self._log(
+                    logging.WARNING, "discovery_failed", attempt=attempt,
+                    error=type(exc).__name__, detail=str(exc), retry_in=delay,
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, self.config.feed.reconnect_max_seconds)
+
+    def _register_market(self, market: Market) -> None:
+        # Upserted with its status at discovery: replay rebuilds markets from this table.
+        self._markets[market.market_id] = market
+        for token_id in market.token_ids:
+            self._token_market[token_id] = market.market_id
+        self.markets.upsert(market)
+
+    def _forget_market(self, market: Market) -> None:
+        self._markets.pop(market.market_id, None)
+        for token_id in market.token_ids:
+            self._token_market.pop(token_id, None)
+            self._books.pop(token_id, None)
+            self._synced_tokens.discard(token_id)
+        live = self._live_pairs.pop(market.market_id, None)
+        if live is not None:
+            self._filled_pair_legs.pop(live[0], None)
+
+    async def _rediscovery_loop(self, feed: MarketFeed) -> None:
+        interval = self.config.feed.discovery_interval_seconds
+        while True:
+            await asyncio.sleep(interval)
+            await self._apply_discovery(feed, await self._discover_with_retry())
+
+    async def _apply_discovery(self, feed: MarketFeed, discovered: list[Market]) -> None:
+        """Add new markets, subscribe them, and forget finished ones.
+
+        An empty pass is treated as suspect (outage or malformed page) and
+        changes nothing, so a flaky response cannot unsubscribe every market.
+        """
+        if not discovered:
+            self._log(logging.WARNING, "discovery_empty", reason="no target markets found; keeping current markets", known=len(self._markets))
+            return
+        current_ids = {market.market_id for market in discovered}
+        # A retired market only needs remembering while the provider still lists it.
+        self._retired_market_ids &= current_ids
+        added = [
+            market for market in discovered
+            if market.market_id not in self._markets and market.market_id not in self._retired_market_ids
+        ]
+        held = {position.market_id for position in self.ledger.open_positions(self.run_id) if position.quantity != ZERO}
+        dropped = [
+            market for market in list(self._markets.values())
+            if market.market_id not in held and (market.market_id not in current_ids or market.status != "open")
+        ]
+        for market in added:
+            self._register_market(market)
+        for market in dropped:
+            self._forget_market(market)
+            if market.market_id in current_ids:
+                self._retired_market_ids.add(market.market_id)
+        if added or dropped:
+            await feed.update_assets(
+                add=[token for market in added for token in market.token_ids],
+                remove=[token for market in dropped for token in market.token_ids],
+            )
+            self._log(
+                logging.INFO, "discovery_refreshed", added=len(added), dropped=len(dropped), tracked=len(self._markets),
+                added_ids=",".join(market.market_id for market in added) or None,
+            )
 
     async def _run_reference_feed(self) -> None:
         if self._reference_ws_transport is None:

@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 from datetime import UTC, datetime
@@ -511,3 +512,61 @@ async def test_discovery_survives_a_page_that_is_not_an_object():
 
     assert markets == []
     assert len(http.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_update_assets_sends_dynamic_subscribe_and_unsubscribe_on_the_live_connection():
+    connection = ScriptedConnection([])
+    connection.recv = lambda: asyncio.sleep(3600)
+    sent = []
+
+    async def send(message):
+        sent.append(json.loads(message))
+
+    connection.send = send
+    feed = MarketFeed(ScriptedWebSocket([connection]), reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001)
+    first = [market_stub("m1", "a", "b")]
+    stream = feed.subscribe(first)
+    assert (await anext(stream)).raw_payload == {"state": "connected"}
+    task = asyncio.create_task(anext(stream))
+    await asyncio.sleep(0.01)
+
+    await feed.update_assets(add=["c", "d", "c"], remove=["a", "zzz"])
+
+    assert sent[1] == {"assets_ids": ["c", "d"], "operation": "subscribe", "custom_feature_enabled": True}
+    assert sent[2] == {"assets_ids": ["a"], "operation": "unsubscribe", "custom_feature_enabled": True}
+    assert feed._asset_ids == ["b", "c", "d"]
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_reconnect_resubscribes_the_current_asset_set():
+    live = ScriptedConnection([], error=ConnectionError("drop"))
+    live.recv = _recv_after(0.05, ConnectionError("drop"))
+    second = ScriptedConnection([])
+    feed = MarketFeed(ScriptedWebSocket([live, second]), reconnect_initial_seconds=0.001, reconnect_max_seconds=0.001)
+    events = []
+
+    async def consume():
+        async for event in feed.subscribe([market_stub("m1", "a", "b")]):
+            events.append(event)
+
+    task = asyncio.create_task(consume())
+    await asyncio.sleep(0.01)
+    await feed.update_assets(add=["c"], remove=["a"])
+    await asyncio.wait_for(task, 2)
+
+    assert json.loads(second.sent[0])["assets_ids"] == ["b", "c"]
+
+
+def _recv_after(delay, error):
+    async def recv():
+        await asyncio.sleep(delay)
+        raise error
+    return recv
+
+
+def market_stub(market_id, yes, no):
+    return Market(market_id=market_id, token_ids=[yes, no], outcomes=["Up", "Down"], title="t", rules="r", resolution_source="s", status="open", tick_size="0.01", minimum_size="1")

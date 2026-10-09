@@ -10,6 +10,9 @@ data_dir = "data"
 timeout_seconds = 10
 reconnect_initial_seconds = 1
 reconnect_max_seconds = 30
+# Re-discover markets this often (5-minute markets rotate); discovery errors back off
+# with the reconnect settings above.
+discovery_interval_seconds = 60
 
 [reference_feed]
 timeout_seconds = 10

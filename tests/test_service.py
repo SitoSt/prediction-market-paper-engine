@@ -9,6 +9,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+import httpx
 import pytest
 from pydantic import SecretStr
 
@@ -1231,3 +1232,272 @@ async def test_resumed_complete_set_does_not_double_buy(tmp_path):
     after = rows(db, "SELECT fill_id FROM fills ORDER BY fill_id")
     assert after == before, "replaying the same crossing book after a resume must not buy the pair twice"
     db.close()
+
+
+# ------------------------------------------------- discovery resilience / rotation
+
+MARKET_2 = {
+    **MARKET, "id": "btc-5m-2", "clobTokenIds": "[\"yes-2\", \"no-2\"]",
+}
+
+
+class ScriptedHttp:
+    """Each call consumes one step (an Exception is raised); the last step repeats."""
+
+    def __init__(self, steps):
+        self.steps = list(steps)
+        self.calls = 0
+
+    async def get_json(self, path, params):
+        self.calls += 1
+        step = self.steps.pop(0) if len(self.steps) > 1 else self.steps[0]
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+class LiveConnection:
+    """A connection fed from a queue so tests can inject messages mid-run."""
+
+    def __init__(self):
+        self.queue = asyncio.Queue()
+        self.sent = []
+
+    async def send(self, message):
+        self.sent.append(json.loads(message))
+
+    async def recv(self):
+        return await self.queue.get()
+
+    async def close(self):
+        pass
+
+
+def page(*markets):
+    return {"markets": list(markets), "next_cursor": None}
+
+
+def rotation_config(tmp_path, interval=0.01):
+    return AppConfig(
+        assets=["BTC"], data_dir=tmp_path,
+        feed=FeedSettings(
+            reconnect_initial_seconds=0.001, reconnect_max_seconds=0.004, timeout_seconds=1,
+            discovery_interval_seconds=interval,
+        ),
+        latency_ms=500, max_book_age_seconds=5,
+    )
+
+
+async def until(predicate, timeout=3.0):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not predicate():
+        assert asyncio.get_running_loop().time() < deadline, "condition not reached"
+        await asyncio.sleep(0.002)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.ConnectError("boom"),
+        httpx.ReadTimeout("slow"),
+        httpx.HTTPStatusError("503", request=httpx.Request("GET", "http://x"), response=httpx.Response(503)),
+        httpx.HTTPStatusError("429", request=httpx.Request("GET", "http://x"), response=httpx.Response(429)),
+        ValueError("malformed json"),
+    ],
+    ids=["connect", "timeout", "http-503", "http-429", "malformed"],
+)
+async def test_discovery_failure_retries_with_backoff_and_run_survives(tmp_path, caplog, failure):
+    caplog.set_level(logging.INFO, logger="prediction_engine")
+    http = ScriptedHttp([failure, failure, page(MARKET)])
+    service = build_service(
+        tmp_path, discovery_transport=http, connections=[ScriptedConnection(crossing_messages())],
+        config=rotation_config(tmp_path, interval=3600),
+    )
+
+    run_id = await run_service(service)
+
+    db = open_db(tmp_path)
+    run = db.connection.execute("SELECT status FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    assert run["status"] == "stopped"
+    assert http.calls == 3
+    failures = [r.getMessage() for r in caplog.records if "event=discovery_failed" in r.getMessage()]
+    assert len(failures) == 2
+    assert "attempt=1" in failures[0] and "attempt=2" in failures[1]
+    assert f"error={type(failure).__name__}" in failures[0]
+    assert "retry_in=0.001" in failures[0] and "retry_in=0.002" in failures[1]
+    assert [m["market_id"] for m in rows(db, "SELECT market_id FROM markets")] == ["btc-5m-1"]
+
+
+@pytest.mark.asyncio
+async def test_discovery_backoff_is_capped_at_reconnect_max(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="prediction_engine")
+    http = ScriptedHttp([httpx.ConnectError("x")] * 5 + [page(MARKET)])
+    service = build_service(
+        tmp_path, discovery_transport=http, connections=[ScriptedConnection([])],
+        config=rotation_config(tmp_path, interval=3600),
+    )
+
+    await run_service(service)
+
+    delays = [r.getMessage().split("retry_in=")[1].split()[0] for r in caplog.records if "event=discovery_failed" in r.getMessage()]
+    assert delays == ["0.001", "0.002", "0.004", "0.004", "0.004"]
+
+
+@pytest.mark.asyncio
+async def test_stop_request_ends_a_discovery_that_never_succeeds(tmp_path):
+    http = ScriptedHttp([httpx.ConnectError("down")])
+    service = build_service(tmp_path, discovery_transport=http, config=rotation_config(tmp_path))
+    stop = asyncio.Event()
+    task = asyncio.create_task(run_service(service, stop_event=stop))
+    await until(lambda: http.calls >= 3)
+
+    stop.set()
+    run_id = await asyncio.wait_for(task, 2)
+
+    assert service.is_closed
+    db = open_db(tmp_path)
+    run = db.connection.execute("SELECT status, stop_reason FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    assert (run["status"], run["stop_reason"]) == ("stopped", "stop_requested")
+    calls = http.calls
+    await asyncio.sleep(0.02)
+    assert http.calls == calls  # no leaked retry task
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_discovery_backoff_is_clean(tmp_path):
+    http = ScriptedHttp([httpx.ConnectError("down")])
+    service = build_service(tmp_path, discovery_transport=http, config=rotation_config(tmp_path))
+    task = asyncio.create_task(run_service(service))
+    await until(lambda: http.calls >= 2)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert service.is_closed
+    calls = http.calls
+    await asyncio.sleep(0.02)
+    assert http.calls == calls
+    assert [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and t.get_name() in {"market-feed", "rediscovery"}] == []
+    db = open_db(tmp_path)
+    assert db.connection.execute("SELECT status FROM runs").fetchone()["status"] == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_zero_markets_logs_warning_and_keeps_polling_until_found(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="prediction_engine")
+    http = ScriptedHttp([page(), page(), page(MARKET)])
+    service = build_service(
+        tmp_path, discovery_transport=http, connections=[ScriptedConnection(crossing_messages())],
+        config=rotation_config(tmp_path),
+    )
+
+    await run_service(service)
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "event=discovery_empty" in r.getMessage()]
+    assert len(warnings) == 2
+    assert http.calls == 3
+    assert [m["market_id"] for m in rows(open_db(tmp_path), "SELECT market_id FROM markets")] == ["btc-5m-1"]
+
+
+@pytest.mark.asyncio
+async def test_rediscovery_adds_new_market_subscribes_tokens_and_persists_it(tmp_path):
+    http = ScriptedHttp([page(MARKET), page(MARKET, MARKET_2)])
+    connection = LiveConnection()
+    service = build_service(
+        tmp_path, discovery_transport=http, connections=[connection], config=rotation_config(tmp_path),
+    )
+    stop = asyncio.Event()
+    task = asyncio.create_task(run_service(service, stop_event=stop))
+    await until(lambda: any(m.get("operation") == "subscribe" for m in connection.sent))
+
+    assert connection.sent[0]["type"] == "market"
+    assert connection.sent[0]["assets_ids"] == ["yes-token", "no-token"]
+    subscribe = next(m for m in connection.sent if m.get("operation") == "subscribe")
+    assert subscribe["assets_ids"] == ["yes-2", "no-2"]
+    await connection.queue.put(book_message("yes-2"))
+    db = open_db(tmp_path)
+    await until(lambda: rows(db, "SELECT 1 FROM book_snapshots WHERE market_id = 'btc-5m-2'"))
+    stop.set()
+    await asyncio.wait_for(task, 2)
+
+    stored = {m["market_id"]: m["status"] for m in rows(open_db(tmp_path), "SELECT market_id, status FROM markets")}
+    assert stored == {"btc-5m-1": "open", "btc-5m-2": "open"}
+
+
+@pytest.mark.asyncio
+async def test_rediscovery_drops_finished_markets_and_unsubscribes(tmp_path):
+    http = ScriptedHttp([page(MARKET), page(MARKET_2)])
+    connection = LiveConnection()
+    service = build_service(
+        tmp_path, discovery_transport=http, connections=[connection], config=rotation_config(tmp_path),
+    )
+    stop = asyncio.Event()
+    task = asyncio.create_task(run_service(service, stop_event=stop))
+    await until(lambda: any(m.get("operation") == "unsubscribe" for m in connection.sent))
+
+    unsubscribe = next(m for m in connection.sent if m.get("operation") == "unsubscribe")
+    assert unsubscribe["assets_ids"] == ["yes-token", "no-token"]
+    assert set(service._markets) == {"btc-5m-2"}
+    assert set(service._token_market) == {"yes-2", "no-2"}
+    stop.set()
+    await asyncio.wait_for(task, 2)
+
+
+@pytest.mark.asyncio
+async def test_markets_with_open_positions_are_kept_until_resolved(tmp_path):
+    http = ScriptedHttp([page(MARKET), page(MARKET_2)])
+    connection = LiveConnection()
+    service = build_service(
+        tmp_path, discovery_transport=http, connections=[connection], config=rotation_config(tmp_path, interval=0.01),
+        strategies=[AlwaysEmitStrategy()],
+    )
+    stop = asyncio.Event()
+    for message in crossing_messages():
+        connection.queue.put_nowait(message)
+    task = asyncio.create_task(run_service(service, stop_event=stop))
+    db = open_db(tmp_path)
+    await until(lambda: rows(db, "SELECT 1 FROM positions WHERE quantity != '0'"))
+    await until(lambda: http.calls >= 3)
+
+    assert "btc-5m-1" in service._markets
+    assert not any(m.get("operation") == "unsubscribe" and "yes-token" in m["assets_ids"] for m in connection.sent)
+    stop.set()
+    await asyncio.wait_for(task, 2)
+
+
+@pytest.mark.asyncio
+async def test_empty_rediscovery_pass_keeps_tracked_markets(tmp_path, caplog):
+    caplog.set_level(logging.WARNING, logger="prediction_engine")
+    http = ScriptedHttp([page(MARKET), page()])
+    connection = LiveConnection()
+    service = build_service(
+        tmp_path, discovery_transport=http, connections=[connection], config=rotation_config(tmp_path),
+    )
+    stop = asyncio.Event()
+    task = asyncio.create_task(run_service(service, stop_event=stop))
+    await until(lambda: http.calls >= 3)
+
+    assert set(service._markets) == {"btc-5m-1"}
+    assert [m for m in connection.sent if "operation" in m] == []
+    assert any("event=discovery_empty" in r.getMessage() for r in caplog.records)
+    stop.set()
+    await asyncio.wait_for(task, 2)
+
+
+@pytest.mark.asyncio
+async def test_rediscovery_survives_transient_failure_after_start(tmp_path):
+    http = ScriptedHttp([page(MARKET), httpx.ConnectError("blip"), page(MARKET, MARKET_2)])
+    connection = LiveConnection()
+    service = build_service(
+        tmp_path, discovery_transport=http, connections=[connection], config=rotation_config(tmp_path),
+    )
+    stop = asyncio.Event()
+    task = asyncio.create_task(run_service(service, stop_event=stop))
+    await until(lambda: any(m.get("operation") == "subscribe" for m in connection.sent))
+    stop.set()
+    run_id = await asyncio.wait_for(task, 2)
+
+    run = open_db(tmp_path).connection.execute("SELECT status FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    assert run["status"] == "stopped"
