@@ -26,9 +26,16 @@ class ReferenceFeedSettings(FeedSettings):
 
 class StrategySettings(StrictModel):
     complete_set_enabled: bool = True
+    # Momentum benchmark keys: experimental placeholders for a strategy that is
+    # NOT proven. Threshold calibration must use intervals separate from the
+    # held-out evaluation interval in the replay/report workflow (Tasks 11–12).
     momentum_enabled: bool = True
     momentum_window_seconds: int = Field(default=60, gt=0, le=86400)
     momentum_threshold_bps: float = Field(default=25, ge=0, le=10000)
+    momentum_delay_ms: int = Field(default=0, ge=0)
+    momentum_max_price_age_ms: int = Field(default=5000, gt=0)
+    momentum_max_entry_price: float = Field(default=0.99, gt=0, le=1.0)
+    momentum_intent_ttl_seconds: int = Field(default=30, gt=0)
     minimum_net_edge: float = Field(default=0.02, ge=0)
     complete_set_max_size: float = Field(default=5, gt=0)
     complete_set_size_step: float = Field(default=1, gt=0)
@@ -110,7 +117,7 @@ def load_config(path: Path | None) -> AppConfig:
         "storage": {"data_dir"},
         "feed": {"timeout_seconds", "reconnect_initial_seconds", "reconnect_max_seconds", "api_key"},
         "reference_feed": {"timeout_seconds", "reconnect_initial_seconds", "reconnect_max_seconds", "api_key", "api_secret", "api_passphrase"},
-        "strategy": {"complete_set_enabled", "momentum_enabled", "momentum_window_seconds", "momentum_threshold_bps", "minimum_net_edge", "complete_set_max_size", "complete_set_size_step", "complete_set_execution_reserve", "complete_set_risk_reserve", "complete_set_max_book_age_seconds", "complete_set_intent_ttl_seconds"},
+        "strategy": {"complete_set_enabled", "momentum_enabled", "momentum_window_seconds", "momentum_threshold_bps", "momentum_delay_ms", "momentum_max_price_age_ms", "momentum_max_entry_price", "momentum_intent_ttl_seconds", "minimum_net_edge", "complete_set_max_size", "complete_set_size_step", "complete_set_execution_reserve", "complete_set_risk_reserve", "complete_set_max_book_age_seconds", "complete_set_intent_ttl_seconds"},
         "paper": {"paper_bankrolls_eur"},
         "risk": {"max_order_eur", "max_market_exposure_eur", "max_aggregate_exposure_eur", "max_daily_loss_eur", "max_drawdown_eur", "max_data_age_seconds", "minimum_net_edge", "max_spread", "max_slippage", "min_book_depth"},
     }

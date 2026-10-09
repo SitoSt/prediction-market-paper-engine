@@ -19,7 +19,13 @@ from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field, model_validator
 
-from prediction_engine.domain import Market, MarketEvent, OrderIntent, StrategyRun
+from prediction_engine.domain import (
+    Market,
+    MarketEvent,
+    OrderIntent,
+    ReferencePrice,
+    StrategyRun,
+)
 from prediction_engine.domain.common import DomainModel
 from prediction_engine.risk import BookObservation
 
@@ -31,12 +37,17 @@ class StrategyContext(DomainModel):
     whose ``token_id`` and ``market_id`` agree with their key and market;
     freshness and synchronization gates are enforced by the consuming
     strategy, not by this container.
+
+    ``reference`` is optional so existing call sites remain valid (and
+    momentum can read normalized reference-price history without using
+    future data).
     """
 
     run_id: str = Field(min_length=1)
     now: datetime
     market: Market
     books: dict[str, BookObservation]
+    reference: list[ReferencePrice] | None = None
 
     @model_validator(mode="after")
     def books_cover_market_tokens(self):

@@ -11,11 +11,15 @@ from prediction_engine.domain import (
     FeeSchedule,
     Market,
     MarketEvent,
+    ReferencePrice,
     StrategyRun,
 )
 from prediction_engine.risk import BookObservation
 from prediction_engine.strategies import (
+    MOMENTUM_STRATEGY_VERSION,
     CompleteSetStrategy,
+    MomentumConfig,
+    MomentumStrategy,
     Strategy,
     StrategyContext,
     new_strategy_run,
@@ -549,3 +553,357 @@ def test_zero_rate_fee_schedule_records_zero_fees(now):
     assert opportunity.costs["fees"] == Decimal(0)
     assert opportunity.costs["fees_yes"] == Decimal(0)
     assert opportunity.costs["fees_no"] == Decimal(0)
+
+
+# --- momentum benchmark strategy (experimental; never called arbitrage) ---
+
+
+def make_updown_market(**overrides):
+    fields = {
+        "market_id": "updown-market-1", "token_ids": ["up-token", "down-token"], "outcomes": ["Up", "Down"],
+        "title": "BTC up or down", "rules": "Resolves Up when the close is above the open",
+        "resolution_source": "Chainlink BTC/USD", "tick_size": "0.01", "minimum_size": "1",
+        "fee_schedule": FeeSchedule(
+            rate="0", formula="shares * rate * p * (1-p)", metadata={"version": "provider:0"},
+        ),
+        "status": "open", "asset": "BTC",
+    }
+    fields.update(overrides)
+    return Market(**fields)
+
+
+def make_updown_books(now, *, up_ask="0.40", down_ask="0.60", **overrides):
+    books = {
+        "up-token": make_observation(now, "up-token", {up_ask: "100"}, market_id="updown-market-1"),
+        "down-token": make_observation(now, "down-token", {down_ask: "100"}, market_id="updown-market-1"),
+    }
+    books.update(overrides)
+    return books
+
+
+def make_reference(price, timestamp, *, symbol="BTC", value_kind="spot"):
+    return ReferencePrice(
+        symbol=symbol, provider="test-provider", source="test", value_kind=value_kind,
+        price=price, provider_timestamp=timestamp, received_timestamp=timestamp,
+    )
+
+
+def momentum_history(now, *, start_price="100", end_price="100.25", window_seconds=60, end_age_seconds=1):
+    return [
+        make_reference(start_price, now - timedelta(seconds=window_seconds)),
+        make_reference(end_price, now - timedelta(seconds=end_age_seconds)),
+    ]
+
+
+def make_momentum_settings(**overrides):
+    fields = {
+        "complete_set_enabled": False, "momentum_enabled": True,
+        "momentum_window_seconds": 60, "momentum_threshold_bps": 25,
+        "momentum_delay_ms": 0, "momentum_max_price_age_ms": 5000,
+        "momentum_max_entry_price": 0.99, "momentum_intent_ttl_seconds": 30,
+    }
+    fields.update(overrides)
+    return StrategySettings(**fields)
+
+
+def momentum_strategy(**setting_overrides):
+    return MomentumStrategy(settings=make_momentum_settings(**setting_overrides))
+
+
+def momentum_context(now, **overrides):
+    overrides.setdefault("market", make_updown_market())
+    overrides.setdefault("books", make_updown_books(now))
+    overrides.setdefault("reference", momentum_history(now))
+    return make_context(now, **overrides)
+
+
+def test_momentum_config_matches_the_plan_interface_and_rejects_invalid_values():
+    config = MomentumConfig(window_seconds=60, threshold_bps=25)
+    assert config.delay_ms == 0
+    assert config.max_price_age_ms == 5000
+    assert config.max_entry_price == 0.99
+    with pytest.raises(ValidationError):
+        MomentumConfig(threshold_bps=25)
+    with pytest.raises(ValidationError):
+        MomentumConfig(window_seconds=0, threshold_bps=25)
+    with pytest.raises(ValidationError):
+        MomentumConfig(window_seconds=60, threshold_bps=25, unexpected=1)
+
+
+def test_momentum_strategy_satisfies_the_strategy_protocol():
+    strategy = momentum_strategy()
+    assert isinstance(strategy, Strategy)
+    assert strategy.name == "momentum"
+    assert strategy.version == MOMENTUM_STRATEGY_VERSION
+
+
+def test_momentum_config_identity_is_deterministic_and_threshold_sensitive():
+    first = momentum_strategy()
+    second = momentum_strategy()
+    assert first.config_identity == second.config_identity
+    assert len(first.config_identity) == 64
+    assert first.config_identity != momentum_strategy(momentum_threshold_bps=26).config_identity
+
+
+def test_context_accepts_optional_reference_history(now):
+    assert make_context(now).reference is None
+    history = momentum_history(now)
+    assert make_context(now, reference=history).reference == history
+
+
+def test_up_move_exactly_at_the_threshold_emits_a_buy_up_intent(now):
+    opportunities, intents = detect(momentum_strategy(), momentum_context(now))
+    (opportunity,) = opportunities
+    (intent,) = intents
+    assert intent.token_id == "up-token"
+    assert intent.outcome == "Up"
+    assert intent.side == "buy"
+    assert intent.market_id == "updown-market-1"
+    assert intent.quantity == Decimal(1)
+    assert intent.limit_price == Decimal("0.40")
+    assert intent.decision_at == now
+    assert intent.expires_at == now + timedelta(seconds=30)
+    assert intent.intent_id == f"{opportunity.opportunity_id}:up-token"
+    assert opportunity.size == Decimal(1)
+    assert opportunity.gross_edge == Decimal(0)
+    assert opportunity.net_edge == Decimal(0)
+    assert opportunity.observed_at == now
+    assert opportunity.causal_event_id == "event-1"
+    assert opportunity.strategy == "momentum"
+
+
+def test_up_move_just_below_the_threshold_emits_nothing(now):
+    context = momentum_context(now, reference=momentum_history(now, end_price="100.2499"))
+    assert detect(momentum_strategy(), context) == ([], [])
+
+
+def test_down_move_exactly_at_the_threshold_emits_a_buy_down_intent(now):
+    context = momentum_context(now, reference=momentum_history(now, end_price="99.75"))
+    (opportunity,) = detect(momentum_strategy(), context)[0]
+    (intent,) = detect(momentum_strategy(), context)[1]
+    assert intent.token_id == "down-token"
+    assert intent.outcome == "Down"
+    assert intent.limit_price == Decimal("0.60")
+    assert opportunity.signal["direction"] == "down"
+
+
+def test_down_move_just_below_the_threshold_emits_nothing(now):
+    context = momentum_context(now, reference=momentum_history(now, end_price="99.7501"))
+    assert detect(momentum_strategy(), context) == ([], [])
+
+
+def test_insufficient_history_without_a_window_start_price_emits_nothing(now):
+    history = [make_reference("100.25", now - timedelta(seconds=1))]
+    assert detect(momentum_strategy(), momentum_context(now, reference=history)) == ([], [])
+
+
+def test_missing_reference_feed_emits_nothing_without_raising(now):
+    strategy = momentum_strategy()
+    assert detect(strategy, momentum_context(now, reference=None)) == ([], [])
+    assert detect(strategy, momentum_context(now, reference=[])) == ([], [])
+
+
+def test_reference_history_for_another_symbol_emits_nothing(now):
+    history = [
+        make_reference("100", now - timedelta(seconds=60), symbol="ETH"),
+        make_reference("100.25", now - timedelta(seconds=1), symbol="ETH"),
+    ]
+    assert detect(momentum_strategy(), momentum_context(now, reference=history)) == ([], [])
+
+
+def test_twap_only_history_emits_nothing(now):
+    history = [
+        make_reference("100", now - timedelta(seconds=60), value_kind="twap"),
+        make_reference("100.25", now - timedelta(seconds=1), value_kind="twap"),
+    ]
+    assert detect(momentum_strategy(), momentum_context(now, reference=history)) == ([], [])
+
+
+def test_stale_reference_price_emits_nothing(now):
+    history = [
+        make_reference("100", now - timedelta(seconds=60)),
+        make_reference("100.25", now - timedelta(seconds=6)),
+    ]
+    assert detect(momentum_strategy(), momentum_context(now, reference=history)) == ([], [])
+
+
+def test_reference_age_exactly_at_the_limit_is_accepted(now):
+    history = momentum_history(now, end_age_seconds=5)
+    opportunities, intents = detect(momentum_strategy(), momentum_context(now, reference=history))
+    assert len(opportunities) == 1
+    assert len(intents) == 1
+
+
+def test_future_dated_reference_price_is_ignored(now):
+    history = [
+        make_reference("100", now - timedelta(seconds=60)),
+        make_reference("100.1", now - timedelta(seconds=2)),
+        make_reference("100.5", now + timedelta(seconds=5)),
+    ]
+    assert detect(momentum_strategy(), momentum_context(now, reference=history)) == ([], [])
+
+
+def test_stale_book_blocks_the_entry(now):
+    stale = now - timedelta(seconds=10)
+    books = make_updown_books(now, **{
+        "up-token": make_observation(
+            now, "up-token", {"0.40": "100"}, market_id="updown-market-1",
+            provider_timestamp=stale, received_timestamp=stale,
+        ),
+    })
+    assert detect(momentum_strategy(), momentum_context(now, books=books)) == ([], [])
+
+
+def test_unhealthy_book_blocks_the_entry(now):
+    disconnected = make_updown_books(now, **{
+        "up-token": make_observation(now, "up-token", {"0.40": "100"}, market_id="updown-market-1", connected=False),
+    })
+    assert detect(momentum_strategy(), momentum_context(now, books=disconnected)) == ([], [])
+    unsynchronized = make_updown_books(now, **{
+        "down-token": make_observation(now, "down-token", {"0.60": "100"}, market_id="updown-market-1", synchronized=False),
+    })
+    assert detect(momentum_strategy(), momentum_context(now, books=unsynchronized)) == ([], [])
+    future = now + timedelta(seconds=2)
+    future_book = make_updown_books(now, **{
+        "up-token": make_observation(
+            now, "up-token", {"0.40": "100"}, market_id="updown-market-1",
+            provider_timestamp=future, received_timestamp=future,
+        ),
+    })
+    assert detect(momentum_strategy(), momentum_context(now, books=future_book)) == ([], [])
+
+
+def test_delayed_entry_waits_for_the_configured_delay(now):
+    strategy = momentum_strategy(momentum_delay_ms=1000)
+    assert detect(strategy, momentum_context(now)) == ([], [])
+    assert detect(strategy, momentum_context(now + timedelta(milliseconds=500))) == ([], [])
+    opportunities, intents = detect(strategy, momentum_context(now + timedelta(seconds=1)))
+    (opportunity,) = opportunities
+    assert len(intents) == 1
+    assert opportunity.signal["crossing_timestamp"] == now.isoformat()
+
+
+def test_delayed_entry_checks_the_price_cap_at_entry_time(now):
+    strategy = momentum_strategy(momentum_delay_ms=1000, momentum_max_entry_price=0.5)
+    assert detect(strategy, momentum_context(now)) == ([], [])
+    capped = momentum_context(
+        now + timedelta(seconds=1), books=make_updown_books(now + timedelta(seconds=1), up_ask="0.99"),
+    )
+    assert detect(strategy, capped) == ([], [])
+    opportunities, intents = detect(strategy, momentum_context(now + timedelta(seconds=2)))
+    assert len(opportunities) == 1
+    assert len(intents) == 1
+    assert intents[0].limit_price == Decimal("0.40")
+
+
+def test_entry_price_exactly_at_the_cap_is_accepted(now):
+    context = momentum_context(now, books=make_updown_books(now, up_ask="0.50"))
+    opportunities, intents = detect(momentum_strategy(momentum_max_entry_price=0.5), context)
+    assert len(opportunities) == 1
+    assert len(intents) == 1
+    assert intents[0].limit_price == Decimal("0.50")
+
+
+def test_entry_price_above_the_cap_emits_nothing(now):
+    context = momentum_context(now, books=make_updown_books(now, up_ask="0.51"))
+    assert detect(momentum_strategy(momentum_max_entry_price=0.5), context) == ([], [])
+
+
+def test_pending_crossing_is_cancelled_while_the_signal_reverts(now):
+    strategy = momentum_strategy(momentum_delay_ms=1000)
+    assert detect(strategy, momentum_context(now)) == ([], [])
+    reverted = momentum_context(
+        now + timedelta(seconds=2),
+        reference=momentum_history(now + timedelta(seconds=2), end_price="100.1"),
+    )
+    assert detect(strategy, reverted) == ([], [])
+    rearmed_at = now + timedelta(seconds=2, milliseconds=100)
+    assert detect(strategy, momentum_context(rearmed_at)) == ([], [])
+    opportunities, intents = detect(strategy, momentum_context(now + timedelta(seconds=3, milliseconds=100)))
+    (opportunity,) = opportunities
+    assert len(intents) == 1
+    assert opportunity.signal["crossing_timestamp"] == rearmed_at.isoformat()
+
+
+def test_emits_at_most_one_intent_per_crossing(now):
+    strategy = momentum_strategy()
+    assert len(detect(strategy, momentum_context(now))[1]) == 1
+    assert detect(strategy, momentum_context(now + timedelta(seconds=1))) == ([], [])
+
+
+def test_closed_market_emits_nothing(now):
+    context = momentum_context(now, market=make_updown_market(status="closed"))
+    assert detect(momentum_strategy(), context) == ([], [])
+
+
+def test_market_without_an_up_down_outcome_pair_emits_nothing(now):
+    context = momentum_context(now, market=make_market(), books=make_books(now))
+    assert detect(momentum_strategy(), context) == ([], [])
+
+
+def test_market_without_an_asset_emits_nothing(now):
+    context = momentum_context(now, market=make_updown_market(asset=None))
+    assert detect(momentum_strategy(), context) == ([], [])
+
+
+def test_opportunity_carries_signal_inputs_and_strategy_version(now):
+    (opportunity,) = detect(momentum_strategy(), momentum_context(now))[0]
+    assert opportunity.strategy_version == MOMENTUM_STRATEGY_VERSION
+    assert opportunity.signal["reference_kind"] == "spot"
+    assert opportunity.signal["window_seconds"] == "60"
+    assert opportunity.signal["window_start_price"] == "100"
+    assert opportunity.signal["window_end_price"] == "100.25"
+    assert Decimal(opportunity.signal["change_bps"]) == Decimal(25)
+    assert Decimal(opportunity.signal["threshold_bps"]) == Decimal(25)
+    assert opportunity.signal["direction"] == "up"
+    assert opportunity.signal["crossing_timestamp"] == now.isoformat()
+
+
+def test_intent_risk_constraints_require_reference_and_carry_zero_net_edge(now):
+    strategy = momentum_strategy()
+    opportunities, intents = detect(strategy, momentum_context(now))
+    (opportunity,) = opportunities
+    constraints = intents[0].risk_constraints
+    assert constraints["requires_reference"] is True
+    assert constraints["net_edge"] == Decimal(0)
+    assert constraints["strategy"] == "momentum"
+    assert constraints["strategy_version"] == MOMENTUM_STRATEGY_VERSION
+    assert constraints["config_identity"] == strategy.config_identity
+    assert constraints["opportunity_id"] == opportunity.opportunity_id
+
+
+def test_same_inputs_produce_identical_momentum_opportunities_and_intents(now):
+    context = momentum_context(now)
+    first_opportunities, first_intents = detect(momentum_strategy(), context)
+    second_opportunities, second_intents = detect(momentum_strategy(), context)
+    assert first_opportunities == second_opportunities
+    assert first_intents == second_intents
+    assert first_opportunities[0].opportunity_id == second_opportunities[0].opportunity_id
+
+
+def test_momentum_disabled_emits_nothing(now):
+    context = momentum_context(now)
+    assert detect(momentum_strategy(momentum_enabled=False), context) == ([], [])
+
+
+def test_momentum_ignores_non_book_events(now):
+    event = make_event(now, event_type="last_trade")
+    assert detect(momentum_strategy(), momentum_context(now), event) == ([], [])
+
+
+def test_momentum_opportunity_outbox_is_drained_once(now):
+    strategy = momentum_strategy()
+    assert strategy.on_event(make_event(now), momentum_context(now)) != []
+    assert len(strategy.pop_opportunities()) == 1
+    assert strategy.pop_opportunities() == []
+
+
+def test_example_config_loads_the_momentum_entry_keys():
+    path = Path(__file__).parents[1] / "config" / "example.toml"
+    strategy = load_config(path).strategy
+    assert strategy.momentum_window_seconds == 60
+    assert strategy.momentum_threshold_bps == 25
+    assert strategy.momentum_delay_ms == 0
+    assert strategy.momentum_max_price_age_ms == 5000
+    assert strategy.momentum_max_entry_price == 0.99
+    assert strategy.momentum_intent_ttl_seconds == 30
