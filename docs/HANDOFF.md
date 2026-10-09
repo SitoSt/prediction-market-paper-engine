@@ -15,15 +15,27 @@ El objetivo no es prometer rentabilidad con 50–100 €. Las dos carteras inici
 
 Si hay contradicción, aplica primero la petición humana actual, después la especificación y por último el plan.
 
-## Estado del repositorio
+Documento adicional de revisión: [revisión de calidad de Task 10](superpowers/reviews/2026-10-08-task-10-quality-review.md) con los 2 bloqueantes y 7 importantes pendientes, evidencia de sondas y el orden de corrección.
+
+## ESTADO ACTUAL — LEER PRIMERO (8 de octubre de 2026)
+
+- **Rama `main`, sin push.** Último commit de producto: `9d79864 Harden record service contracts and tests`. La rama local está **34 commits por delante de `origin/main`**.
+- **Tasks 1–9: COMPLETAS y aprobadas.** Task 10 (orquestación de grabación) está implementada y aprobada por revisión de spec, pero **la revisión de calidad la dejó NO lista para fusionar**.
+- **Fase RED commiteada, implementación pendiente.** El subagente que debía implementar los arreglos de calidad dejó escritos los tests (fase RED) y luego falló por un error de infraestructura (`Bad Request: {"model":"big-pickle"}`) antes de tocar `src/`. Por eso el árbol tenía 24 tests en rojo con solo los tests modificados. Esa fase RED ya se commiteó en `Add failing regression tests for Task 10 quality fixes (red phase)`.
+- **Estado de la suite ahora mismo: `python3 -m pytest -q` → 452 pasan, 24 fallan** (los 24 rojos son exactamente la fase RED de los arreglos de Task 10). `ruff` → 3 avisos preexistentes (`config.py` I001; `database.py` I001+UP037); no añadir ninguno.
+- **Qué hay que hacer ahora:** ejecutar la fase GREEN de los arreglos de Task 10 (implementar el código que pone en verde los 24 tests), re-correr la suite, commitear en estilo del repo y hacer una re-revisión acotada contra el documento de revisión. El orden recomendado y todos los detalles están en [la revisión de calidad de Task 10](superpowers/reviews/2026-10-08-task-10-quality-review.md).
+- **Aviso de infraestructura:** el despacho de subagentes `general` con prompts largos falló repetidamente con `Bad Request: {"model":"big-pickle"}` (un PING corto sí funcionó). Si vuelve a pasar, partir el trabajo en prompts más cortos o mover el detalle a un fichero y dar al subagente una ruta de fichero.
+
+### Resumen de la revisión de calidad de Task 10 (ver el documento completo)
+
+Bloqueantes: **B1** las excepciones reales de websockets no encajan en el vocabulario de reconexión de los feeds → desconexiones rutinarias matan la sesión (y el feed de referencia queda "disponible" con historia congelada); **B2** `ValueError` no capturado al agotarse el cash paper mata la run (`stop_reason="ValueError"`) y deja el resume bloqueado para siempre. Importantes: **I1** `_supervise` filtra tareas hijas al cancelarse (escrituras a BD cerrada); **I2** `has_fills` vacío porque los intent ids dependen del reloj; **I3** la run reanudada conserva `status`/`ended_at` viejos; **I4** `mark_price` nunca se escribe (circuit breakers ciegos a pérdidas no realizadas) y HANDOFF lo afirmaba falsamente; **I5** intents bloqueados por el pair gate quedan `allowed=1` sin fila de intent ni razón; **I6** `HttpxTransport.aclose` muerto (fuga de pool); **I7** sin tests de fallo/cancelación del supervisor, wiring CLI de `record` ni reloj inyectado. La fase RED commiteada ya fija el comportamiento esperado de todos ellos.
+
+### ESTADO HISTÓRICO — Estado del repositorio al detener la Task 4 (obsoleto, se conserva por trazabilidad)
 
 - Repositorio: `https://github.com/SitoSt/prediction-market-paper-engine.git`
-- Rama activa: `main`.
-- Último commit de producto: `e41ed24 Add Polymarket public market feed`.
-- La rama local está por delante de `origin/main` por 8 commits; **no se ha subido este trabajo posterior al commit inicial**.
-- No había cambios sin confirmar al detener el trabajo. El implementador de la corrección de la tarea 4 fue interrumpido antes de modificar archivos.
-- Prueba completa en el último commit: `python3 -m pytest -q` → 59 tests aprobados.
-- `ruff` sobre todo el repositorio tenía siete avisos anteriores en config/storage/tests; el ruff acotado a cada tarea nueva pasó. No se deben ocultar esos avisos: decidir si corregirlos en una pequeña tarea de limpieza antes del final.
+- Último commit de producto en ese momento: `e41ed24 Add Polymarket public market feed`.
+- Prueba completa en ese momento: `python3 -m pytest -q` → 59 tests aprobados.
+- `ruff` tenía siete avisos anteriores en config/storage/tests; hoy son 3.
 
 ## Lo ya implementado y revisado
 
@@ -218,7 +230,7 @@ TDD rojo primero (fallo de importación de `RecordService` en la colección; des
 
 - **`RecordService` (orquestador)** en `prediction_engine.service`: descubre mercados (Gamma), lanza en paralelo el feed de mercado y el de referencia con supervisión de tareas cancelables, y enruta cada evento por un pipeline de consumidor único y determinista. Todo evento entrante del proveedor se persiste en el log crudo ANTES de cualquier estado derivado; un fallo de estrategia o ejecución nunca pierde la grabación (se registra `strategy_failed` y se continúa). Feeds y reloj se inyectan, de modo que los tests no tocan red ni reloj de pared.
 - **Desviación de interfaz (documentada en el docstring)**: el plan pedía `run(config) -> None`; se implementó `await RecordService(config, market_ws_transport=…, discovery_transport=…, reference_ws_transport=…).run(resume_run_id=None, stop_event=None) -> str`. La config queda fija en el constructor y `run` recibe solo las entradas por sesión (objetivo de resume y stop), devolviendo el `run_id`. La CLI conecta `stop_event` a SIGINT/SIGTERM.
-- **Dedup de eventos crudos**: `_process_market_event` honra el retorno de `events.append` (identidad de `event_dedupe_key`: `{source, event_id}` si el proveedor da un id estable, si no la huella de campos estables). Un duplicado no se re-enruta (`event_duplicate_ignored`) y aun así se vacían los outboxes de las estrategias en un `finally`, para no perder oportunidades acumuladas cuando el evento no tiene mercado conocido.
+- **Dedup de eventos crudos**: `_process_market_event` honra el retorno de `events.append` (identidad de `event_dedupe_key`: `{source, event_id}` si el proveedor da un id estable, si no la huella de campos estables). Un duplicado no se re-enruta (`event_duplicate_ignored`). **CORRECCIÓN (revisión de calidad Task 10): la afirmación de que "aun así se vacían los outboxes en un `finally`" es FALSA para el caso duplicado** — el early-return ocurre ANTES del `try/finally` que drena (`service.py:391-395`). Arreglar drenando antes del early-return; ver el documento de revisión (Menores).
 - **Puerta de pareja (pair gate)**: antes de ejecutar un intent con `pair_id`, si ya existe una pareja viva para `opportunity_id`/`pair_id` en el mismo mercado y no ha expirado, se bloquea (`pair_in_flight_blocked`). La segunda pata de la misma pareja sí pasa; una pareja distinta o una vez completada la anterior también.
 - **Resync en resume**: `record --resume RUN_ID` reabre el portfolio (idempotente) y arranca el feed en estado no sincronizado; las estrategias no pueden emitir intents ejecutables hasta que llegue un snapshot fresco del token (`feed_unsynced` bloquea), y el portfolio no se re-siembra ni se resetea.
 - **Exposición para el risk engine: SOLO desnuda** (decisión de la revisión). `_portfolio_snapshot` usa `position.exposed` y `position.potential_loss` del ledger, no el nocional bruto por pata. Una pareja complete-set totalmente cubierta consume CERO exposición, de modo que los límites por mercado/agregados no penalizan una posición sin riesgo direccional. `reserved` agregado = `SUM(potential_loss)`.
@@ -230,7 +242,7 @@ TDD rojo primero (fallo de importación de `RecordService` en la colección; des
 **Diferido (Task 10):**
 - `replay` y `report` siguen siendo stubs de la CLI; se implementan en Tasks 11–12.
 - Guardar/persistir los anclajes de riesgo para sobrevivir a un reinicio a mitad de día → decisión de Task 12 (métricas/no-go) o posterior.
-- El mark price de posición toma el libro mid/último snapshot disponible; fijar su fuente canónica → Task 12.
+- El mark price de posición toma el libro mid/último snapshot disponible; fijar su fuente canónica → Task 12. **CORRECCIÓN (revisión de calidad Task 10, I4): esta afirmación es FALSA como comportamiento actual** — `mark_position` no tiene llamadores de producción y `_portfolio_snapshot` (`service.py:655`) siempre cae a `cost_basis`. Los circuit breakers de pérdida diaria/drawdown son hoy SOLO-REALIZADO; la pérdida desnuda no realizada NO mueve el equity. La fase RED ya exige marcarlo desde el libro; ver el documento de revisión.
 
 #### Revisión de calidad de Task 10 (commit `Harden record service contracts and tests`)
 
@@ -244,8 +256,23 @@ Suite completa 452 tests verdes (441 previos + 11 nuevos/reescritos, rojo primer
 - **Minor 6 — CLI `status`**: nuevo subcomando de solo lectura (ver arriba) + tests de parser, base de datos ausente y resumen de la última corrida.
 - **Minor 7 — desviación de interfaz**: documentada en el docstring de `RecordService` y aquí.
 - **Minor 8 — dedup ignorado**: `events.append` ahora se honra; un evento crudo duplicado (mismo id estable) no se re-enruta. Test: dos eventos con el mismo `hash` producen UN solo snapshot.
-- **Minor 9 — outboxes no vaciados**: se vacían SIEMPRE en un `finally` de `_process_market_event`, también para eventos sin mercado conocido. (No hay cambio de semántica: la estrategia solo se invoca para eventos con mercado conocido.)
+- **Minor 9 — outboxes no vaciados**: se vacían SIEMPRE en un `finally` de `_process_market_event`, también para eventos sin mercado conocido. **CORRECCIÓN (revisión de calidad Task 10): "SIEMPRE" es FALSO para eventos duplicados** — el early-return de duplicado ocurre antes del `finally` (`service.py:391-395`). Ver el documento de revisión (Menores). (No hay cambio de semántica: la estrategia solo se invoca para eventos con mercado conocido.)
 - **Minor 10 — health decía conectado tras el fin del feed**: `_run_market_feed` marca `market_connected=False` y limpia los tokens sincronizados en un `finally`; test tras el fin normal del feed.
+
+#### Revisión de calidad de Task 10 — NO lista para fusionar (commit base `9d79864`)
+
+Documento completo y evidencia de sondas: [revisión de calidad de Task 10](superpowers/reviews/2026-10-08-task-10-quality-review.md). Suite en el momento de la revisión: 452 verdes ×3. La fase RED de los arreglos ya está commiteada; **la implementación (fase GREEN) está pendiente**.
+
+- **B1 (bloqueante) — vocabulario de excepciones de websockets**: `transports.py:56-58`/`:43-44` dejan pasar `ConnectionClosedError`/`InvalidMessage`/… que NO heredan de `OSError`/`ConnectionError`/`TimeoutError`; los bucles de reconexión de ambos feeds no las capturan → un cierre 1011 del proveedor finaliza la run como `failed` en vez de reconectar. En el feed de referencia, la excepción escapada termina `_run_reference_feed` permanentemente y deja `reference_available=True` con historia congelada. FIX: mapear en `WebsocketsTransport` (o ampliar las tuplas) y poner disponibilidad `False` con razón ante cualquier escape.
+- **B2 (bloqueante) — cash paper agotado mata la run**: `_handle_intent` (`service.py:563-568`) no captura el `ValueError` que lanza `record_fill` (`repositories.py:411`); la tarea `market-feed` lanza y la run acaba `failed`, `stop_reason="ValueError"`. Causa raíz: complete-set re-dispara en cada libro que cruza y las parejas hedged cuentan exposición cero, así que solo el cash acota. El resume queda bloqueado (ids de intent dependientes del reloj). FIX: tratar el cash insuficiente como rechazo financiero persistido (`INSUFFICIENT_CASH`), añadir chequeo de cash en `_sizing` y/o suprimir re-entrada de complete-set con set hedged ya abierto.
+- **I1** — `_supervise` (`service.py:290-296`) filtra hijas al cancelarse a sí mismo → `sqlite3.ProgrammingError: Cannot operate on a closed database`; FIX `try/finally` con cancel+gather.
+- **I2** — `has_fills` (`service.py:560-562`) vacío porque los intent ids embeben reloj; FIX preferido: ids deterministas; si no, guard por posición/clase.
+- **I3** — resume no actualiza `runs`; FIX `reopen_run` → `status='running'`, `ended_at`/`stop_reason` NULL (migración v6 + `LedgerRepository.reopen_run` ya fijados por la fase RED).
+- **I4** — `mark_price` nunca escrito; circuit breakers solo-realizado; HANDOFF `:233` corregido arriba.
+- **I5** — pair gate registra `allowed=1` sin fila de intent ni razón; FIX persistir `blocked_by` (migración v6, ya en RED).
+- **I6** — `HttpxTransport.aclose` muerto; FIX cerrar transports en `_finalize` en todas las salidas.
+- **I7** — faltan tests de fallo/cancelación del supervisor, wiring CLI `record` y reloj inyectado (todos ya en RED).
+- **Seguridad y determinismo: PASARON.** No hay ruta de credenciales a logs/persistencia; el pipeline es orden total síncrono.
 
 ## Fuentes y hechos de API actuales ya confirmados
 
@@ -267,17 +294,31 @@ Documentación oficial consultada el 8 de octubre de 2026:
 
 ## Orden exacto para continuar
 
-1. Retomar y terminar la corrección de Task 4 descrita arriba. Escribir tests primero, correrlos en rojo, implementar, correr `python3 -m pytest -q tests/test_polymarket_feed.py` y `python3 -m pytest -q`, revisar y hacer una re-revisión independiente. Marcar Task 4 completo solo si no quedan hallazgos importantes.
-2. Implementar Task 5: adaptador de precio spot/TWAP de solo lectura. Debe funcionar sin credenciales para que el libro público siga registrándose; la estrategia de momentum se desactiva con diagnóstico si faltan/rechazan credenciales. Nunca registrar secretos. Mapear los siete símbolos (`btcusd`, `ethusd`, `solusd`, `xrpusd`, `dogeusd`, `hypeusd`, `bnbusd`).
-3. Task 6: risk engine. Debe ser el primer lugar que bloquee nueva intención por feed stale/no sincronizado, reglas/payout inválidos, fee desconocida, límite excedido, kill switch, drawdown/pérdida diaria/exposición y latencia/slippage/edge insuficiente.
-4. Task 7: complete-set detector. Recorrer profundidad de asks de ambos outcomes para un mismo `q`. Fórmula conceptual:
+**AHORA (obligatorio antes de Tasks 11–13):** completar Task 10 ejecutando la fase GREEN de los arreglos de calidad.
+
+1. Leer [la revisión de calidad de Task 10](superpowers/reviews/2026-10-08-task-10-quality-review.md) y correr `python3 -m pytest -q` para confirmar los 24 rojos de la fase RED ya commiteada.
+2. Implementar, rojo→verde test a test, en el orden recomendado: **B1** (transports/reconexión), **B2** (cash no fatal + chequeo en `_sizing` + re-entrada de complete-set), **I1** (`try/finally` en `_supervise`), **I3** (`reopen_run`, migración v6 `blocked_by`), **I4** (mark price), **I5** (`blocked_by`), **I6** (cerrar transports), **I7** (tests faltantes), y los menores del documento.
+3. Objetivo: `python3 -m pytest -q` → ≥476 verdes; `ruff` → 3 preexistentes; commitear en estilo del repo (p.ej. `Fix record service transport, cash, and resume robustness`); sin push.
+4. Re-revisión acotada por un revisor independiente contra el documento; cerrar Task 10 solo sin hallazgos importantes.
+
+**DESPUÉS, Tasks 11–13 según el plan:**
+
+- Task 11: replay determinista. Gate de determinismo: mismos inputs → mismos ids/resultados; operar sobre rangos de fechas grabados sin mutar la run origen. Los ids deterministas que pide I2 alinean con esto.
+- Task 12: métricas/reportes. Distinguir PnL realizado vs marcado, reason codes de rechazo de estrategia, split calibración/holdout (`threshold_bps` versionado), y persistir el mark price (I4).
+- Task 13: empaquetado servidor/Docker/guía. Sin depender del push de los commits locales.
+
+## Estado histórico — Orden de trabajo de las Tasks 4–9 (ya completadas, se conserva por trazabilidad)
+
+1. ~~Retomar y terminar la corrección de Task 4.~~ COMPLETA.
+2. ~~Task 5: adaptador de precio spot/TWAP de solo lectura.~~ COMPLETA.
+3. ~~Task 6: risk engine.~~ COMPLETA.
+4. ~~Task 7: complete-set detector.~~ COMPLETA. Fórmula conceptual:
 
    `net_edge(q) = q * payout_por_par - cost_yes(q) - cost_no(q) - fees(q) - execution_reserve(q) - risk_reserve(q)`.
 
-   Emitir intents pareados con límites; no marcar arbitraje completado hasta tener fills de las dos patas.
-5. Task 8: benchmark de momentum. Solo con historial causal de precio/TWAP; separación calibración vs holdout. No llamar “arbitraje” a esta estrategia.
-6. Task 9: paper executor. Caminar libros de asks, aplicar latencia configurada, fills parciales y caducidad, fee específica del mercado, exposiciones de una sola pata y ledger transaccional.
-7. Tasks 10–13: orquestación de record/restart, replay determinista, métricas/reportes y empaquetado servidor/Docker/guía.
+5. ~~Task 8: benchmark de momentum.~~ COMPLETA.
+6. ~~Task 9: paper executor.~~ COMPLETA.
+7. Tasks 10–13: ver el orden vigente arriba.
 
 ## Reglas de implementación y revisión
 
