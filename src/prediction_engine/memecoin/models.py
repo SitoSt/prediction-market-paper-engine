@@ -8,7 +8,12 @@ from typing import Literal
 
 from pydantic import Field
 
-from prediction_engine.domain.common import DomainModel, FiniteDecimal, NonNegativeDecimal, PositiveDecimal
+from prediction_engine.domain.common import (
+    DomainModel,
+    FiniteDecimal,
+    NonNegativeDecimal,
+    PositiveDecimal,
+)
 
 ZERO = Decimal(0)
 

@@ -59,7 +59,7 @@ def test_missing_fdv_is_allowed():
 def test_naive_received_timestamp_is_rejected():
     from datetime import datetime
 
-    assert parse_pool(raw_item(), "solana", datetime(2026, 10, 9, 12, 0)) is None
+    assert parse_pool(raw_item(), "solana", datetime(2026, 10, 9, 12, 0)) is None  # noqa: DTZ001
 
 
 def test_usd_converts_floats_without_binary_noise():
