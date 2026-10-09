@@ -1503,3 +1503,42 @@ async def test_rediscovery_survives_transient_failure_after_start(tmp_path):
 
     run = open_db(tmp_path).connection.execute("SELECT status FROM runs WHERE run_id = ?", (run_id,)).fetchone()
     assert run["status"] == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_market_resolved_with_a_condition_id_settles_via_the_winning_token(tmp_path):
+    # Live market_resolved events carry the condition id in "market", not the Gamma id the service keys markets by.
+    resolved = json.dumps({
+        "event_type": "market_resolved", "market": "0xcondition-not-the-gamma-id",
+        "winning_asset_id": "yes-token", "timestamp": provider_ms(0.01),
+    })
+    service = build_service(tmp_path, connections=[ScriptedConnection([*crossing_messages(), resolved])])
+
+    run_id = await run_service(service)
+
+    db = open_db(tmp_path)
+    quantities = {row["token_id"]: Decimal(row["quantity"]) for row in rows(
+        db, "SELECT token_id, quantity FROM positions WHERE run_id = ?", (run_id,))}
+    assert quantities and all(quantity == 0 for quantity in quantities.values()), "positions must settle"
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_pair_is_rejected_whole_when_cash_cannot_fund_both_legs(tmp_path):
+    strategy = ScriptedIntentsStrategy([[
+        {"intent_id": "p:yes-token", "token_id": "yes-token", "opportunity_id": "p", "quantity": "5", "limit_price": "0.40"},
+        {"intent_id": "p:no-token", "token_id": "no-token", "opportunity_id": "p", "quantity": "5", "limit_price": "0.55"},
+    ]])
+    # 5 * 0.40 = 2.0 fits in 3.0 cash but both legs (2.0 + 2.75) do not.
+    service = build_service(
+        tmp_path, connections=[ScriptedConnection(crossing_messages())], strategies=[strategy],
+        config=bankroll_config(tmp_path, 3.0, max_order_eur=10),
+    )
+
+    await run_service(service)
+
+    db = open_db(tmp_path)
+    assert rows(db, "SELECT * FROM fills") == [], "no leg of an unfundable pair may fill (no naked leg)"
+    reasons = {row["intent_id"]: row["reason_code"] for row in rows(db, "SELECT intent_id, reason_code FROM risk_decisions")}
+    assert reasons == {"p:yes-token": "insufficient_cash", "p:no-token": "insufficient_cash"}
+    db.close()

@@ -81,6 +81,7 @@ class ReplayRunner:
         self._run_id = run_id
         self._metrics = {"mode": "replay", **(metrics or {})}
         self._now: datetime | None = None
+        self.warnings: list[str] = []
         if Path(database_path).exists():
             raise FileExistsError(f"replay database already exists: {database_path}")
         self._service = RecordService(
@@ -103,6 +104,9 @@ class ReplayRunner:
         self._now = started_at
         self._service.begin_offline_session(self._markets, run_id=self._run_id, metrics=self._metrics)
         previous = started_at
+        self.warnings = []
+        saw_state = False
+        saw_item = False
         try:
             for item in items:
                 moment = item.received_timestamp
@@ -110,8 +114,19 @@ class ReplayRunner:
                     await self._sleep((moment - previous).total_seconds() / speed)
                 previous = max(previous, moment)
                 self._now = previous
+                saw_item = True
+                if isinstance(item, MarketEvent) and (
+                    item.event_type == "book_snapshot"
+                    or (item.event_type == "connection_state" and item.raw_payload.get("state") == "connected")
+                ):
+                    saw_state = True
                 self._service.ingest(item)
         except BaseException as exc:
             self._service.end_offline_session("failed", type(exc).__name__)
             raise
+        if saw_item and not saw_state:
+            self.warnings.append(
+                "no connection or book snapshot event falls in the range: the books were never built, so no "
+                "intent can fill; start the range at or before a (re)connect"
+            )
         return self._service.end_offline_session("completed", "replay_complete")

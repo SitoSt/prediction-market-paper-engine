@@ -220,12 +220,15 @@ def _run_replay(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
                      "speed": args.speed, **({"strategy": strategy.name} if strategy is not None else {})},
         )
         asyncio.run(runner.run(load_replay_items(source, start, end), args.speed, started_at=start))
+        warnings = runner.warnings
     except FileExistsError as exc:
         parser.error(f"{exc}; choose another --run-id")
     finally:
         source.connection.close()
     summary = _status_payload(target, run_id)
     summary["database"] = str(target)
+    if warnings:
+        summary["warnings"] = warnings
     print(json.dumps(summary, indent=2))
 
 

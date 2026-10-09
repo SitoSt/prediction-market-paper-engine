@@ -436,6 +436,10 @@ class RecordService:
             return
         try:
             self._expire_pending()
+            try:
+                self._mark_open_positions(self._clock())
+            except Exception as exc:  # noqa: BLE001 - a marking failure must not block finalizing the run
+                self._log(logging.WARNING, "final_mark_failed", error=type(exc).__name__, detail=str(exc))
             self.ledger.close_run(self.run_id, ended_at=self._clock(), status=status, stop_reason=stop_reason)
             self._db.checkpoint()
             self._log(logging.INFO, "run_finished", status=status, stop_reason=stop_reason)
@@ -633,11 +637,46 @@ class RecordService:
         if event.event_type == "market_resolved":
             self._mark_market_resolved(event, market)
         self._update_book_state(market, event)
-        intents = self._collect_intents(market, event, now)
+        intents = self._unfundable_pairs_rejected(self._collect_intents(market, event, now), now)
         for intent in intents:
             self._handle_intent(intent, market, now)
         if event.event_type == "market_resolved":
-            self._settle_market(event, now)
+            self._settle_market(event, market, now)
+
+    def _unfundable_pairs_rejected(self, intents: list[OrderIntent], now: datetime) -> list[OrderIntent]:
+        """Reject a multi-leg opportunity whole when cash cannot fund every leg.
+
+        Each leg is otherwise risk-checked alone against the cash left, so the
+        first leg could fill and the sibling fail, leaving a naked leg.
+        """
+        groups: dict[str, list[OrderIntent]] = {}
+        for intent in intents:
+            pair_id = self._constraint(intent, "pair_id")
+            if pair_id is not None:
+                groups.setdefault(pair_id, []).append(intent)
+        rejected: set[str] = set()
+        for legs in groups.values():
+            if len(legs) < 2:
+                continue
+            portfolio = self._portfolio_snapshot(now)
+            rate = portfolio.eur_per_quote
+            if portfolio.available_cash_eur is None or rate is None:
+                continue
+            cost = sum((leg.quantity * leg.limit_price * rate for leg in legs if leg.side == "buy"), ZERO)
+            if cost <= portfolio.available_cash_eur:
+                continue
+            for leg in legs:
+                rejected.add(leg.intent_id)
+                self.risk_decisions.record(self.run_id, RiskDecision(
+                    intent_id=leg.intent_id, market_id=leg.market_id, allowed=False,
+                    reason=RiskReason.INSUFFICIENT_CASH, evaluated_at=now,
+                    detail=f"cash {portfolio.available_cash_eur} EUR cannot fund every leg of the pair ({cost} EUR)",
+                ))
+            self._log(
+                logging.INFO, "pair_rejected_insufficient_cash",
+                market_id=legs[0].market_id, opportunity_id=self._constraint(legs[0], "opportunity_id"),
+            )
+        return [intent for intent in intents if intent.intent_id not in rejected]
 
     def _apply_connection_state(self, event: MarketEvent) -> None:
         state = event.raw_payload.get("state")
@@ -653,7 +692,13 @@ class RecordService:
     def _market_for_event(self, event: MarketEvent) -> Market | None:
         raw = event.raw_payload
         if event.event_type == "market_resolved":
-            return self._markets.get(str(raw.get("market") or ""))
+            # The provider's "market" is the condition id, while markets are keyed by
+            # the Gamma id; the winning token id is unambiguous, so it is the fallback.
+            market = self._markets.get(str(raw.get("market") or ""))
+            if market is None:
+                market_id = self._token_market.get(str(raw.get("winning_asset_id") or ""))
+                market = self._markets.get(market_id) if market_id is not None else None
+            return market
         for token_id in self._event_token_ids(event):
             market_id = self._token_market.get(token_id)
             if market_id is not None:
@@ -1079,11 +1124,21 @@ class RecordService:
             return ZERO
         return min(held[token_id] for token_id in market.token_ids)
 
+    def _mark_open_positions(self, now: datetime) -> None:
+        """Refresh marks at session end so reports do not read marks frozen at the last intent."""
+        for position in self.ledger.open_positions(self.run_id):
+            self._mark_position(position, now)
+
     def _mark_position(self, position: Position, now: datetime) -> Decimal:
         """Liquidation value of a long share: the best bid, else the last mark, else cost."""
         book = self._books.get(position.token_id)
-        if book is not None and book.state.bids:
+        usable = self._market_connected and position.token_id in self._synced_tokens
+        if book is not None and book.state.bids and usable:
             mark = max(book.state.bids)
+            if not (ZERO <= mark <= Decimal(1)):
+                # A bad provider price must never kill the feed through the ledger's range check.
+                self._log(logging.WARNING, "mark_out_of_range_skipped", token_id=position.token_id, price=mark)
+                return position.mark_price if position.mark_price is not None else position.cost_basis
             if position.mark_price != mark:
                 self.ledger.mark_position(self.run_id, position.market_id, position.token_id, mark, now)
             return mark
@@ -1107,8 +1162,8 @@ class RecordService:
     def _mark_market_resolved(self, event: MarketEvent, market: Market) -> None:
         self._markets[market.market_id] = market.model_copy(update={"status": "resolved"})
 
-    def _settle_market(self, event: MarketEvent, now: datetime) -> None:
-        market_id = str(event.raw_payload.get("market") or "")
+    def _settle_market(self, event: MarketEvent, market: Market, now: datetime) -> None:
+        market_id = market.market_id
         winning_token_id = str(event.raw_payload.get("winning_asset_id") or "")
         if not market_id or not winning_token_id:
             return

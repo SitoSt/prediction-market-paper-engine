@@ -195,3 +195,19 @@ async def test_reference_prices_merge_with_events_in_receipt_order(tmp_path):
     assert price.source == "test-src"
     stamps = [item.received_timestamp for item in merged]
     assert stamps == sorted(stamps)
+
+
+@pytest.mark.asyncio
+async def test_replay_warns_when_the_range_misses_the_books_state(tmp_path):
+    await record(tmp_path)
+    source = Database.open_readonly(tmp_path / "paper.db")
+    markets = MarketRepository(source).load_all()
+    base = next(load_replay_items(source, START, END))
+    source.connection.close()
+    # A mid-session window holds deltas but no snapshot and no (re)connect event.
+    only_delta = base.model_copy(update={"event_type": "book_delta", "raw_payload": {"price_changes": []}})
+    runner = ReplayRunner(make_config(tmp_path), markets=markets, database_path=tmp_path / "w.db", run_id="w")
+
+    await runner.run([only_delta], 0.0, started_at=START)
+
+    assert runner.warnings and "range" in runner.warnings[0]

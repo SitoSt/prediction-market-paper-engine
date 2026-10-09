@@ -103,6 +103,7 @@ def build_report(database: Database, run_id: str) -> RunReport:
     markets_with_fills = {row["market_id"] for row in fills_rows}
     sample = {
         "raw_events": events["n"], "first_event_at": events["first"], "last_event_at": events["last"],
+        "scope": "raw events of the whole database inside the run window (shared by runs in the same file)",
         "utc_days": days, "markets_traded": len(markets_with_fills), "fills": len(fills_rows),
     }
 
@@ -167,17 +168,25 @@ def build_report(database: Database, run_id: str) -> RunReport:
     open_cost = ZERO
     marked_value = ZERO
     unmarked = 0
-    for row in open_positions:
-        quantity = _dec(row["quantity"])
-        open_cost += quantity * _dec(row["cost_basis"])
-        if row["mark_price"] is None:
-            unmarked += 1
-            marked_value += quantity * _dec(row["cost_basis"])
-        else:
-            marked_value += quantity * _dec(row["mark_price"])
     by_market: dict[str, dict[str, Decimal]] = {}
     for row in open_positions:
         by_market.setdefault(row["market_id"], {})[row["token_id"]] = _dec(row["quantity"])
+    for row in open_positions:
+        quantity = _dec(row["quantity"])
+        cost_basis = _dec(row["cost_basis"])
+        open_cost += quantity * cost_basis
+        legs = by_market[row["market_id"]]
+        # Same view as the risk equity: the hedged part of a held set stays at cost (its edge is
+        # realized only at resolution); only the naked excess is marked to the stored best bid.
+        hedged = min(legs.values()) if len(legs) >= 2 else ZERO
+        naked = quantity - hedged
+        if row["mark_price"] is None:
+            if naked > 0:
+                unmarked += 1
+            mark = cost_basis
+        else:
+            mark = _dec(row["mark_price"])
+        marked_value += hedged * cost_basis + naked * mark
     one_leg_markets = sorted(
         market_id for market_id, legs in by_market.items()
         if len(legs) < 2
@@ -231,7 +240,7 @@ def build_report(database: Database, run_id: str) -> RunReport:
         "paper fills do not move the real book; the session instead remembers the quantity it took per (token, side, price) level and offers only the remaining depth until a new snapshot or a size-increasing delta replenishes the level",
         "with latency > 0 an approved intent executes against the book as of decision_at + latency (the book just before the first event received at or after that instant); intents still pending when the session ends never execute (gated as session_ended_before_execution)",
         "fees come from each market's stored schedule; unknown fees reject the entry",
-        "open positions are marked at the best bid (liquidation value); payouts are realized only on a market_resolved event",
+        "open naked positions are marked at the stored best bid (liquidation value), hedged sets at cost; marks are refreshed when an intent is evaluated and at session end; payouts are realized only on a market_resolved event",
         f"EUR conversion: {metrics.get('eur_conversion', 'not recorded')}",
         f"config identity: {metrics.get('config_identity', 'not recorded')}",
     ]
