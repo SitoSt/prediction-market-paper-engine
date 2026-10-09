@@ -1,0 +1,74 @@
+"""Turn a GeckoTerminal pool item into a validated `PoolSnapshot`, or None when it is unusable."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+
+from .models import PoolSnapshot, PoolWindow
+
+SOURCE = "geckoterminal"
+WINDOWS = ("m5", "m15", "h1")
+
+
+def _decimal(value: object) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return parsed if parsed.is_finite() else None
+
+
+def _window(attributes: dict, key: str) -> PoolWindow | None:
+    transactions = (attributes.get("transactions") or {}).get(key)
+    volume = _decimal((attributes.get("volume_usd") or {}).get(key))
+    change = _decimal((attributes.get("price_change_percentage") or {}).get(key))
+    if not isinstance(transactions, dict) or volume is None or volume < 0 or change is None:
+        return None
+    try:
+        return PoolWindow(
+            buys=int(transactions["buys"]), sells=int(transactions["sells"]), volume_usd=volume, price_change_pct=change,
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def parse_pool(item: object, network: str, received: datetime, source: str = SOURCE) -> PoolSnapshot | None:
+    """Return a snapshot, or None for any malformed item. Never raises."""
+    if not isinstance(item, dict):
+        return None
+    attributes = item.get("attributes")
+    if not isinstance(attributes, dict):
+        return None
+    address = attributes.get("address")
+    created = attributes.get("pool_created_at")
+    price = _decimal(attributes.get("base_token_price_usd"))
+    liquidity = _decimal(attributes.get("reserve_in_usd"))
+    if not isinstance(address, str) or not address or not isinstance(created, str):
+        return None
+    if price is None or price <= 0 or liquidity is None or liquidity < 0:
+        return None
+    try:
+        created_at = datetime.fromisoformat(created)
+    except ValueError:
+        return None
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=UTC)
+    windows: dict[str, PoolWindow] = {}
+    for key in WINDOWS:
+        window = _window(attributes, key)
+        if window is None:
+            return None
+        windows[key] = window
+    fdv = _decimal(attributes.get("fdv_usd"))
+    try:
+        return PoolSnapshot(
+            network=network, pool_address=address, name=str(attributes.get("name") or address),
+            pool_created_at=created_at, price_usd=price, liquidity_usd=liquidity,
+            fdv_usd=fdv if fdv is not None and fdv >= 0 else None, windows=windows,
+            source=source, received_timestamp=received,
+        )
+    except ValueError:
+        return None

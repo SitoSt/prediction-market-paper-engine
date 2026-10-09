@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 _V1_SCHEMA = """
@@ -213,6 +213,9 @@ class Database:
             current = 5
         if current == 5:
             self._migrate_v6()
+            current = 6
+        if current == 6:
+            self._migrate_v7()
 
     def _migrate_v2(self) -> None:
         """Give every historical raw event the same identity used by new appends."""
@@ -390,6 +393,57 @@ class Database:
             self.connection.execute("ALTER TABLE risk_decisions ADD COLUMN blocked_by TEXT")
             self.connection.execute(
                 "INSERT INTO schema_migrations(version, applied_at) VALUES (6, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
+            )
+            self.connection.execute("COMMIT")
+        except BaseException:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def _migrate_v7(self) -> None:
+        """Meme coin research tables. `IF NOT EXISTS` keeps the step re-runnable (migration tests rewind history)."""
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.connection.execute(
+                """CREATE TABLE IF NOT EXISTS meme_snapshots (
+                    snapshot_id INTEGER PRIMARY KEY,
+                    network TEXT NOT NULL,
+                    pool_address TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    received_timestamp TEXT NOT NULL,
+                    raw_json TEXT NOT NULL
+                )"""
+            )
+            self.connection.execute(
+                "CREATE INDEX IF NOT EXISTS meme_snapshots_time_idx ON meme_snapshots(received_timestamp, snapshot_id)"
+            )
+            self.connection.execute(
+                "CREATE INDEX IF NOT EXISTS meme_snapshots_pool_idx ON meme_snapshots(network, pool_address, received_timestamp)"
+            )
+            self.connection.execute(
+                """CREATE TABLE IF NOT EXISTS meme_trades (
+                    row_id INTEGER PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    trade_id TEXT NOT NULL,
+                    trade_json TEXT NOT NULL,
+                    UNIQUE(run_id, trade_id)
+                )"""
+            )
+            self.connection.execute(
+                """CREATE TABLE IF NOT EXISTS meme_judgments (
+                    judgment_id INTEGER PRIMARY KEY,
+                    snapshot_id INTEGER NOT NULL REFERENCES meme_snapshots(snapshot_id),
+                    model TEXT NOT NULL,
+                    model_version TEXT NOT NULL,
+                    state_hash TEXT NOT NULL,
+                    judgment_json TEXT NOT NULL,
+                    computed_at TEXT NOT NULL
+                )"""
+            )
+            self.connection.execute(
+                "CREATE INDEX IF NOT EXISTS meme_judgments_model_idx ON meme_judgments(model, model_version, snapshot_id)"
+            )
+            self.connection.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (7, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
             )
             self.connection.execute("COMMIT")
         except BaseException:

@@ -1,0 +1,47 @@
+"""Shared builders for meme coin tests."""
+
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+from prediction_engine.memecoin.models import PoolSnapshot, PoolWindow
+
+NOW = datetime(2026, 10, 9, 12, 0, tzinfo=UTC)
+WINDOW_KEYS = ("m5", "m15", "h1", "h6", "h24")
+
+
+def raw_item(
+    address: str = "pool-1", *, price: str = "0.01", liquidity: str = "20000",
+    created_at: str = "2026-10-09T11:50:00Z", buys: int = 10, sells: int = 2,
+    change: str = "10", volume: str = "500",
+) -> dict:
+    """A GeckoTerminal-shaped pool item. The default pool is 10 minutes old at NOW."""
+    return {
+        "id": f"solana_{address}",
+        "type": "pool",
+        "attributes": {
+            "address": address,
+            "name": f"{address} / SOL",
+            "base_token_price_usd": price,
+            "reserve_in_usd": liquidity,
+            "pool_created_at": created_at,
+            "fdv_usd": "100000",
+            "price_change_percentage": {key: change for key in WINDOW_KEYS},
+            "transactions": {key: {"buys": buys, "sells": sells, "buyers": buys, "sellers": sells} for key in WINDOW_KEYS},
+            "volume_usd": {key: volume for key in WINDOW_KEYS},
+        },
+    }
+
+
+def make_snapshot(
+    *, network: str = "solana", pool: str = "pool-1", at: float = 0, price: str = "0.01",
+    liquidity: str = "20000", created_ago: float = 600, buys: int = 10, sells: int = 2, change: str = "10",
+) -> PoolSnapshot:
+    """A snapshot received `at` seconds after NOW for a pool created `created_ago` seconds before NOW."""
+    window = PoolWindow(buys=buys, sells=sells, volume_usd=Decimal(500), price_change_pct=Decimal(change))
+    return PoolSnapshot(
+        network=network, pool_address=pool, name=f"{pool} / SOL",
+        pool_created_at=NOW - timedelta(seconds=created_ago), price_usd=Decimal(price),
+        liquidity_usd=Decimal(liquidity), fdv_usd=Decimal(100000),
+        windows={"m5": window, "m15": window, "h1": window},
+        source="test", received_timestamp=NOW + timedelta(seconds=at),
+    )
