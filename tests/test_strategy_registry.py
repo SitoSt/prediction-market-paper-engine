@@ -79,21 +79,28 @@ def test_template_example_emits_content_derived_intents_with_net_edge():
     assert strategy.on_event(make_event(now, event_type="trade"), context) == []
 
 
+def zero_latency_config(tmp_path):
+    # The recording uses the real clock; with latency a deferred intent never sees a later event.
+    path = tmp_path / "zero-latency.toml"
+    path.write_text('[app]\nmode = "paper"\nassets = ["BTC"]\nlatency_ms = 0\n')
+    return str(path)
+
+
 def test_replay_runs_one_strategy_in_isolation(tmp_path, capsys):
     record(tmp_path)
-    main(["replay", *RANGE, "--data-dir", str(tmp_path), "--strategy", "momentum", "--run-id", "only-momentum"])
+    main(["replay", "--config", zero_latency_config(tmp_path), *RANGE, "--data-dir", str(tmp_path), "--strategy", "momentum", "--run-id", "only-momentum"])
     assert json.loads(capsys.readouterr().out)["fills"] == 0
-    main(["replay", *RANGE, "--data-dir", str(tmp_path), "--strategy", "complete_set", "--run-id", "only-cs"])
+    main(["replay", "--config", zero_latency_config(tmp_path), *RANGE, "--data-dir", str(tmp_path), "--strategy", "complete_set", "--run-id", "only-cs"])
     assert json.loads(capsys.readouterr().out)["fills"] > 0
     with pytest.raises(SystemExit):
-        main(["replay", *RANGE, "--data-dir", str(tmp_path), "--strategy", "nope"])
+        main(["replay", "--config", zero_latency_config(tmp_path), *RANGE, "--data-dir", str(tmp_path), "--strategy", "nope"])
     with pytest.raises(SystemExit):
-        main(["replay", *RANGE, "--data-dir", str(tmp_path), "--strategy-module", SPEC, "--run-id", "x"])
+        main(["replay", "--config", zero_latency_config(tmp_path), *RANGE, "--data-dir", str(tmp_path), "--strategy-module", SPEC, "--run-id", "x"])
 
 
 def test_compare_lists_strategies_in_requested_order_without_a_best(tmp_path, capsys):
     record(tmp_path)
-    main(["compare", "--strategies", "momentum,complete_set", *RANGE, "--data-dir", str(tmp_path),
+    main(["compare", "--config", zero_latency_config(tmp_path), "--strategies", "momentum,complete_set", *RANGE, "--data-dir", str(tmp_path),
           "--strategies-dir", str(tmp_path / "none")])
     payload = json.loads(capsys.readouterr().out)
     assert [entry["strategy"] for entry in payload["strategies"]] == ["momentum", "complete_set"]
@@ -108,8 +115,8 @@ def test_compare_lists_strategies_in_requested_order_without_a_best(tmp_path, ca
 def test_compare_keeps_databases_on_request_and_rejects_duplicates(tmp_path, capsys):
     record(tmp_path)
     out = tmp_path / "kept"
-    main(["compare", "--strategies", "complete_set", *RANGE, "--data-dir", str(tmp_path), "--output-dir", str(out)])
+    main(["compare", "--config", zero_latency_config(tmp_path), "--strategies", "complete_set", *RANGE, "--data-dir", str(tmp_path), "--output-dir", str(out)])
     assert list(out.glob("compare-complete_set-*.db"))
     capsys.readouterr()
     with pytest.raises(SystemExit):
-        main(["compare", "--strategies", "complete_set,complete_set", *RANGE, "--data-dir", str(tmp_path)])
+        main(["compare", "--config", zero_latency_config(tmp_path), "--strategies", "complete_set,complete_set", *RANGE, "--data-dir", str(tmp_path)])

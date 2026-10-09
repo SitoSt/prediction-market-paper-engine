@@ -1286,7 +1286,7 @@ def rotation_config(tmp_path, interval=0.01):
             reconnect_initial_seconds=0.001, reconnect_max_seconds=0.004, timeout_seconds=1,
             discovery_interval_seconds=interval,
         ),
-        latency_ms=500, max_book_age_seconds=5,
+        latency_ms=0, max_book_age_seconds=5,
     )
 
 
