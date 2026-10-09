@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
-from typing import Any, Iterator
+from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
+from typing import Any
 
-from prediction_engine.domain import BookDelta, BookSnapshot, Fill, Market, MarketEvent, Opportunity, OrderIntent, Position, StrategyRun
+from prediction_engine.domain import (
+    BookDelta,
+    BookSnapshot,
+    Fill,
+    Market,
+    MarketEvent,
+    Opportunity,
+    OrderIntent,
+    Position,
+    StrategyRun,
+)
 from prediction_engine.risk import RiskDecision
 
 from .database import Database, event_dedupe_key
-
 
 LEDGER_DECIMAL_CONTEXT = Context(prec=50, rounding=ROUND_HALF_EVEN)
 
@@ -305,6 +315,45 @@ class LedgerRepository:
         except BaseException:
             connection.execute("ROLLBACK")
             raise
+
+    def has_fills(self, run_id: str, intent_id: str) -> bool:
+        """Whether any fill already exists for an intent in this run.
+
+        The orchestrator uses this to skip re-executing an intent after a
+        restart; the executor's in-memory attempt state does not survive a
+        restart and a divergent book would otherwise produce phantom fills.
+        """
+        row = self.database.connection.execute(
+            "SELECT 1 FROM fills WHERE run_id = ? AND intent_id = ? LIMIT 1", (run_id, intent_id)
+        ).fetchone()
+        return row is not None
+
+    def open_positions(self, run_id: str) -> list[Position]:
+        """Positions with non-zero quantity, for exposure and equity snapshots."""
+        rows = self.database.connection.execute(
+            "SELECT * FROM positions WHERE run_id = ? ORDER BY market_id, token_id", (run_id,)
+        ).fetchall()
+        with localcontext(LEDGER_DECIMAL_CONTEXT):
+            return [
+                Position(
+                    position_id=f"{row['run_id']}:{row['market_id']}:{row['token_id']}",
+                    market_id=row["market_id"], token_id=row["token_id"], outcome=row["outcome"],
+                    quantity=row["quantity"], cost_basis=row["cost_basis"], updated_at=row["updated_at"],
+                    realized_pnl=row["realized_pnl"], exposed=bool(row["exposed"]),
+                    potential_loss=row["potential_loss"], mark_price=row["mark_price"], marked_at=row["marked_at"],
+                )
+                for row in rows
+                if Decimal(row["quantity"]) != 0
+            ]
+
+    def close_run(self, run_id: str, *, ended_at: datetime, status: str, stop_reason: str | None) -> None:
+        """Mark a paper run finished so restart/report logic sees the lifecycle end."""
+        cursor = self.database.connection.execute(
+            "UPDATE runs SET ended_at = ?, status = ?, stop_reason = ? WHERE run_id = ?",
+            (_timestamp(ended_at), status, stop_reason, run_id),
+        )
+        if cursor.rowcount == 0:
+            raise KeyError(f"unknown run: {run_id}")
 
     def record_fill(self, run_id: str, fill: Fill) -> bool:
         connection = self.database.connection

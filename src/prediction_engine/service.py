@@ -1,0 +1,684 @@
+"""Continuous paper-recording orchestration service.
+
+The service wires the market discovery/feed, reference feed, storage
+repositories, strategies, risk gate, and paper executor into one deterministic
+single-consumer pipeline. Every incoming provider event is persisted to the
+append-only raw log BEFORE any derived state runs, so a strategy or execution
+failure can never lose the recording.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from collections import deque
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from pathlib import Path
+
+from prediction_engine.config import AppConfig
+from prediction_engine.domain import (
+    ApplyResult,
+    BookSnapshot,
+    BookState,
+    Market,
+    MarketEvent,
+    OrderIntent,
+    ReferencePrice,
+    StrategyRun,
+)
+from prediction_engine.execution import ExecutionResult, ExecutionStatus, PaperExecutor
+from prediction_engine.feeds.reference import (
+    ReferencePriceFeed,
+    credentials_from_settings,
+)
+from prediction_engine.risk import BookObservation, PortfolioSnapshot, RiskEngine
+from prediction_engine.storage import (
+    BookRepository,
+    Database,
+    EventRepository,
+    LedgerRepository,
+    MarketRepository,
+    OpportunityRepository,
+    ReferencePriceRepository,
+    RiskDecisionRepository,
+)
+from prediction_engine.strategies import (
+    MOMENTUM_STRATEGY_NAME,
+    CompleteSetStrategy,
+    MomentumStrategy,
+    Strategy,
+    StrategyContext,
+    config_fingerprint,
+)
+from prediction_engine.venues.polymarket import (
+    FeeAdapter,
+    FeeSchedule,
+    HttpTransport,
+    MarketDiscovery,
+    MarketFeed,
+    UnknownFee,
+    WebSocketTransport,
+    book_deltas_from_event,
+    book_snapshot_from_event,
+)
+
+ZERO = Decimal(0)
+# Paper bankrolls are EUR scenarios; the venue settles in quote currency, so the
+# service records an explicit parity conversion (1 quote = 1 EUR) rather than
+# silently assuming it. Real FX belongs in a later task and is report-visible.
+EUR_PER_QUOTE_PARITY = Decimal(1)
+BOOK_EVENT_TYPES = frozenset({"book_snapshot", "book_delta"})
+RUN_STRATEGY_NAME = "paper-record"
+RUN_STRATEGY_VERSION = "1"
+DEFAULT_DATABASE_NAME = "paper.db"
+REFERENCE_HISTORY_LIMIT = 1000
+MARKET_EVENT_WITHOUT_STRATEGY = frozenset({"connection_state"})
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _format(value: object) -> str:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def configure_logging(level: str = "INFO") -> None:
+    """Attach one structured stdout handler to the project logger."""
+    logger = logging.getLogger("prediction_engine")
+    logger.setLevel(getattr(logging, level.upper(), logging.INFO))
+    if not logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        logger.addHandler(handler)
+    logger.propagate = False
+
+
+@dataclass(frozen=True)
+class HealthState:
+    """Point-in-time status of the feeds and the paper portfolio."""
+
+    run_id: str | None
+    market_connected: bool
+    synchronized_tokens: int
+    last_market_event_at: datetime | None
+    reference_available: bool
+    reference_reason: str | None
+    last_reference_event_at: datetime | None
+    open_positions: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "run_id": self.run_id,
+            "market_connected": self.market_connected,
+            "synchronized_tokens": self.synchronized_tokens,
+            "last_market_event_at": self.last_market_event_at.isoformat() if self.last_market_event_at else None,
+            "reference_available": self.reference_available,
+            "reference_reason": self.reference_reason,
+            "last_reference_event_at": self.last_reference_event_at.isoformat() if self.last_reference_event_at else None,
+            "open_positions": self.open_positions,
+        }
+
+    def as_log_fields(self) -> dict[str, object]:
+        return self.as_dict()
+
+
+@dataclass
+class _TokenBook:
+    state: BookState
+    provider_timestamp: datetime | None = None
+    received_timestamp: datetime | None = None
+
+
+class RecordService:
+    """Owns one continuous record session from feeds to ledger."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        *,
+        database_path: Path | None = None,
+        market_ws_transport: WebSocketTransport,
+        discovery_transport: HttpTransport,
+        reference_ws_transport: WebSocketTransport | None = None,
+        strategies: Sequence[Strategy] | None = None,
+        clock: Callable[[], datetime] = _utc_now,
+        heartbeat_seconds: float = 30.0,
+        logger: logging.Logger | None = None,
+    ):
+        self.config = config
+        self.run_id: str | None = None
+        self._db_path = database_path or (config.data_dir / DEFAULT_DATABASE_NAME)
+        self._market_ws_transport = market_ws_transport
+        self._discovery_transport = discovery_transport
+        self._reference_ws_transport = reference_ws_transport
+        self._clock = clock
+        self._heartbeat_seconds = heartbeat_seconds
+        self._logger = logger or logging.getLogger("prediction_engine.service")
+        self.strategies = list(strategies) if strategies is not None else [
+            CompleteSetStrategy(settings=config.strategy),
+            MomentumStrategy(settings=config.strategy),
+        ]
+        self.risk = RiskEngine(limits=config.risk, latency_ms=config.latency_ms, fee_resolver=FeeAdapter().schedule)
+        self.executor = PaperExecutor(latency_ms=config.latency_ms, max_book_age_seconds=config.max_book_age_seconds)
+        self._db: Database | None = None
+        self._markets: dict[str, Market] = {}
+        self._token_market: dict[str, str] = {}
+        self._books: dict[str, _TokenBook] = {}
+        self._synced_tokens: set[str] = set()
+        self._market_connected = False
+        self._market_last_event_at: datetime | None = None
+        self._reference_feed: ReferencePriceFeed | None = None
+        self._reference_history: dict[str, deque[ReferencePrice]] = {}
+        self._reference_last_event_at: datetime | None = None
+        self._reference_was_usable = False
+        self._momentum_disabled_logged = False
+        self._pending_intents: dict[str, tuple[str, Decimal]] = {}
+        self._live_pairs: dict[str, tuple[str, datetime]] = {}
+        self._filled_pair_legs: dict[str, set[str]] = {}
+        self._day_date: date | None = None
+        self._day_start_equity_eur = ZERO
+        self._peak_equity_eur = ZERO
+
+    # ------------------------------------------------------------------ setup
+
+    @property
+    def is_closed(self) -> bool:
+        return self._db is None
+
+    async def run(self, resume_run_id: str | None = None, stop_event: asyncio.Event | None = None) -> str:
+        """Record until the feeds end or a stop is requested, then shut down."""
+        self._db = Database.open(self._db_path)
+        self._init_repositories()
+        try:
+            self._start_run(resume_run_id)
+        except BaseException:
+            self._close_database()
+            raise
+        try:
+            await self._supervise(stop_event)
+        except asyncio.CancelledError:
+            self._finalize("stopped", "cancelled")
+            raise
+        except BaseException as exc:
+            self._finalize("failed", type(exc).__name__)
+            raise
+        return self.run_id
+
+    def _init_repositories(self) -> None:
+        assert self._db is not None
+        self.events = EventRepository(self._db)
+        self.markets = MarketRepository(self._db)
+        self.books = BookRepository(self._db)
+        self.references = ReferencePriceRepository(self._db)
+        self.opportunities = OpportunityRepository(self._db)
+        self.risk_decisions = RiskDecisionRepository(self._db)
+        self.ledger = LedgerRepository(self._db)
+
+    def _start_run(self, resume_run_id: str | None) -> None:
+        started = self._clock()
+        if resume_run_id is not None:
+            self.run_id = resume_run_id
+            loaded = self.ledger.load_run(resume_run_id)
+            self.ledger.open_portfolio(
+                self.run_id, loaded.run.bankroll, eur_per_quote=EUR_PER_QUOTE_PARITY, conversion_at=loaded.run.started_at,
+            )
+            self._log(logging.INFO, "run_resumed", positions=len(self.ledger.open_positions(self.run_id)), status=loaded.run.status)
+            return
+        self.run_id = f"run-{started:%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:8]}"
+        bankroll = Decimal(str(self.config.paper_bankrolls_eur[0]))
+        run = StrategyRun(
+            run_id=self.run_id, strategy=RUN_STRATEGY_NAME, strategy_version=RUN_STRATEGY_VERSION,
+            started_at=started, bankroll=bankroll, status="running", metrics=self._run_metrics(),
+        )
+        self.ledger.record_run(run)
+        self.ledger.open_portfolio(self.run_id, bankroll, eur_per_quote=EUR_PER_QUOTE_PARITY, conversion_at=started)
+        self._log(logging.INFO, "run_started", bankroll=str(bankroll))
+
+    def _run_metrics(self) -> dict[str, object]:
+        # The recording run mixes strategies; each strategy's versioned config
+        # identity is stamped so a report can attribute a run to exact settings.
+        return {
+            "config_identity": config_fingerprint(self.config),
+            "strategies": {strategy.name: strategy.config_identity for strategy in self.strategies},
+            "eur_conversion": "parity: 1 quote = 1 EUR (paper assumption, not market data)",
+        }
+
+    # -------------------------------------------------------------- supervise
+
+    async def _supervise(self, stop_event: asyncio.Event | None) -> None:
+        # Only the market feed ending or an explicit stop finishes the session;
+        # the reference feed may legitimately end at once (no credentials) while
+        # book recording continues.
+        market_task = asyncio.create_task(self._run_market_feed(), name="market-feed")
+        reference_task = asyncio.create_task(self._run_reference_feed(), name="reference-feed")
+        heartbeat_task = asyncio.create_task(self._heartbeat_loop(), name="heartbeat")
+        tasks = [market_task, reference_task, heartbeat_task]
+        stop_task = asyncio.create_task(stop_event.wait(), name="stop-wait") if stop_event is not None else None
+        wait_for = [market_task, *([stop_task] if stop_task is not None else [])]
+        await asyncio.wait(wait_for, return_when=asyncio.FIRST_COMPLETED)
+        for task in tasks:
+            task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        if stop_task is not None:
+            stop_task.cancel()
+            await asyncio.gather(stop_task, return_exceptions=True)
+        failure: BaseException | None = None
+        for task, result in zip(tasks, results, strict=True):
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                self._log(logging.ERROR, "task_failed", task=task.get_name(), error=type(result).__name__)
+                if task is market_task and failure is None:
+                    failure = result
+        if failure is not None:
+            raise failure
+        reason = "stop_requested" if stop_event is not None and stop_event.is_set() else "market_feed_ended"
+        self._finalize("stopped", reason)
+
+    def _finalize(self, status: str, stop_reason: str) -> None:
+        if self._db is None:
+            return
+        try:
+            self.ledger.close_run(self.run_id, ended_at=self._clock(), status=status, stop_reason=stop_reason)
+            self._db.checkpoint()
+            self._log(logging.INFO, "run_finished", status=status, stop_reason=stop_reason)
+        finally:
+            self._close_database()
+
+    def _close_database(self) -> None:
+        if self._db is not None:
+            self._db.close()
+            self._db = None
+
+    # ------------------------------------------------------------------ feeds
+
+    async def _run_market_feed(self) -> None:
+        discovery = MarketDiscovery(self._discovery_transport)
+        markets = [market async for market in discovery.list_active_assets(self.config.assets)]
+        for market in markets:
+            self._markets[market.market_id] = market
+            for token_id in market.token_ids:
+                self._token_market[token_id] = market.market_id
+            self.markets.upsert(market)
+        self._log(logging.INFO, "discovery_complete", markets=len(markets))
+        feed = MarketFeed(
+            self._market_ws_transport,
+            reconnect_initial_seconds=self.config.feed.reconnect_initial_seconds,
+            reconnect_max_seconds=self.config.feed.reconnect_max_seconds,
+            heartbeat_seconds=10,
+        )
+        async for event in feed.subscribe(markets):
+            self._process_market_event(event)
+
+    async def _run_reference_feed(self) -> None:
+        if self._reference_ws_transport is None:
+            self._log(logging.INFO, "reference_feed_disabled", reason="reference feed transport is not configured")
+            return
+        credentials = credentials_from_settings(self.config.reference_feed)
+        feed = ReferencePriceFeed(
+            self._reference_ws_transport,
+            credentials=credentials,
+            reconnect_initial_seconds=self.config.reference_feed.reconnect_initial_seconds,
+            reconnect_max_seconds=self.config.reference_feed.reconnect_max_seconds,
+        )
+        self._reference_feed = feed
+        try:
+            async for price in feed.subscribe(list(self.config.assets)):
+                self._accept_reference_price(price)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a reference outage must never stop book recording
+            self._log(logging.ERROR, "reference_feed_failed", error=type(exc).__name__)
+        finally:
+            self._log(logging.INFO, "reference_feed_stopped", reason=feed.availability.reason)
+
+    def _accept_reference_price(self, price: ReferencePrice) -> None:
+        self.references.record(
+            price.symbol, price.provider, price.value_kind, price.price,
+            price.provider_timestamp, price.received_timestamp, metadata={"is_snapshot": price.is_snapshot},
+        )
+        self.risk.observe_reference(price)
+        history = self._reference_history.setdefault(price.symbol, deque(maxlen=REFERENCE_HISTORY_LIMIT))
+        history.append(price)
+        self._reference_last_event_at = price.received_timestamp
+        self._log(logging.DEBUG, "reference_price", symbol=price.symbol, value_kind=price.value_kind)
+
+    async def _heartbeat_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self._heartbeat_seconds)
+            self._log(logging.INFO, "heartbeat", **self.health().as_log_fields())
+
+    # -------------------------------------------------------- market pipeline
+
+    def _process_market_event(self, event: MarketEvent) -> None:
+        self.events.append(event)
+        now = event.received_timestamp
+        self._market_last_event_at = now
+        if event.event_type == "connection_state":
+            self._apply_connection_state(event)
+            return
+        market = self._market_for_event(event)
+        if market is None:
+            self._log(logging.DEBUG, "event_ignored", event_type=event.event_type)
+            return
+        if event.event_type == "market_resolved":
+            self._mark_market_resolved(event, market)
+        self._update_book_state(market, event)
+        intents = self._collect_intents(market, event, now)
+        for intent in intents:
+            self._handle_intent(intent, market, now)
+        self._drain_outboxes()
+        if event.event_type == "market_resolved":
+            self._settle_market(event, now)
+
+    def _apply_connection_state(self, event: MarketEvent) -> None:
+        state = event.raw_payload.get("state")
+        if state == "connected":
+            self._market_connected = True
+        elif state == "disconnected":
+            self._market_connected = False
+            self._synced_tokens.clear()
+        elif state == "resync_required":
+            self._synced_tokens.clear()
+        self._log(logging.INFO, "market_feed_state", state=state, detail=event.raw_payload.get("detail"))
+
+    def _market_for_event(self, event: MarketEvent) -> Market | None:
+        raw = event.raw_payload
+        if event.event_type == "market_resolved":
+            return self._markets.get(str(raw.get("market") or ""))
+        for token_id in self._event_token_ids(event):
+            market_id = self._token_market.get(token_id)
+            if market_id is not None:
+                return self._markets.get(market_id)
+        return None
+
+    @staticmethod
+    def _event_token_ids(event: MarketEvent) -> list[str]:
+        raw = event.raw_payload
+        asset_id = raw.get("asset_id") or raw.get("assetId")
+        if asset_id:
+            return [str(asset_id)]
+        changes = raw.get("price_changes") or raw.get("priceChanges") or []
+        if not isinstance(changes, list):
+            return []
+        return [
+            str(change.get("asset_id") or change.get("assetId"))
+            for change in changes
+            if isinstance(change, dict) and (change.get("asset_id") or change.get("assetId"))
+        ]
+
+    def _update_book_state(self, market: Market, event: MarketEvent) -> None:
+        if event.event_type == "book_snapshot":
+            snapshot = book_snapshot_from_event(event)
+            book = self._books.setdefault(snapshot.token_id, _TokenBook(BookState()))
+            book.state.apply_snapshot(snapshot)
+            book.provider_timestamp = event.provider_timestamp
+            book.received_timestamp = event.received_timestamp
+            self._synced_tokens.add(snapshot.token_id)
+            self.books.record_snapshot(
+                market.market_id, snapshot, event.provider_timestamp, event.received_timestamp, event.event_id,
+            )
+        elif event.event_type == "book_delta":
+            for delta in book_deltas_from_event(event):
+                self.books.record_delta(
+                    market.market_id, delta, event.provider_timestamp, event.received_timestamp, event.event_id,
+                )
+                book = self._books.get(delta.token_id)
+                if book is None:
+                    continue
+                if book.state.apply_delta(delta) is ApplyResult.RESYNC_REQUIRED:
+                    self._synced_tokens.discard(delta.token_id)
+                    self._log(logging.WARNING, "book_resync_required", token_id=delta.token_id)
+                    continue
+                book.provider_timestamp = event.provider_timestamp
+                book.received_timestamp = event.received_timestamp
+
+    def _collect_intents(self, market: Market, event: MarketEvent, now: datetime) -> list[OrderIntent]:
+        context = self._build_context(market, now)
+        intents: list[OrderIntent] = []
+        for strategy in self._active_strategies():
+            try:
+                intents.extend(strategy.on_event(event, context))
+            except Exception as exc:  # noqa: BLE001 - one bad strategy must not stop recording
+                self._log(
+                    logging.ERROR, "strategy_failed", strategy=strategy.name,
+                    market_id=market.market_id, event_type=event.event_type, error=type(exc).__name__,
+                )
+        return intents
+
+    def _build_context(self, market: Market, now: datetime) -> StrategyContext:
+        reference = list(self._reference_history.get(market.asset, ())) if market.asset else None
+        return StrategyContext(
+            run_id=self.run_id, now=now, market=market,
+            books={token_id: self._book_observation(market.market_id, token_id) for token_id in market.token_ids},
+            reference=reference,
+        )
+
+    def _active_strategies(self) -> Iterator[Strategy]:
+        usable = self._reference_usable()
+        if usable != self._reference_was_usable:
+            self._log(logging.INFO, "reference_availability_changed", available=usable, reason=self._reference_reason())
+            self._reference_was_usable = usable
+            self._momentum_disabled_logged = False
+        for strategy in self.strategies:
+            if strategy.name == MOMENTUM_STRATEGY_NAME and not usable:
+                if not self._momentum_disabled_logged:
+                    self._log(logging.INFO, "strategy_disabled", strategy=strategy.name, reason=self._reference_reason())
+                    self._momentum_disabled_logged = True
+                continue
+            yield strategy
+
+    def _reference_usable(self) -> bool:
+        return self._reference_feed is not None and self._reference_feed.availability.available
+
+    def _reference_reason(self) -> str:
+        if self._reference_feed is None:
+            return "reference feed transport is not configured"
+        return self._reference_feed.availability.reason or "reference feed is unavailable"
+
+    def _drain_outboxes(self) -> None:
+        for strategy in self.strategies:
+            drain = getattr(strategy, "pop_opportunities", None)
+            if drain is None:
+                continue
+            for opportunity in drain():
+                inserted = self.opportunities.record(self.run_id, opportunity)
+                self._log(
+                    logging.DEBUG, "opportunity_recorded",
+                    opportunity_id=opportunity.opportunity_id, market_id=opportunity.market_id, inserted=inserted,
+                )
+
+    # -------------------------------------------------------- intent pipeline
+
+    def _handle_intent(self, intent: OrderIntent, market: Market, now: datetime) -> None:
+        book = self._book_observation(market.market_id, intent.token_id)
+        portfolio = self._portfolio_snapshot(now)
+        decision = self.risk.evaluate(intent, market, book, portfolio, now)
+        self.risk_decisions.record(self.run_id, decision)
+        if not decision.allowed:
+            self._log(
+                logging.INFO, "risk_rejected", market_id=intent.market_id, intent_id=intent.intent_id,
+                reason=decision.reason.value if decision.reason else None, event_type="risk_decision",
+            )
+            return
+        self._log(logging.DEBUG, "risk_allowed", market_id=intent.market_id, intent_id=intent.intent_id, event_type="risk_decision")
+        pair_id = self._constraint(intent, "pair_id")
+        opportunity_id = self._constraint(intent, "opportunity_id")
+        if pair_id is not None and self._pair_gate_blocks(market.market_id, opportunity_id or pair_id, intent.expires_at, now):
+            self._log(logging.INFO, "pair_in_flight_blocked", market_id=intent.market_id, opportunity_id=opportunity_id or pair_id)
+            return
+        if self.ledger.has_fills(self.run_id, intent.intent_id):
+            self._log(logging.INFO, "intent_skipped_existing_fills", market_id=intent.market_id, intent_id=intent.intent_id)
+            return
+        rate = portfolio.eur_per_quote or ZERO
+        self._pending_intents[intent.intent_id] = (intent.market_id, intent.quantity * intent.limit_price * rate)
+        try:
+            self.ledger.record_intent(self.run_id, intent)
+            result = self.executor.execute(
+                intent, intent.decision_at, self._book_observation(market.market_id, intent.token_id), self._fee_schedule(market),
+            )
+            for fill in result.fills:
+                self.ledger.record_fill(self.run_id, fill)
+            self._log_execution(intent, result)
+            self._track_pair(market, pair_id, opportunity_id, intent, result, now)
+        finally:
+            self._pending_intents.pop(intent.intent_id, None)
+
+    @staticmethod
+    def _constraint(intent: OrderIntent, key: str) -> str | None:
+        value = intent.risk_constraints.get(key)
+        return value if isinstance(value, str) and value else None
+
+    def _fee_schedule(self, market: Market) -> FeeSchedule | UnknownFee:
+        return FeeAdapter().schedule(market)
+
+    def _log_execution(self, intent: OrderIntent, result: ExecutionResult) -> None:
+        self._log(
+            logging.INFO, "execution_result", market_id=intent.market_id, intent_id=intent.intent_id,
+            status=result.status.value, reason=result.reason.value if result.reason else None,
+            filled=str(result.filled_quantity),
+        )
+
+    def _pair_gate_blocks(self, market_id: str, opportunity_id: str, expires_at: datetime, now: datetime) -> bool:
+        live = self._live_pairs.get(market_id)
+        if live is None:
+            return False
+        live_opportunity, live_expires = live
+        if now > live_expires:
+            self._live_pairs.pop(market_id, None)
+            self._filled_pair_legs.pop(live_opportunity, None)
+            return False
+        return live_opportunity != opportunity_id
+
+    def _track_pair(
+        self, market: Market, pair_id: str | None, opportunity_id: str | None,
+        intent: OrderIntent, result: ExecutionResult, now: datetime,
+    ) -> None:
+        if pair_id is None or opportunity_id is None:
+            return
+        live = self._live_pairs.get(market.market_id)
+        if live is None or live[0] != opportunity_id:
+            self._live_pairs[market.market_id] = (opportunity_id, intent.expires_at)
+            self._filled_pair_legs[opportunity_id] = set()
+        if result.status is ExecutionStatus.FILLED:
+            filled = self._filled_pair_legs.setdefault(opportunity_id, set())
+            filled.add(intent.token_id)
+            if set(market.token_ids) <= filled:
+                self._live_pairs.pop(market.market_id, None)
+                self._filled_pair_legs.pop(opportunity_id, None)
+
+    # --------------------------------------------------------- health/context
+
+    def _book_observation(self, market_id: str, token_id: str) -> BookObservation:
+        book = self._books.get(token_id)
+        snapshot = self._current_snapshot(book) if book is not None else None
+        return BookObservation(
+            market_id=market_id,
+            token_id=token_id,
+            snapshot=snapshot,
+            provider_timestamp=book.provider_timestamp if book is not None else None,
+            received_timestamp=book.received_timestamp if book is not None else None,
+            connected=self._market_connected,
+            synchronized=snapshot is not None and token_id in self._synced_tokens,
+        )
+
+    @staticmethod
+    def _current_snapshot(book: _TokenBook | None) -> BookSnapshot | None:
+        if book is None or book.state.token_id is None or book.state.sequence is None:
+            return None
+        return BookSnapshot(
+            token_id=book.state.token_id, sequence=book.state.sequence,
+            bids=dict(book.state.bids), asks=dict(book.state.asks),
+        )
+
+    def _portfolio_snapshot(self, now: datetime) -> PortfolioSnapshot:
+        state = self.ledger.portfolio(self.run_id)
+        positions = self.ledger.open_positions(self.run_id)
+        exposure_by_market: dict[str, Decimal] = {}
+        equity_quote = state.cash
+        for position in positions:
+            # Risk exposure uses the full open notional at cost basis, not the
+            # ledger's naked-only `reserved`; pending approved intents are added
+            # below so the risk engine sees committed-but-unfilled capital.
+            exposure_by_market[position.market_id] = exposure_by_market.get(position.market_id, ZERO) + (
+                position.quantity * position.cost_basis
+            )
+            mark = position.mark_price if position.mark_price is not None else position.cost_basis
+            equity_quote += position.quantity * mark
+        pending_by_market: dict[str, Decimal] = {}
+        for market_id, value in self._pending_intents.values():
+            pending_by_market[market_id] = pending_by_market.get(market_id, ZERO) + value
+        rate = state.eur_per_quote
+        market_exposure_eur = {
+            market_id: (value + pending_by_market.get(market_id, ZERO)) * rate
+            for market_id, value in exposure_by_market.items()
+        }
+        for market_id, value in pending_by_market.items():
+            market_exposure_eur.setdefault(market_id, value * rate)
+        total_exposure_eur = sum(market_exposure_eur.values(), ZERO)
+        equity_eur = equity_quote * rate
+        day = now.astimezone(UTC).date()
+        if self._day_date != day:
+            # The natural UTC day window re-anchors on the first evaluation of a
+            # new day (and on restart); intra-day loss before a restart is not
+            # retro-credited into the new process.
+            self._day_date = day
+            self._day_start_equity_eur = equity_eur
+            self._peak_equity_eur = equity_eur
+        self._peak_equity_eur = max(self._peak_equity_eur, equity_eur)
+        daily_loss_eur = self._day_start_equity_eur - equity_eur
+        daily_loss_eur = max(daily_loss_eur, ZERO)
+        return PortfolioSnapshot(
+            market_exposure_eur=market_exposure_eur,
+            total_exposure_eur=total_exposure_eur,
+            daily_loss_eur=daily_loss_eur,
+            peak_equity_eur=self._peak_equity_eur,
+            equity_eur=equity_eur,
+            eur_per_quote=rate,
+        )
+
+    def health(self) -> HealthState:
+        open_positions = len(self.ledger.open_positions(self.run_id)) if self._db is not None and self.run_id else 0
+        return HealthState(
+            run_id=self.run_id,
+            market_connected=self._market_connected,
+            synchronized_tokens=len(self._synced_tokens),
+            last_market_event_at=self._market_last_event_at,
+            reference_available=self._reference_usable(),
+            reference_reason=self._reference_reason() if not self._reference_usable() else None,
+            last_reference_event_at=self._reference_last_event_at,
+            open_positions=open_positions,
+        )
+
+    # --------------------------------------------------------------- resolved
+
+    def _mark_market_resolved(self, event: MarketEvent, market: Market) -> None:
+        self._markets[market.market_id] = market.model_copy(update={"status": "resolved"})
+
+    def _settle_market(self, event: MarketEvent, now: datetime) -> None:
+        market_id = str(event.raw_payload.get("market") or "")
+        winning_token_id = str(event.raw_payload.get("winning_asset_id") or "")
+        if not market_id or not winning_token_id:
+            return
+        try:
+            payout = self.ledger.resolve_market(self.run_id, market_id, winning_token_id, now)
+        except ValueError as exc:
+            self._log(logging.WARNING, "market_resolution_skipped", market_id=market_id, reason=str(exc))
+            return
+        self._log(logging.INFO, "market_resolved", market_id=market_id, payout=str(payout))
+
+    # ----------------------------------------------------------------- logging
+
+    def _log(self, level: int, event: str, **fields: object) -> None:
+        parts = [f"event={event}"]
+        if self.run_id:
+            parts.append(f"run_id={self.run_id}")
+        parts.extend(f"{key}={_format(value)}" for key, value in fields.items() if value is not None)
+        self._logger.log(level, " ".join(parts))
