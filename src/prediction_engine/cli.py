@@ -13,6 +13,7 @@ from pathlib import Path
 from prediction_engine.analysis import build_report, build_sensitivity
 from prediction_engine.analysis.compare import compare_strategies
 from prediction_engine.config import load_config
+from prediction_engine.memecoin.cli import add_memecoin_parser, run_memecoin
 from prediction_engine.replay import ReplayRunner, load_replay_items
 from prediction_engine.service import (
     DEFAULT_DATABASE_NAME,
@@ -93,6 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--sensitivity-latency-ms", default=None, help="comma-separated latencies to replay the range under (needs --from/--to)")
     report.add_argument("--from", dest="start", default=None, help="sensitivity range start (ISO-8601 with timezone)")
     report.add_argument("--to", dest="end", default=None, help="sensitivity range end (ISO-8601 with timezone)")
+    add_memecoin_parser(commands)
     return parser
 
 
@@ -319,6 +321,9 @@ def _run_report(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "memecoin":
+        run_memecoin(parser, args)
+        return
     if args.command == "record":
         _run_record(parser, args)
         return
