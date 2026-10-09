@@ -36,14 +36,23 @@ def _positions(trades: Sequence[MemeTrade]) -> dict[str, list[MemeTrade]]:
 
 def _assumptions(settings: MemecoinSettings) -> list[str]:
     return [
-        f"rug/honeypot: {settings.rug_rate} of entries are assumed unsellable (hash of seed {settings.seed} and pool id); "
-        "this is an assumption, not a measurement: see the sensitivity table",
-        "pool model: constant product with the quote reserve taken as half the snapshot liquidity in USD; "
-        "each order is quoted against its own snapshot",
-        f"latency {settings.latency_seconds} s: orders execute on the first later snapshot of the pool; "
-        "price moves between snapshots are not simulated",
-        f"costs: DEX fee {settings.dex_fee_rate}, network fee {settings.network_fee_usd} USD per transaction, "
-        f"entry slippage tolerance {settings.max_slippage}; exits are never rejected for slippage",
+        (
+            f"rug/honeypot: {settings.rug_rate} of entries are assumed unsellable "
+            f"(hash of seed {settings.seed} and pool id); this is an assumption, not a measurement: "
+            "see the sensitivity table"
+        ),
+        (
+            "pool model: constant product with the quote reserve taken as half the snapshot liquidity in USD; "
+            "each order is quoted against its own snapshot"
+        ),
+        (
+            f"latency {settings.latency_seconds} s: orders execute on the first later snapshot of the pool; "
+            "price moves between snapshots are not simulated"
+        ),
+        (
+            f"costs: DEX fee {settings.dex_fee_rate}, network fee {settings.network_fee_usd} USD per transaction, "
+            f"entry slippage tolerance {settings.max_slippage}; exits are never rejected for slippage"
+        ),
         "exit rules use the snapshot spot price; sizes are USD, with no EUR conversion",
         "open positions are marked at their last snapshot as if sold with price impact",
     ]
