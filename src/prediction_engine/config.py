@@ -72,6 +72,63 @@ class RiskLimits(StrictModel):
         return self
 
 
+class MemecoinSettings(StrictModel):
+    """Meme coin research settings. Experimental placeholders, not recommendations."""
+
+    # collection (GeckoTerminal: one request per cycle, responses cached 30 s)
+    networks: list[str] = Field(default_factory=lambda: ["solana", "base"])
+    new_pools_poll_seconds: float = Field(default=60, ge=30, le=3600)
+    request_interval_seconds: float = Field(default=3, ge=1, le=60)
+    dense_window_seconds: int = Field(default=3600, gt=0)
+    dense_sample_seconds: float = Field(default=60, ge=30)
+    sparse_sample_seconds: float = Field(default=300, ge=30)
+    track_max_age_seconds: int = Field(default=86400, gt=0)
+    track_min_liquidity_usd: float = Field(default=2000, ge=0)
+    max_tracked_pools: int = Field(default=300, gt=0)
+    batch_size: int = Field(default=30, gt=0, le=30)
+    # paper portfolio and simulator (USD; no EUR conversion in this venue)
+    bankroll_usd: float = Field(default=100, gt=0)
+    order_usd: float = Field(default=10, gt=0)
+    dex_fee_rate: float = Field(default=0.005, ge=0, lt=1)
+    network_fee_usd: float = Field(default=0.05, ge=0)
+    max_slippage: float = Field(default=0.15, gt=0, lt=1)
+    latency_seconds: float = Field(default=5, ge=0, le=600)
+    rug_rate: float = Field(default=0.10, ge=0, le=1)
+    seed: int = 0
+    max_open_positions: int = Field(default=3, gt=0)
+    # eligibility, entries and exits (NOT proven; calibrate and evaluate on disjoint periods)
+    min_liquidity_usd: float = Field(default=5000, ge=0)
+    min_age_seconds: int = Field(default=300, ge=0)
+    max_age_seconds: int = Field(default=3600, gt=0)
+    min_buy_sell_ratio: float = Field(default=1.5, gt=0)
+    min_price_change_m5_pct: float = 5
+    max_price_change_m5_pct: float = 200
+    take_profit_pct: float = Field(default=50, gt=0)
+    stop_loss_pct: float = Field(default=20, gt=0, lt=100)
+    max_hold_seconds: int = Field(default=1800, gt=0)
+    random_entry_probability: float = Field(default=0.02, gt=0, le=1)
+
+    @field_validator("networks")
+    @classmethod
+    def validate_networks(cls, value: list[str]) -> list[str]:
+        normalized = [item.strip().lower() for item in value]
+        if not normalized or any(not item for item in normalized):
+            raise ValueError("networks must be a non-empty list of network ids")
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("networks must not contain duplicates")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_consistency(self):
+        if self.order_usd > self.bankroll_usd:
+            raise ValueError("order_usd must not exceed bankroll_usd")
+        if self.min_age_seconds >= self.max_age_seconds:
+            raise ValueError("min_age_seconds must be below max_age_seconds")
+        if self.min_price_change_m5_pct > self.max_price_change_m5_pct:
+            raise ValueError("min_price_change_m5_pct must not exceed max_price_change_m5_pct")
+        return self
+
+
 class AppConfig(StrictModel):
     mode: Literal["paper"] = "paper"
     assets: list[str] = Field(default_factory=lambda: ["BTC", "ETH", "SOL", "XRP", "DOGE", "HYPE", "BNB"])
@@ -83,6 +140,7 @@ class AppConfig(StrictModel):
     max_book_age_seconds: float = Field(default=5, gt=0)
     risk: RiskLimits = Field(default_factory=RiskLimits)
     latency_ms: int = Field(default=500, ge=0, le=60000)
+    memecoin: MemecoinSettings = Field(default_factory=MemecoinSettings)
 
     @field_validator("assets")
     @classmethod
@@ -123,6 +181,7 @@ def load_config(path: Path | None) -> AppConfig:
         "strategy": {"complete_set_enabled", "momentum_enabled", "momentum_window_seconds", "momentum_threshold_bps", "momentum_delay_ms", "momentum_max_price_age_ms", "momentum_max_entry_price", "momentum_intent_ttl_seconds", "minimum_net_edge", "complete_set_max_size", "complete_set_size_step", "complete_set_execution_reserve", "complete_set_risk_reserve", "complete_set_max_book_age_seconds", "complete_set_intent_ttl_seconds"},
         "paper": {"paper_bankrolls_eur", "max_book_age_seconds"},
         "risk": {"max_order_eur", "max_market_exposure_eur", "max_aggregate_exposure_eur", "max_daily_loss_eur", "max_drawdown_eur", "max_data_age_seconds", "minimum_net_edge", "max_spread", "max_slippage", "min_book_depth"},
+        "memecoin": set(MemecoinSettings.model_fields),
     }
     flattened: dict = {}
     for key, value in raw.items():
