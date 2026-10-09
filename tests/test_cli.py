@@ -7,17 +7,55 @@ from prediction_engine.cli import build_parser, main
 from prediction_engine.storage.database import Database
 
 
-@pytest.mark.parametrize(
-    "args, expected",
-    [
-        (["report", "--run-id", "abc"], "report service is not implemented"),
-    ],
-)
-def test_unimplemented_commands_fail_clearly(args, expected, capsys):
+def test_report_reads_a_recorded_run_and_replay_run(tmp_path, capsys):
+    from test_service import (
+        ScriptedConnection,
+        build_service,
+        crossing_messages,
+        run_service,
+    )
+
+    run_id = asyncio.run(run_service(build_service(tmp_path, connections=[ScriptedConnection(crossing_messages())])))
+
+    main(["report", "--run-id", run_id, "--data-dir", str(tmp_path)])
+    recorded = json.loads(capsys.readouterr().out)
+    assert recorded["run_id"] == run_id
+    assert recorded["execution"]["fills"] > 0
+    assert recorded["caveats"], "a tiny sample must be caveated"
+
+    main(["replay", "--from", "2000-01-01T00:00:00Z", "--to", "2100-01-01T00:00:00Z",
+          "--data-dir", str(tmp_path), "--run-id", "replay-r"])
+    capsys.readouterr()
+    main(["report", "--run-id", "replay-r", "--data-dir", str(tmp_path)])
+    replayed = json.loads(capsys.readouterr().out)
+    assert replayed["database"].endswith("replay-r.db")
+    assert replayed["execution"]["fills"] == recorded["execution"]["fills"]
+
+
+def test_report_unknown_run(tmp_path, capsys):
+    main(["report", "--run-id", "nope", "--data-dir", str(tmp_path)])
+    assert "unknown run" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_report_sensitivity_requires_a_range(tmp_path, capsys):
+    from test_service import (
+        ScriptedConnection,
+        build_service,
+        crossing_messages,
+        run_service,
+    )
+
+    run_id = asyncio.run(run_service(build_service(tmp_path, connections=[ScriptedConnection(crossing_messages())])))
     with pytest.raises(SystemExit) as error:
-        main(args)
+        main(["report", "--run-id", run_id, "--data-dir", str(tmp_path), "--sensitivity-latency-ms", "100,60000"])
     assert error.value.code == 2
-    assert expected in capsys.readouterr().err
+    assert "requires --from and --to" in capsys.readouterr().err
+
+    main(["report", "--run-id", run_id, "--data-dir", str(tmp_path), "--sensitivity-latency-ms", "100,60000",
+          "--from", "2000-01-01T00:00:00Z", "--to", "2100-01-01T00:00:00Z"])
+    payload = json.loads(capsys.readouterr().out)
+    assert [row["latency_ms"] for row in payload["sensitivity"]] == [100, 60000]
+    assert payload["sensitivity"][1]["fills"] == 0
 
 
 def test_replay_rejects_a_timestamp_without_timezone(capsys):

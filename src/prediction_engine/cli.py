@@ -6,9 +6,11 @@ import json
 import logging
 import signal
 import sqlite3
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
+from prediction_engine.analysis import build_report, build_sensitivity
 from prediction_engine.config import load_config
 from prediction_engine.replay import ReplayRunner, load_replay_items
 from prediction_engine.service import (
@@ -52,6 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--run-id", default=None, help="replay run id (default derived from the range and config)")
     report = commands.add_parser("report", help="summarize a paper run")
     report.add_argument("--run-id", required=True)
+    report.add_argument("--config", type=Path, default=None, help="path to a TOML configuration file")
+    report.add_argument("--data-dir", type=Path, default=None, help="directory holding paper.db and replay databases")
+    report.add_argument("--sensitivity-latency-ms", default=None, help="comma-separated latencies to replay the range under (needs --from/--to)")
+    report.add_argument("--from", dest="start", default=None, help="sensitivity range start (ISO-8601 with timezone)")
+    report.add_argument("--to", dest="end", default=None, help="sensitivity range end (ISO-8601 with timezone)")
     return parser
 
 
@@ -177,6 +184,60 @@ def _run_replay(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
     print(json.dumps(summary, indent=2))
 
 
+def _find_run_database(data_dir: Path, run_id: str) -> Path | None:
+    """The database holding ``run_id``: the recording, else its replay file."""
+    for candidate in (data_dir / DEFAULT_DATABASE_NAME, data_dir / f"{run_id}.db"):
+        if not candidate.exists():
+            continue
+        try:
+            database = Database.open_readonly(candidate)
+        except RuntimeError:
+            continue
+        try:
+            if database.connection.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone():
+                return candidate
+        finally:
+            database.connection.close()
+    return None
+
+
+def _run_report(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    try:
+        config = load_config(args.config)
+    except ValueError as exc:
+        parser.error(str(exc))
+    data_dir = args.data_dir if args.data_dir is not None else config.data_dir
+    path = _find_run_database(data_dir, args.run_id)
+    if path is None:
+        print(json.dumps({"error": f"unknown run: {args.run_id}"}, indent=2))
+        return
+    database = Database.open_readonly(path)
+    try:
+        payload = build_report(database, args.run_id).to_dict()
+    finally:
+        database.connection.close()
+    payload["database"] = str(path)
+    if args.sensitivity_latency_ms is not None:
+        if args.start is None or args.end is None:
+            parser.error("--sensitivity-latency-ms requires --from and --to")
+        try:
+            latencies = [int(part) for part in args.sensitivity_latency_ms.split(",") if part.strip()]
+        except ValueError:
+            parser.error("--sensitivity-latency-ms must be comma-separated integers")
+        if not latencies or any(latency < 0 for latency in latencies):
+            parser.error("--sensitivity-latency-ms needs at least one non-negative integer")
+        start = _parse_instant(parser, "--from", args.start)
+        end = _parse_instant(parser, "--to", args.end)
+        source = data_dir / DEFAULT_DATABASE_NAME
+        try:
+            rows = build_sensitivity(config, source, start, end, latencies)
+        except (FileNotFoundError, RuntimeError) as exc:
+            parser.error(str(exc))
+        payload["sensitivity"] = [asdict(row) for row in rows]
+        payload["sensitivity_note"] = "all requested latencies are listed in request order; none is selected as best"
+    print(json.dumps(payload, indent=2))
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -185,6 +246,9 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.command == "status":
         _run_status(parser, args)
+        return
+    if args.command == "report":
+        _run_report(parser, args)
         return
     if args.command == "replay":
         _run_replay(parser, args)
