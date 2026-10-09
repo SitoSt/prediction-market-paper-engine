@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from prediction_engine.analysis import build_report, build_sensitivity
+from prediction_engine.analysis.compare import compare_strategies
 from prediction_engine.config import load_config
 from prediction_engine.replay import ReplayRunner, load_replay_items
 from prediction_engine.service import (
@@ -20,6 +21,12 @@ from prediction_engine.service import (
 )
 from prediction_engine.storage import Database, MarketRepository
 from prediction_engine.strategies import config_fingerprint
+from prediction_engine.strategies.registry import (
+    DEFAULT_USER_DIRECTORY,
+    RegistryError,
+    StrategyRegistry,
+    build_registry,
+)
 from prediction_engine.venues.transports import HttpxTransport, WebsocketsTransport
 
 
@@ -31,6 +38,20 @@ def _non_negative_float(value: str) -> float:
     if parsed < 0:
         raise argparse.ArgumentTypeError("must be non-negative")
     return parsed
+
+
+def _add_registry_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--strategies-dir", type=Path, default=DEFAULT_USER_DIRECTORY,
+                        help="directory of user strategy .py files (default: ./strategies_user); runs local code with your privileges")
+    parser.add_argument("--strategy-module", action="append", default=[], metavar="PATH.py:ClassName",
+                        help="also register this strategy class (repeatable); runs local code with your privileges")
+
+
+def _registry(parser: argparse.ArgumentParser, args: argparse.Namespace) -> StrategyRegistry:
+    try:
+        return build_registry(args.strategies_dir, args.strategy_module)
+    except RegistryError as exc:
+        parser.error(str(exc))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -52,6 +73,19 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--config", type=Path, default=None, help="path to a TOML configuration file")
     replay.add_argument("--data-dir", type=Path, default=None, help="directory holding paper.db; the replay run is written beside it")
     replay.add_argument("--run-id", default=None, help="replay run id (default derived from the range and config)")
+    replay.add_argument("--strategy", default=None, help="replay ONLY this registered strategy (see `strategies`); default replays the built-ins together")
+    _add_registry_options(replay)
+    strategies = commands.add_parser("strategies", help="list registered strategies")
+    strategies.add_argument("--json", action="store_true", help="machine-readable output")
+    _add_registry_options(strategies)
+    compare = commands.add_parser("compare", help="replay one range once per strategy and print a side-by-side JSON comparison")
+    compare.add_argument("--strategies", required=True, help="comma-separated strategy names, reported in this order")
+    compare.add_argument("--from", dest="start", required=True, help="range start (ISO-8601 with timezone)")
+    compare.add_argument("--to", dest="end", required=True, help="range end (ISO-8601 with timezone)")
+    compare.add_argument("--config", type=Path, default=None, help="path to a TOML configuration file")
+    compare.add_argument("--data-dir", type=Path, default=None, help="directory holding paper.db")
+    compare.add_argument("--output-dir", type=Path, default=None, help="keep the per-strategy replay databases here (default: temporary)")
+    _add_registry_options(compare)
     report = commands.add_parser("report", help="summarize a paper run")
     report.add_argument("--run-id", required=True)
     report.add_argument("--config", type=Path, default=None, help="path to a TOML configuration file")
@@ -161,7 +195,17 @@ def _run_replay(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
     except ValueError as exc:
         parser.error(str(exc))
     data_dir = args.data_dir if args.data_dir is not None else config.data_dir
+    strategy = None
+    if args.strategy is not None:
+        try:
+            strategy = _registry(parser, args).create(args.strategy, config.strategy)
+        except RegistryError as exc:
+            parser.error(str(exc))
+    elif args.strategy_module:
+        parser.error("--strategy-module only registers a class; select it with --strategy NAME")
     run_id = args.run_id or f"replay-{start:%Y%m%dT%H%M%S}-{config_fingerprint(config)[:8]}"
+    if strategy is not None and args.run_id is None:
+        run_id = f"replay-{strategy.name}-{start:%Y%m%dT%H%M%S}-{config_fingerprint(config)[:8]}"
     target = data_dir / f"{run_id}.db"
     try:
         source = Database.open_readonly(data_dir / DEFAULT_DATABASE_NAME)
@@ -171,8 +215,9 @@ def _run_replay(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
         markets = MarketRepository(source).load_all()
         runner = ReplayRunner(
             config, markets=markets, database_path=target, run_id=run_id,
+            strategies=[strategy] if strategy is not None else None,
             metrics={"source_database": DEFAULT_DATABASE_NAME, "range_start": start.isoformat(), "range_end": end.isoformat(),
-                     "speed": args.speed},
+                     "speed": args.speed, **({"strategy": strategy.name} if strategy is not None else {})},
         )
         asyncio.run(runner.run(load_replay_items(source, start, end), args.speed, started_at=start))
     except FileExistsError as exc:
@@ -182,6 +227,36 @@ def _run_replay(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
     summary = _status_payload(target, run_id)
     summary["database"] = str(target)
     print(json.dumps(summary, indent=2))
+
+
+def _run_strategies(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    registry = _registry(parser, args)
+    rows = [{"name": name, "source": registry.source(name)} for name in registry.names()]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    for row in rows:
+        print(f"{row['name']}\t{row['source']}")
+
+
+def _run_compare(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    start = _parse_instant(parser, "--from", args.start)
+    end = _parse_instant(parser, "--to", args.end)
+    if end < start:
+        parser.error("--to must not be earlier than --from")
+    try:
+        config = load_config(args.config)
+    except ValueError as exc:
+        parser.error(str(exc))
+    registry = _registry(parser, args)
+    names = [part.strip() for part in args.strategies.split(",") if part.strip()]
+    data_dir = args.data_dir if args.data_dir is not None else config.data_dir
+    try:
+        payload = compare_strategies(
+            config, data_dir / DEFAULT_DATABASE_NAME, start, end, names, registry, output_dir=args.output_dir)
+    except (RegistryError, ValueError, FileNotFoundError, FileExistsError, RuntimeError) as exc:
+        parser.error(str(exc))
+    print(json.dumps(payload, indent=2))
 
 
 def _find_run_database(data_dir: Path, run_id: str) -> Path | None:
@@ -252,5 +327,11 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.command == "replay":
         _run_replay(parser, args)
+        return
+    if args.command == "strategies":
+        _run_strategies(parser, args)
+        return
+    if args.command == "compare":
+        _run_compare(parser, args)
         return
     parser.error(f"{args.command} service is not implemented")
