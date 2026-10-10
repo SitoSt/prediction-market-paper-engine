@@ -65,3 +65,51 @@ Candidatas (NO verificadas en esta sesión; por conocimiento general):
 2. **Cambio barato en el colector (sin decidir; pedir confirmación al usuario antes de tocar nada):** dejar de re-muestrear pools sin actividad (p. ej. por `transactions.m5`) para liberar presupuesto de peticiones. No reiniciar el colector sin necesidad (pierde el seguimiento en memoria).
 3. Si el sondeo 2 es positivo: brainstorming (ruta arquitectónica) para un normalizador/backfill on-chain que alimente el mismo simulador, con spec escrito antes del plan.
 4. Hacer copia (`sqlite3 data/memecoin.db ".backup copia.db"`) antes de cualquier evaluación.
+
+## Piloto BigQuery y coste por tamaño de ticket (10-oct-2026)
+
+**Piloto (pool PumpSwap GIGACRAFT/SOL `CcZjWv…`, 18:19–20:00 UTC del 9-oct):** 241 instrucciones del programa `pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA` (validado por resultado) filtradas en `Instructions` por la dirección del pool en `accounts`; saldos de `Transactions.post_token_balances` donde `owner` = pool (una vault por mint, WSOL y token). Reconstrucción vs 94 snapshots de GeckoTerminal: precio mediana −0,29 % (p90 0,29 %); reserva USD mediana +2,0 % (p90 2,3 %, desviación estable, causa no verificada). Coste ~20 GB de escaneo como máximo (≈2 % de la cuota). Scripts: `spikes/2026-10-10-bigquery-pilot-compare.py` (usa JSON en scratchpad, no conservados). **Límites:** un solo pool de PumpSwap (7 % de los snapshots); pump.fun (83 %) usa curva de bonding con reservas virtuales, sin probar; el pool murió a los pocos minutos.
+
+**Coste ida y vuelta (`spikes/2026-10-10-roundtrip-cost.py`)**, con las comisiones por defecto del proyecto (`dex_fee_rate` 0,5 %, red 0,05 $/tx; **suposiciones, no comisiones verificadas de PumpSwap/pump.fun**) y la convención del simulador (cada orden contra las reservas del snapshot, impacto en ambas patas). Suelo solo comisiones: 2,0 % @10 $, 1,2 % @50 $, 1,0 % @250 $. Conservador, % del ticket:
+
+| liquidez USD | 10 $ | 25 $ | 50 $ | 100 $ |
+|---|---|---|---|---|
+| 2.500 | 3,6 | 5,3 | 8,9 | 15,9 |
+| 5.000 | 2,8 | 3,4 | 5,1 | 8,8 |
+| 10.000 | 2,4 | 2,4 | 3,2 | 5,0 |
+| 20.000 | 2,2 | 1,9 | 2,2 | 3,1 |
+
+Liquidez de los 6.742 pools de Solana (último snapshot): mediana ~2.500 $; ≥5.000 $ solo el 14 %, ≥10.000 $ el 10 %, ≥20.000 $ el 8 %. Ticket máximo con coste ≤5 %: ~48 $ con 5 k$ de liquidez, ~99 $ con 10 k$, ~202 $ con 20 k$. El coste no incluye el riesgo de rug ni el movimiento de precio entre decisión y fill. Un test de 1–2 días es exploratorio: no sustituye los criterios de `memecoin-go-no-go.md`.
+
+### Costes y callejones sin salida de BigQuery (10-oct-2026, tras el piloto)
+
+Cuota gastada hasta aquí: ~45 GB de 1 TB/mes. Medido (dry-run o facturado real):
+- Program IDs validados por resultado: pump.fun `6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P` (29 k instrucciones en 10 min) y PumpSwap `pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA` (145 k en 10 min, incluye pools viejos).
+- `Instructions`, 1 día: PumpSwap 26 GB, pump.fun 7,3 GB (firma, ts, accounts). **Solo trae instrucciones de nivel superior**: no hay inner instructions ni eventos con reservas (el `data` son los argumentos de la orden).
+- `Token Transfers`: **descartada**: las filas de las firmas del piloto traen `value` y `mint` NULL y no son las patas del swap.
+- `Transactions` (única fuente de reservas por `pre/post_token_balances`): una ventana de 1 h cuesta como el día completo en las columnas de balances (partición diaria): ~146 GB (solo post) o 253 GB (pre+post) por día sin filtro. El filtro `signature IN (…)` sí poda (clúster): 241 firmas = 17,7 GB facturados (= la cota del dry-run, que es fiable aquí). No se midió cómo escala el coste con miles de firmas.
+- Consecuencia: el backfill de reservas es caro por día y hay que hacerlo en lotes planificados (ventanas muestreadas, solo `post_token_balances`, listas de firmas por lote), midiendo antes con dry-run. Para pump.fun (curva) las reservas reales deberían salir de saldos del token account de la curva y de `balance_changes` (SOL); las virtuales serían real + constantes: **hipótesis sin probar**.
+
+### Escalón 1 (10-oct-2026): una hora de instrucciones de pump.fun y PumpSwap
+
+Ventana 9-oct 12:00–13:00 UTC, `Instructions` agrupada por (programa, longitud de `data`, nº de cuentas). **Facturado ~7,3 GB** (dos ejecuciones de 3,63 GB: la segunda no salió de caché; acumulado del spike ≈ 52 GB de 1 TB). Todo es de nivel superior (no hay inner instructions).
+
+El tipo de instrucción se identifica **localmente** decodificando base58 los primeros 8 bytes de `data` y comparando con `sha256("global:<nombre>")[:8]` (Anchor); en SQL no se puede decodificar base58 sin una UDF JavaScript (posible en BigQuery, sin probar). Reconocido ~96 % tras ampliar la lista de nombres (`create_v2`, `buy_exact_sol_in`, `buy_v2`, `sell_v2`…).
+
+En esa hora (cifras de instrucciones, no de monedas distintas salvo indicación):
+- pump.fun: 1.962 `create_v2` + 7 `create` (monedas nuevas), 8 `migrate` (graduaciones a PumpSwap), ~134 k `buy_exact_sol_in`, ~47 k `sell`, ~10 k `sell_v2`.
+- PumpSwap: 110 `create_pool`, 161 `withdraw` (retirada de liquidez; incluye pools viejos), ~810 k buy/sell.
+- Lectura (sin confirmar): solo ~0,4 % de las monedas nacidas en la hora se graduaron en ella; no es una tasa de graduación fiable (las recién nacidas no han tenido tiempo).
+
+Implicación: el **rug por retirada de liquidez** (PumpSwap `withdraw`) y el **volcado del creador** en pump.fun (ventas de la cartera que ejecutó `create_v2`) se podrían medir con `Instructions` (7–26 GB por día) sin reconstruir reservas (153 GB). Falta comprobar: qué cuenta de `accounts` es el pool y cuál el creador/usuario en cada instrucción, y filtrar por discriminador dentro de BigQuery con una UDF JS.
+
+## Giro a monedas consolidadas (10-oct-2026, decisión del usuario) y primer backtest exploratorio
+
+El usuario decidió evitar monedas recién nacidas (mayor riesgo de rug) e ir a monedas medianas o grandes consolidadas; más adelante, estudiar el seguimiento de carteras grandes. El escalón 1b (medir rugs de recién nacidas) queda aparcado.
+
+**Paso 1 (universo):** el colector no tiene consolidadas: de 9.346 pools, solo 1 en Solana y 0 en Base cumplen edad ≥ 12 h, liquidez ≥ 20 k$, volumen 24 h ≥ 50 k$ y ≥ 500 tx (solo ve `new_pools`). Universo alternativo: GeckoTerminal `/networks/solana/pools?sort=h24_volume_usd_desc` (páginas 1–9; la 10 dio 429): 175 pools; los de más volumen son pools de PumpSwap de < 2 días con volúmenes enormes y liquidez 0 (sospechosos). Filtro ≥ 14 días, liquidez ≥ 200 k$, base no stable/SOL: 20 pools, 15 tokens (PUMP, BP, RAY, ZEC, SPCX, HYPE, JUP, GRIFFAIN, STONK, GOOGLx, wNEAR, ORCA, CYBERLEEK, JEANPHIL, STRK; varios no son memes).
+
+**Paso 2 (backtest, `spikes/2026-10-10-consolidated-ohlcv-backtest.py`, reglas fijadas antes de ejecutar):** velas de 15 min (~10 días por pool), entrada en la apertura de la vela siguiente, stop −10 % / take profit +20 % / cierre a 24 h, coste 2,5 % ida y vuelta, stop primero si ambos en la misma vela. Señales: ruptura (cierre > máximo de 4 h) y caída (−5 % en 1 h) frente a entrada al azar con las mismas salidas.
+- Principal: ruptura n=441 media neta −2,39 %; caída n=182 −1,90 %; azar n=575 −2,55 %; diferencias con el azar +0,16 % (IC95 −1,02/+1,33) y +0,65 % (IC95 −1,36/+2,81).
+- Sensibilidad (stop −5 % / tp +10 %): ruptura −2,47 %, caída −3,05 %, azar −2,40 %; diferencias −0,07 % y −0,65 %, IC que incluyen 0.
+- **Lectura: no se detecta ventaja; el resultado neto ≈ el coste.** Cautelas: 15 pools y ~10 días; universo elegido por volumen de hoy (sesgo de supervivencia); operaciones solapadas (los IC son optimistas, demasiado estrechos); incluye tokens que no son memes; los fills en el stop son optimistas ante gaps; el coste del 2,5 % es una suposición. No es evidencia ni a favor ni en contra de ninguna estrategia.
