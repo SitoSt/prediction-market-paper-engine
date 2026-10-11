@@ -33,7 +33,7 @@ recolector (ya existe) -> meme_snapshots
           is_eligible + exit_reason + MemeEngine + simulator (ya existen)
 ```
 
-- **Bucle en vivo (paper):** un servicio cada N minutos toma los snapshots nuevos y elegibles, pide juicios al proveedor, los guarda y deja que `AgentGated` actúe sobre ellos. Debe ser el mismo camino que el replay: el replay lee los juicios guardados y no hace llamadas, así queda determinista.
+- **Bucle en vivo (paper):** un servicio cada N minutos toma los snapshots nuevos y elegibles, pide juicios al proveedor, los guarda y deja que `AgentGated` actúe sobre ellos. Debe ser el mismo camino que el replay: el replay lee los juicios guardados y no hace llamadas, así queda determinista. Para proveedores puros como `rules`, el replay recalcula el veredicto en lugar de leer `meme_judgments`.
 - **Ronda estructurada, no charla libre.** Cada rol emite un veredicto con formato fijo (probabilidad de rug, calidad del pool, momentum, argumento en contra) y una función de código los agrega con reglas fijadas de antemano. Roles iniciales: auditor de rug, analista de pool/momentum y escéptico. Cuesta menos, se mide y evita que los agentes se contagien entre sí.
 - **Sin acceso a futuro.** Un juicio solo ve el estado de su snapshot y lo anterior.
 
