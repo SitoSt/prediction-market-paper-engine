@@ -200,4 +200,4 @@ class CoinGeckoClient:
 
     async def check_pool(self, pool_address: str) -> SecondaryResult:
         """Thin wrapper over `check_pools`. Never raises."""
-        return (await self.check_pools([pool_address]))[pool_address]
+        return (await self.check_pools([pool_address])).get(pool_address) or SecondaryResult(SecondaryStatus.UNAVAILABLE)

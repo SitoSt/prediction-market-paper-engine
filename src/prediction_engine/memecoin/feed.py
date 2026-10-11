@@ -71,7 +71,6 @@ class Feed:
         self._passed: list[str] = []
         self._pending: list[list[str]] = []
         self._photo_id: int | None = None
-        self._good_passed: int | None = None            # passers of the photo the universe came from
         self._coverage_day: date | None = None
 
     def start(self) -> None:
@@ -82,9 +81,9 @@ class Feed:
         if latest is None:
             self._next_refresh = now                        # no photo yet: take one immediately
         else:
-            good = self._store.last_good_photo()            # a collapsed photo (schema drift) is evidence, not a universe
+            good = self._store.latest_accepted_photo()      # a collapsed photo (schema drift) is evidence, not a universe
             if good is not None:
-                self._photo_id, self._good_passed = good.photo_id, good.tokens_passed
+                self._photo_id = good.photo_id
                 self._passed = self._store.passed_mints(good.photo_id)
                 self._apply_universe()
             refresh = COLLAPSE_RETRY_SECONDS if good is None or good.photo_id != latest.photo_id \
@@ -196,6 +195,7 @@ class Feed:
             return None
         self._next_refresh = now + timedelta(seconds=UNIVERSE_RETRY_SECONDS)     # until the photo is safely stored
         try:
+            previous = self._store.latest_photo()           # the immediately preceding photo, collapsed or not
             photo_id = self._store.save_photo(now, list(evaluations.values()), raw_by_mint,
                                               rule_description(self._settings))  # stored even if pinning fails later
         except (asyncio.CancelledError, sqlite3.Error):
@@ -204,13 +204,13 @@ class Feed:
             self.stats["universe_errors"] += 1
             self._logger.warning("event=feed_universe_error error_type=%s", type(error).__name__)
             return None
-        if is_collapse(len(raw_by_mint), self._good_passed):
+        if is_collapse(len(raw_by_mint), previous.tokens_passed if previous else None):
             self.stats["universe_collapse"] += 1            # keep the previous universe and pins; the photo stays as evidence
             self._next_refresh = now + timedelta(seconds=COLLAPSE_RETRY_SECONDS)
             self._logger.warning("event=feed_universe_collapse passed=%d previous=%d", len(raw_by_mint),
-                                 self._good_passed or 0)
+                                 previous.tokens_passed if previous else 0)
             return photo_id
-        self._photo_id, self._good_passed = photo_id, len(raw_by_mint)
+        self._photo_id = photo_id
         self._passed = sorted(raw_by_mint)
         self._pending = [self._passed[i:i + MAX_PER_CALL] for i in range(0, len(self._passed), MAX_PER_CALL)]
         self._next_refresh = now + timedelta(seconds=self._settings.universe_refresh_seconds)

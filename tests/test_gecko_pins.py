@@ -424,3 +424,12 @@ async def test_pin_tokens_drops_invalid_mints_and_invalid_candidate_pools(tmp_pa
     assert dex.requests == [] and repo.pins() == {}
     assert http.calls[0][0].endswith(f"/tokens/multi/{VALID_A}?include=top_pools")
     db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.strict_addresses
+async def test_check_pool_returns_unavailable_for_an_invalid_address_and_makes_no_request(tmp_path):
+    db = Database.open(tmp_path / "m.db")
+    gecko, http, _, _ = make_gecko(db, {"data": []})
+    assert (await gecko.check_pool("bad/x")).status is SecondaryStatus.UNAVAILABLE and http.calls == []
+    db.close()

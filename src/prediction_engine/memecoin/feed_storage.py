@@ -18,7 +18,7 @@ def _ts(value: datetime) -> str:
 
 
 def is_collapse(passed: int, previous_passed: int | None) -> bool:
-    """A photo that passed nobody, or fewer than half of a previous photo that had at least ten passers."""
+    """A photo that passed nobody, or fewer than half of the immediately preceding photo when that had >= 10 passers."""
     if passed == 0:
         return True
     return previous_passed is not None and previous_passed >= 10 and passed * 2 < previous_passed
@@ -77,16 +77,16 @@ class FeedRepository:
             return None
         return PhotoRow(row["photo_id"], datetime.fromisoformat(row["taken_at"]), row["tokens_seen"], row["tokens_passed"])
 
-    def last_good_photo(self) -> PhotoRow | None:
-        """The newest photo that is not a collapse relative to the photo applied before it (oldest first walk)."""
-        good: PhotoRow | None = None
-        rows = self.database.connection.execute("SELECT * FROM universe_photos ORDER BY taken_at, photo_id")
-        for row in rows:
-            photo = PhotoRow(row["photo_id"], datetime.fromisoformat(row["taken_at"]), row["tokens_seen"],
-                             row["tokens_passed"])
-            if not is_collapse(photo.tokens_passed, good.tokens_passed if good else None):
-                good = photo
-        return good
+    def latest_accepted_photo(self) -> PhotoRow | None:
+        """The newest photo that is not a collapse relative to its immediate predecessor; None if there is none."""
+        rows = self.database.connection.execute("SELECT * FROM universe_photos ORDER BY taken_at, photo_id").fetchall()
+        photos = [PhotoRow(r["photo_id"], datetime.fromisoformat(r["taken_at"]), r["tokens_seen"], r["tokens_passed"])
+                  for r in rows]
+        for index in range(len(photos) - 1, -1, -1):
+            previous = photos[index - 1].tokens_passed if index > 0 else None
+            if not is_collapse(photos[index].tokens_passed, previous):
+                return photos[index]
+        return None
 
     def passed_mints(self, photo_id: int) -> list[str]:
         rows = self.database.connection.execute(

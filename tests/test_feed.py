@@ -982,24 +982,77 @@ async def test_a_photo_with_less_than_half_of_the_previous_passers_is_a_collapse
 
 
 @pytest.mark.asyncio
-async def test_start_after_a_collapsed_photo_uses_the_earlier_photo(tmp_path):
+async def test_start_walks_back_to_the_newest_photo_that_is_not_a_collapse_of_its_predecessor(tmp_path):
+    names = [f"mint{i}" for i in range(70)]
     db, clock = Database.open(tmp_path / "m.db"), Clock()
-    seed_mixed_photo(db, NOW - timedelta(hours=3), ten_mints(), [], ten_pins())
-    seed_mixed_photo(db, NOW - timedelta(hours=2), [], [f"x{i}" for i in range(30)])           # 0 passers
-    seed_mixed_photo(db, NOW - timedelta(minutes=30), ten_mints()[:3], ten_mints()[3:])      # 3 of 10: below half
-    jupiter = FakeJupiter([[jup(m) for m in ten_mints()]])
+    seed_mixed_photo(db, NOW - timedelta(hours=3), names, [], {m: "p" + m[1:] for m in names})
+    seed_mixed_photo(db, NOW - timedelta(minutes=30), names[:20], names[20:])           # 70 -> 20: a collapse
+    jupiter = FakeJupiter([[jup(m) for m in names[:20]]])
     feed, _, _, _ = make_feed(tmp_path, universe=False, db=db, clock=clock, jupiter=jupiter, gecko=FakeGecko(),
-                              dex_script=[[ref_item()]])
+                              dex_script=[[ref_item()]] * 3)
     feed.start()
-    assert len(feed._mint_of) == 10                                           # the 10-passer photo, with its pins
-    await feed.step()
-    assert jupiter.calls == 0                                                 # latest photo + 1 h is not yet due
+    assert len(feed._mint_of) == 70                                           # the 70-passer photo, with its pins
     clock.advance(1799)
     await feed.step()
-    assert jupiter.calls == 0
-    clock.advance(1)
+    assert jupiter.calls == 0                                                 # latest photo + 1 h is not yet due
+    clock.advance(1801)
     await feed.step()
     assert jupiter.calls == 1
+    seed_mixed_photo(db, NOW + timedelta(hours=1), names[:20], names[20:], {m: "p" + m[1:] for m in names[:20]})
+    again, _, _, _ = make_feed(tmp_path / "b", universe=False, db=db, clock=clock, jupiter=FakeJupiter([]),
+                               gecko=FakeGecko(), dex_script=[])
+    again.start()
+    assert len(again._mint_of) == 20                                          # [70, 20, ..., 20]: the last 20 is accepted
+
+
+@pytest.mark.asyncio
+async def test_a_lasting_drop_is_a_collapse_once_and_then_the_new_baseline(tmp_path):
+    names = [f"mint{i}" for i in range(70)]
+    db, clock = Database.open(tmp_path / "m.db"), Clock()
+    seed_mixed_photo(db, NOW - timedelta(hours=7), names, [], {m: "p" + m[1:] for m in names})
+    drop = [jup(m) for m in names[:20]] + [jup(m, liquidity=10) for m in names[20:]]
+    feed, _, _, _ = make_feed(tmp_path, universe=False, db=db, clock=clock, jupiter=FakeJupiter([drop, drop]),
+                              gecko=FakeGecko(), dex_script=[[ref_item()]] * 5)
+    feed.start()
+    await feed.refresh_universe()
+    assert feed.stats["universe_collapse"] == 1 and len(feed._mint_of) == 70 and not feed.pins_pending
+    await feed.refresh_universe()
+    assert feed.stats["universe_collapse"] == 1 and feed.pins_pending       # 20 -> 20 is accepted
+
+
+@pytest.mark.asyncio
+async def test_the_baseline_does_not_freeze_after_a_drop_below_ten_passers(tmp_path):
+    names = [f"mint{i}" for i in range(20)]
+    db, clock = Database.open(tmp_path / "m.db"), Clock()
+    seed_mixed_photo(db, NOW - timedelta(hours=7), names, [], {m: "p" + m[1:] for m in names})
+    nine = [jup(m) for m in names[:9]] + [jup(m, liquidity=10) for m in names[9:]]
+    feed, db, _, clock = make_feed(tmp_path, universe=False, db=db, clock=clock, jupiter=FakeJupiter([nine] * 30),
+                                   gecko=FakeGecko(), dex_script=[[ref_item()]] * 5)
+    feed.start()
+    await feed.refresh_universe()
+    assert feed.stats["universe_collapse"] == 1 and len(feed._mint_of) == 20     # 20 -> 9 is a collapse
+    await feed.refresh_universe()
+    assert feed.stats["universe_collapse"] == 1 and feed.pins_pending            # 9 -> 9 is accepted
+    while feed.pins_pending:
+        await feed.step()
+        clock.advance(1)
+    assert set(feed._mint_of.values()) == set(names[:9])                         # the sweep is the 9 passers
+    for _ in range(5):
+        await feed.refresh_universe()
+    assert feed.stats["universe_collapse"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_photo_with_no_passers_is_a_collapse_every_time(tmp_path):
+    db, clock = Database.open(tmp_path / "m.db"), Clock()
+    seed_mixed_photo(db, NOW - timedelta(hours=7), ten_mints(), [], ten_pins())
+    dead = [jup(f"x{i}", liquidity=10) for i in range(20)]
+    feed, _, _, _ = make_feed(tmp_path, universe=False, db=db, clock=clock, jupiter=FakeJupiter([dead] * 3),
+                              gecko=FakeGecko(), dex_script=[])
+    feed.start()
+    for _ in range(3):
+        await feed.refresh_universe()
+    assert feed.stats["universe_collapse"] == 3 and len(feed._mint_of) == 10 and photo_count(db) == 4
 
 
 @pytest.mark.asyncio
