@@ -8,7 +8,9 @@ from typing import NamedTuple
 
 from prediction_engine.storage import Database
 
+from .secondary import SecondaryStatus
 from .universe import Evaluation
+from .verification import PoolWatch, VerifyState
 
 
 def _ts(value: datetime) -> str:
@@ -98,3 +100,34 @@ class FeedRepository:
         self.database.connection.execute(
             """INSERT INTO api_call_counter(month, provider, calls) VALUES (?, ?, ?)
                ON CONFLICT(month, provider) DO UPDATE SET calls = calls + ?""", (month, provider, n, n))
+
+    def save_watch(self, watch: PoolWatch) -> None:
+        def opt(value: datetime | None) -> str | None:
+            return None if value is None else _ts(value)
+
+        self.database.connection.execute(
+            """INSERT OR REPLACE INTO feed_watch_state(network, pool_address, mint, last_attempt, last_seen,
+               consecutive_misses, verify_state, verify_started, dead_since, last_secondary, last_secondary_status,
+               secondary_checks) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (watch.network, watch.pool_address, watch.mint, opt(watch.last_attempt), opt(watch.last_seen),
+             watch.consecutive_misses, watch.state.value, opt(watch.verify_started), opt(watch.dead_since),
+             opt(watch.last_secondary),
+             None if watch.last_secondary_status is None else watch.last_secondary_status.value,
+             watch.secondary_checks))
+
+    def load_watches(self) -> dict[tuple[str, str], PoolWatch]:
+        def opt(value: str | None) -> datetime | None:
+            return None if value is None else datetime.fromisoformat(value)
+
+        watches = {}
+        for row in self.database.connection.execute("SELECT * FROM feed_watch_state ORDER BY network, pool_address"):
+            status = row["last_secondary_status"]
+            watches[(row["network"], row["pool_address"])] = PoolWatch(
+                network=row["network"], pool_address=row["pool_address"], mint=row["mint"],
+                last_attempt=opt(row["last_attempt"]), last_seen=opt(row["last_seen"]),
+                consecutive_misses=row["consecutive_misses"], state=VerifyState(row["verify_state"]),
+                verify_started=opt(row["verify_started"]), dead_since=opt(row["dead_since"]),
+                last_secondary=opt(row["last_secondary"]),
+                last_secondary_status=None if status is None else SecondaryStatus(status),
+                secondary_checks=row["secondary_checks"])
+        return watches
