@@ -82,6 +82,11 @@ class Feed:
         self._started = True
         self._fill_coverage(now)
 
+    @property
+    def pins_pending(self) -> bool:
+        """True while queued pin chunks of the current photo are still waiting for a step."""
+        return bool(self._pending)
+
     def use_universe(self, pins: dict[str, str]) -> None:
         """mint -> pinned pool address. Replaces the sweep set; keeps watch state of pools that stay."""
         self._mint_of = {(NETWORK, pool): mint for mint, pool in pins.items()}
