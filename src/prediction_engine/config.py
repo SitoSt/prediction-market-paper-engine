@@ -130,6 +130,8 @@ class MemecoinSettings(StrictModel):
     network_fee_sol: float = Field(default=0.0002, ge=0)
     account_deposit_sol: float = Field(default=0.00149, ge=0)
     operator_rug_rate: float = Field(default=0.02, ge=0, le=1)   # v2 only; ASSUMPTION (E6), V1 keeps rug_rate=0.10
+    # operator v2 strategies (plan A2): thresholds are constants in memecoin/slots.py and strategies_v2.py
+    v2_null_seed: int | None = None    # NO default on purpose: fixed in the v2 preregistration commit
     # operator v2 feed (plan B; Solana only; a-priori starting values, never swept)
     jupiter_api_key: SecretStr | None = None
     coingecko_demo_api_key: SecretStr | None = None

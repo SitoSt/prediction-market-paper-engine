@@ -7,10 +7,12 @@ from memecoin_helpers import NOW, make_snapshot
 from prediction_engine.config import MemecoinSettings
 from prediction_engine.memecoin.strategies import (
     STRATEGY_NAMES,
+    V2_STRATEGY_NAMES,
     NewPoolMomentum,
     NoTrade,
     RandomEligible,
     build_strategy,
+    build_strategy_v2,
 )
 from prediction_engine.memecoin.strategy import (
     Enter,
@@ -120,3 +122,29 @@ def test_registry():
 def test_hold_time_uses_snapshot_receipt_time_not_the_wall_clock():
     opened = NOW - timedelta(days=30)
     assert exit_reason(position(opened_at=opened), make_snapshot(price="0.0101"), S) == "max_hold"
+
+
+def no_universe(_at):
+    return frozenset()
+
+
+def test_v2_registry_names_and_build():
+    assert V2_STRATEGY_NAMES == ("breakout_24h", "dip_reversion", "random_eligible_v2", "no_trade")
+    assert not {"new_pool_momentum", "agent_gated_rules", "random_eligible"} & set(V2_STRATEGY_NAMES)
+    settings = MemecoinSettings(v2_null_seed=7)
+    for name in V2_STRATEGY_NAMES:
+        strategy = build_strategy_v2(name, settings, universe=no_universe)
+        assert strategy.name == name and strategy.version and strategy.drain_signals() == []
+    with pytest.raises(ValueError, match="unknown v2 strategy"):
+        build_strategy_v2("new_pool_momentum", settings, universe=no_universe)
+
+
+def test_the_v2_null_needs_an_explicit_seed():
+    assert MemecoinSettings().v2_null_seed is None
+    with pytest.raises(ValueError, match="v2_null_seed"):
+        build_strategy_v2("random_eligible_v2", MemecoinSettings(), universe=no_universe)
+
+
+def test_v1_registry_does_not_know_v2_names():
+    with pytest.raises(ValueError, match="unknown meme coin strategy"):
+        build_strategy("breakout_24h", S)

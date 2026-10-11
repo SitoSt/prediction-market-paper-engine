@@ -10,6 +10,15 @@ from prediction_engine.config import MemecoinSettings
 
 from .agents import JudgmentProvider, ProviderError, RulesProvider
 from .models import PoolSnapshot, usd
+from .strategies_v2 import (
+    Breakout24h,
+    DipReversion,
+    NoTradeV2,
+    RandomEligibleV2,
+    SolUsdSource,
+    UniverseSource,
+    V2Strategy,
+)
 from .strategy import (
     Action,
     Enter,
@@ -118,3 +127,21 @@ def build_strategy(name: str, settings: MemecoinSettings) -> MemeStrategy:
     if factory is None:
         raise ValueError(f"unknown meme coin strategy: {name!r} (available: {', '.join(STRATEGY_NAMES)})")
     return factory(settings)
+
+
+V2_STRATEGY_NAMES = (Breakout24h.name, DipReversion.name, RandomEligibleV2.name, NoTradeV2.name)
+_V2_FACTORIES = {Breakout24h.name: Breakout24h, DipReversion.name: DipReversion, NoTradeV2.name: NoTradeV2}
+
+
+def build_strategy_v2(
+    name: str, settings: MemecoinSettings, *, universe: UniverseSource, sol_usd: SolUsdSource | None = None,
+) -> V2Strategy:
+    """Operator v2 strategies only (council 2026-10-11). V1 names are not v2 strategies."""
+    if name == RandomEligibleV2.name:
+        if settings.v2_null_seed is None:
+            raise ValueError("v2_null_seed must be set explicitly (it is fixed in the v2 preregistration)")
+        return RandomEligibleV2(seed=settings.v2_null_seed, universe=universe, sol_usd=sol_usd)
+    factory = _V2_FACTORIES.get(name)
+    if factory is None:
+        raise ValueError(f"unknown v2 strategy: {name!r} (available: {', '.join(V2_STRATEGY_NAMES)})")
+    return factory(universe=universe, sol_usd=sol_usd)
