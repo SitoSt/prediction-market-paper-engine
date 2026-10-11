@@ -16,16 +16,18 @@
 - Money and quantities are `Decimal`; config floats become Decimals through `models.usd(...)` (`Decimal(str(x))`). Timestamps are tz-aware UTC.
 - The V1 engine (`engine.py`), `strategy.py`, `strategies.py`, `replay.py` and their tests must not change behaviour (suite stays green: 695 tests at start; `ruff check src tests` keeps only its 3 pre-existing warnings: `config.py` I001, `database.py` I001 and UP037).
 - Starting values (fixed a priori, never swept): stop −10 %, partial 50 % at +15 %, trailing 10 % from the observed peak, stop to break-even after the partial, cap +50 %, max hold 24 h (48 h after the partial), re-entry cooldown 24 h, entry price deviation cap 5 %, capital 0.2 SOL, entry size 0.025 SOL, cash reserve 0.08 SOL, open-risk ≤ 50 % of capital with price risk counted as 50 % of each entry, size ≤ 1 % of pool liquidity, halt at 20 % drawdown, network fee 0.0002 SOL per swap, token-account deposit 0.00149 SOL (locked, returned on full close).
-- A fill is on the first snapshot of the same pool at or after `decided_at + latency_seconds`. A protective sell (stop, trailing, break-even) never fills better than its level; an objective sell (partial, cap) has no floor.
+- A fill is on the first snapshot of the same pool at or after `decided_at + latency_seconds`. A protective sell (stop, trailing, break-even) never fills better than its level, counting the DEX fee (net proceeds ≤ `quantity * level * (1 - dex_fee_rate)`); an objective sell (partial, cap) has no floor.
 - Code, comments and commit messages in English. Commit messages end with: `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`.
 - Do not `git push`. Do not touch `docs/research/wallet-candidates-2026-10-10.md` or `strategies_user/Post_X.md` (user's files); stage only the files each task names.
 
 ## Rulings made while planning (spec was silent)
 
-- R1: the risk budget counts each open or pending entry as `entry_size_sol * price_gap_loss_fraction` (0.5) against `capital_sol * max_open_risk_fraction`; the rug is not in the budget, it is drawn by `is_unsellable` (V1 mechanism, `rug_rate` set to 0.02 by config for the v2 run).
+- R0: engine v2 builds its `SimConfig` from `operator_rug_rate` (0.02), never from V1's `rug_rate` (0.10); nothing in run config is needed to get the agreed value.
+- R1: the risk budget counts each open or pending entry as `entry_size_sol * price_gap_loss_fraction` (0.5) against `capital_sol * max_open_risk_fraction`; the rug is not in the budget, it is drawn by `is_unsellable` (V1 mechanism) with `operator_rug_rate`.
 - R2: a position that `is_unsellable` is valued at zero in equity from its fill (V1 marks it zero at the end; v2 must see it for the halt).
 - R3: SOL/USD comes from an injected `sol_usd(snapshot) -> Decimal`; a non-positive value falls back to the last valid rate; if none exists yet the buy is rejected `no_sol_price`. Where the real rate comes from is plan B/C.
 - R4: pending sells never expire in v2 (unseen-position handling is the operator's, plan C); pending buys expire as in V1.
+- R6 (for plan B): the re-entry cooldown is keyed by pool here; the spec says per token. Plan B must either fix one pool per token for the whole run or give snapshots a token key, otherwise re-entry through another pool bypasses the cooldown.
 - R5: the strategy's `Enter.usd` and any `Exit` it returns are ignored by v2.
 
 ## Review Focus
@@ -56,7 +58,7 @@
 - Test: `tests/test_memecoin_plan_config.py`
 
 **Interfaces:**
-- Produces (all on `MemecoinSettings`): `plan_stop_pct`, `plan_partial_at_pct`, `plan_partial_fraction`, `plan_trailing_pct`, `plan_cap_pct`, `plan_max_hold_seconds`, `plan_max_hold_after_partial_seconds`, `reentry_cooldown_seconds`, `entry_max_price_deviation`, `capital_sol`, `entry_size_sol`, `cash_reserve_sol`, `max_open_risk_fraction`, `price_gap_loss_fraction`, `max_size_liquidity_fraction`, `halt_drawdown`, `network_fee_sol`, `account_deposit_sol`.
+- Produces (all on `MemecoinSettings`): `plan_stop_pct`, `plan_partial_at_pct`, `plan_partial_fraction`, `plan_trailing_pct`, `plan_cap_pct`, `plan_max_hold_seconds`, `plan_max_hold_after_partial_seconds`, `reentry_cooldown_seconds`, `entry_max_price_deviation`, `capital_sol`, `entry_size_sol`, `cash_reserve_sol`, `max_open_risk_fraction`, `price_gap_loss_fraction`, `max_size_liquidity_fraction`, `halt_drawdown`, `network_fee_sol`, `account_deposit_sol`, `operator_rug_rate`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -78,6 +80,7 @@ def test_v2_defaults_are_the_amendment_2_values():
     assert (s.max_open_risk_fraction, s.price_gap_loss_fraction) == (0.5, 0.5)
     assert (s.max_size_liquidity_fraction, s.halt_drawdown) == (0.01, 0.2)
     assert (s.network_fee_sol, s.account_deposit_sol) == (0.0002, 0.00149)
+    assert s.operator_rug_rate == 0.02
 
 
 def test_v1_settings_are_unchanged():
@@ -126,6 +129,7 @@ In `config.py`, after the `min_enter_probability` line add:
     halt_drawdown: float = Field(default=0.2, gt=0, lt=1)
     network_fee_sol: float = Field(default=0.0002, ge=0)
     account_deposit_sol: float = Field(default=0.00149, ge=0)
+    operator_rug_rate: float = Field(default=0.02, ge=0, le=1)   # v2 only; ASSUMPTION (E6), V1 keeps rug_rate=0.10
 ```
 
 and at the end of `validate_consistency`, before `return self`:
@@ -163,6 +167,7 @@ max_size_liquidity_fraction = 0.01
 halt_drawdown = 0.2
 network_fee_sol = 0.0002           # sensitivity 0.00046; measured on one quiet day
 account_deposit_sol = 0.00149      # token-account deposit, locked and returned on full close
+operator_rug_rate = 0.02           # ASSUMPTION (E6): share of v2 entries drawn unsellable; sensitivity 0.005 and 0.05
 ```
 
 - [ ] **Step 4: Run tests**
@@ -421,7 +426,7 @@ class Always:
 
 def settings(**overrides):
     fields = {
-        "dex_fee_rate": 0, "latency_seconds": 5, "rug_rate": 0, "max_slippage": 0.5,
+        "dex_fee_rate": 0, "latency_seconds": 5, "operator_rug_rate": 0, "max_slippage": 0.5,
         "network_fee_sol": 0, "account_deposit_sol": 0,
     }
     fields.update(overrides)
@@ -517,6 +522,12 @@ def test_a_non_positive_sol_rate_never_crashes_or_buys():
     assert engine.cash_sol == Decimal("0.2")
 
 
+def test_engine_uses_the_operator_rug_rate_not_the_v1_one():
+    engine = MemeEngineV2(MemecoinSettings(), Always(), run_id="r", sol_usd=lambda _s: RATE)
+    assert engine._sim.rug_rate == Decimal("0.02")
+    assert MemecoinSettings().rug_rate == 0.10
+
+
 def test_the_strategy_cannot_choose_the_size_or_exit():
     class Loud:
         name = "loud"
@@ -561,7 +572,7 @@ Differences from `engine.MemeEngine` (untouched, kept for the V1 replay and its 
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 
@@ -624,7 +635,7 @@ class MemeEngineV2:
         self._run_id = run_id
         self._repository = trades
         self._sol_usd = sol_usd
-        self._sim = SimConfig.from_settings(settings)
+        self._sim = replace(SimConfig.from_settings(settings), rug_rate=usd(settings.operator_rug_rate))
         self._latency = timedelta(seconds=settings.latency_seconds)
         self._capital = usd(settings.capital_sol)
         self._size = usd(settings.entry_size_sol)
@@ -867,6 +878,14 @@ def test_protective_sell_never_fills_better_than_its_level():
     assert sell.usd_amount < sell.quantity * Decimal("0.97")
 
 
+def test_protective_ceiling_counts_the_dex_fee():
+    engine = make_engine(dex_fee_rate=0.005)
+    trades = run(engine, [snap(at=0), snap(at=5), snap(at=10, price="0.89"), snap(at=20, price="0.97")])
+    sell = only(trades, "sell", "filled")
+    stop = engine.plans[sell.position_id].stop_price_usd
+    assert sell.usd_amount == pytest.approx(sell.quantity * stop * Decimal("0.995"))
+
+
 def test_partial_then_trailing_stop_close_the_position_in_two_steps():
     engine = make_engine()
     trades = run(engine, [
@@ -979,7 +998,7 @@ Add these methods (after `_execute_buy`):
         quote = quote_sell(snapshot, quantity, self._sim)
         proceeds_usd = quote.usd_amount
         if order.level_usd is not None:
-            proceeds_usd = min(proceeds_usd, quantity * order.level_usd)
+            proceeds_usd = min(proceeds_usd, quantity * order.level_usd * (ONE - self._sim.dex_fee_rate))
         self.cash_sol += proceeds_usd / rate - self._fee
         position.quantity -= quantity
         if order.fraction == ONE:
@@ -1033,7 +1052,7 @@ def test_equity_counts_cash_deposit_and_marked_positions():
 
 
 def test_two_rugs_halt_the_engine_and_block_later_entries():
-    engine = make_engine(rug_rate=1)
+    engine = make_engine(operator_rug_rate=1)
     trades = run(engine, [snap(p, 0) for p in "abc"] + [snap(p, 5) for p in "abc"])
     assert len([t for t in trades if t.side == "buy" and t.status == "filled"]) == 2
     assert set(reasons(trades)) == {"halted"}
@@ -1049,7 +1068,7 @@ def test_after_the_halt_sellable_positions_are_liquidated():
 
 
 def test_unsellable_positions_are_marked_at_zero_at_the_end():
-    engine = make_engine(rug_rate=1, halt_drawdown=0.9)
+    engine = make_engine(operator_rug_rate=1, halt_drawdown=0.9)
     trades = run(engine, [snap(at=0), snap(at=5)])
     mark = only(trades, "mark")
     assert (mark.reason, mark.usd_amount) == ("unsellable_at_end", Decimal(0))
@@ -1120,7 +1139,7 @@ git commit -m "Add equity, 20% drawdown halt and liquidation to engine v2"
 ```python
 def test_same_input_gives_the_same_trades_and_cash():
     def once():
-        engine = make_engine(rug_rate=0.3, seed=7)
+        engine = make_engine(operator_rug_rate=0.3, seed=7)
         sequence = [snap(p, t, price=price) for t, price in [(0, "1"), (5, "1"), (10, "1.2"), (20, "1.1"), (30, "0.8")]
                     for p in ("a", "b", "c")]
         run(engine, sequence)
