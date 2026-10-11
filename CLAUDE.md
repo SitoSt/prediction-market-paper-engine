@@ -28,7 +28,7 @@ Estado (9-oct-2026): Tasks 1–13 implementadas; Task 10 con sus arreglos de cal
 
 ## Meme coins (paper, solo lectura): fusionado en `main` el 9-oct-2026
 
-La V1 de investigación de meme coins está en `main` (678 tests verdes, `ruff` con los 3 avisos de siempre). `main` se subió a `origin/main` (GitHub) el 9-oct-2026 con confirmación del usuario; cualquier `git push` posterior también requiere su confirmación explícita. Léelo: `docs/superpowers/specs/2026-10-09-memecoin-research-env-design.md`, el plan del mismo día, `docs/superpowers/reviews/2026-10-09-memecoin-final-review.md` (rulings y menores diferidos), `docs/research/memecoin.md` (cómo usarlo), `docs/research/memecoin-viability-2026-10-09.md` (evidencia externa) y `docs/research/memecoin-go-no-go.md` (criterios fijados **antes** de mirar datos: no se ajustan después).
+La V1 de investigación de meme coins está en `main` (695 tests verdes tras la capa de agentes, `ruff` con los 3 avisos de siempre). `main` se subió a `origin/main` (GitHub) el 9-oct-2026 con confirmación del usuario; cualquier `git push` posterior también requiere su confirmación explícita. Léelo: `docs/superpowers/specs/2026-10-09-memecoin-research-env-design.md`, el plan del mismo día, `docs/superpowers/reviews/2026-10-09-memecoin-final-review.md` (rulings y menores diferidos), `docs/research/memecoin.md` (cómo usarlo), `docs/research/memecoin-viability-2026-10-09.md` (evidencia externa) y `docs/research/memecoin-go-no-go.md` (criterios fijados **antes** de mirar datos: no se ajustan después).
 
 Comandos: `prediction-engine memecoin collect|replay|report|compare`. Paquete `src/prediction_engine/memecoin/`; datos en `data/memecoin.db` (migración v7). Línea nula: `random_eligible`. La tasa de rug es una **suposición**. Una entrada por pool y ejecución.
 
@@ -36,7 +36,7 @@ Comandos: `prediction-engine memecoin collect|replay|report|compare`. Paquete `s
 
 Spike del 10-oct-2026 sobre obtener datos de Solana sin recolectarlos (OHLCV de GeckoTerminal hecho; ruta on-chain/BigQuery pendiente): `docs/research/memecoin-data-sources-spike-2026-10-10.md`.
 
-Capa de agentes (rama `feature/agent-loop-rules`, 11-oct-2026): spec `docs/superpowers/specs/2026-10-11-agent-loop-paper-design.md`, plan `docs/superpowers/plans/2026-10-11-agent-loop-paper-rules-provider.md` y criterios fijados en `docs/research/agent-loop-preregistration.md`. `rules` es determinista, así que el replay recalcula el veredicto y no guarda juicios; solo se guardan en `meme_judgments` para proveedores LLM (plan 2).
+Capa de agentes (fusionada en `main` el 11-oct-2026): spec `docs/superpowers/specs/2026-10-11-agent-loop-paper-design.md`, plan `docs/superpowers/plans/2026-10-11-agent-loop-paper-rules-provider.md` y criterios fijados en `docs/research/agent-loop-preregistration.md`. `rules` es determinista, así que el replay recalcula el veredicto y no guarda juicios; solo se guardan en `meme_judgments` para proveedores LLM (plan 2).
 
 Estado de datos: lo recogido desde el arranque. Evalúa solo con los criterios de `docs/research/memecoin-go-no-go.md` (500+ entradas, 4+ semanas). Hasta entonces ninguna conclusión de rentabilidad es válida; "no-go / seguir recogiendo datos" es un resultado legítimo. Polymarket está bloqueado en España por la DGOJ desde el 26-may-2026 (bloqueo de TLS por dominio en la red del usuario): el recolector de Polymarket no arranca desde allí.
 
