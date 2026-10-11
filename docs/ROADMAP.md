@@ -66,6 +66,7 @@ Orden: revisión del spec por el usuario → planes A–E (motor v2, feed/vigila
 
 ## Pendientes técnicos conocidos
 
+- **Motor v2 (plan A), pendientes que heredan otros planes** (revisión final del 11-oct): (1) el enfriamiento de 24 h es por pool, no por token: el plan B debe fijar un pool por token durante toda la ejecución o añadir una clave de token (obligatorio antes de evaluar); (2) `price_usd` de las filas de venta en v2 es neto de comisión y con tope, distinto del de V1 y del de las compras: documentarlo o alinearlo antes del informe v2 (plan D) y no reconstruir el bruto como `usd_amount + fee_usd`; (3) las ventas pendientes no caducan y la liquidación espera al siguiente snapshot de cada pool: lo cubre el operador (plan C); (4) el depósito de cuenta de una moneda "rugada" sigue contando en el equity (0,00149 SOL): declararlo en el informe o darlo por perdido; (5) mover `state.observe()` antes del salto por `exit_pending` en `_observe_positions` (solo importa si la latencia supera el intervalo de muestreo); (6) tests: `_reserved == 0` tras rechazos, límites exactos, parada con latencia > 0.
 - Escribir el bootstrap que exige el go/no-go.
 - Que `compare` y `report` muestren los umbrales `max_rug_risk` y `min_enter_probability` usados, y registrar los fallos del proveedor (antes de la evaluación).
 - Verificar el límite real de GeckoTerminal y de DexScreener.
