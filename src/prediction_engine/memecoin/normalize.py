@@ -92,21 +92,35 @@ DEX_OPTIONAL_WINDOWS = ("h6",)
 def _number(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value) if Decimal(str(value)).is_finite() else None
+    try:
+        return float(value) if Decimal(str(value)).is_finite() else None
+    except (ValueError, OverflowError, InvalidOperation):
+        return None
+
+
+def _count(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _section(item: dict, name: str, key: str) -> object:
+    section = item.get(name)
+    return section.get(key) if isinstance(section, dict) else None
 
 
 def _dex_window(item: dict, key: str) -> PoolWindow | None:
-    transactions = (item.get("txns") or {}).get(key)
-    volume = _number((item.get("volume") or {}).get(key))
-    change = _number((item.get("priceChange") or {}).get(key))
+    transactions = _section(item, "txns", key)
+    volume = _number(_section(item, "volume", key))
+    change = _number(_section(item, "priceChange", key))
     if not isinstance(transactions, dict) or volume is None or volume < 0 or change is None:
+        return None
+    buys, sells = _count(transactions.get("buys")), _count(transactions.get("sells"))
+    if buys is None or sells is None:
         return None
     try:
         return PoolWindow(
-            buys=int(transactions["buys"]), sells=int(transactions["sells"]),
-            volume_usd=Decimal(str(volume)), price_change_pct=Decimal(str(change)),
+            buys=buys, sells=sells, volume_usd=Decimal(str(volume)), price_change_pct=Decimal(str(change)),
         )
-    except (KeyError, TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, InvalidOperation):
         return None
 
 
@@ -142,7 +156,7 @@ def parse_dexscreener_pair(item: object, received: datetime) -> PoolSnapshot | N
     try:
         return PoolSnapshot(
             network="solana", pool_address=address, token_address=token,
-            name=f"{base.get('symbol') or token}/{quote.get('symbol') or '?'}",
+            name=f"{base.get('symbol') or token}/{quote.get('symbol') or quote.get('address') or address}",
             pool_created_at=datetime.fromtimestamp(created_ms / 1000, UTC), price_usd=price,
             liquidity_usd=Decimal(str(liquidity)), fdv_usd=Decimal(str(fdv)) if fdv is not None and fdv >= 0 else None,
             windows=windows, source=DEX_SOURCE, received_timestamp=received,

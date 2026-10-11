@@ -73,3 +73,28 @@ def test_v1_replay_reads_only_geckoterminal_rows(tmp_path):
     assert [s.pool_address for s in loaded] == ["p1", "p1"]
     assert [row.source for row in repo.iter_range(NOW, NOW + timedelta(seconds=10), source="dexscreener")] == ["dexscreener"]
     db.close()
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda i: i.update(txns=[1]),
+    lambda i: i.update(volume="x"),
+    lambda i: i.update(priceChange=[1]),
+    lambda i: i["volume"].update(h24=10**400),
+    lambda i: i["priceChange"].update(h1=10**400),
+    lambda i: i.update(liquidity={"usd": 10**400}),
+    lambda i: i["txns"]["m5"].update(buys=float("inf")),
+    lambda i: i["txns"]["m5"].update(buys=True),
+    lambda i: i["txns"]["m5"].update(buys=1.9),
+    lambda i: i["txns"]["m5"].update(sells="5"),
+])
+def test_malformed_provider_json_never_raises(mutate):
+    item = dex_item()
+    mutate(item)
+    assert parse_dexscreener_pair(item, NOW) is None
+
+
+def test_missing_symbols_fall_back_to_addresses_in_the_name():
+    item = dex_item()
+    item["baseToken"].pop("symbol")
+    item["quoteToken"].pop("symbol")
+    assert parse_dexscreener_pair(item, NOW).name == "MintA/So11111111111111111111111111111111111111112"
