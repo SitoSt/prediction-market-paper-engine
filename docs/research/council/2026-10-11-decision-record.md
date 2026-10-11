@@ -62,3 +62,32 @@ Un plan por posición, **inmutable, fijado antes de comprar y registrado en cada
 
 ## Lo que el consejo no puede decidir
 Aprobar el spec escrito, autorizar `git push`, relajar paper-only/sin claves, ni cambiar los criterios go/no-go.
+
+---
+
+## Enmienda 1 (11-oct-2026, petición del usuario; prevalece sobre lo anterior donde difiera)
+
+El usuario aclara: el destino es un **servidor Ubuntu en casa, encendido 24/7**; el Mac es solo entorno de desarrollo. Lo que importa es que funcione con **datos en directo** (los datos pasados solo servían para diseñar). La cartera de referencia es en SOL y el objetivo es ser conservador con el capital y ganar lo máximo posible. Pide además que una posición que se deja de ver **no se dé por perdida sin intentar antes venderla o comprobar si de verdad se perdió**.
+
+### E1. Cambios por el servidor 24/7
+- **Se retira el problema del sueño** (`caffeinate` ya no hace falta). Pasa a ser requisito de despliegue: servicio con reinicio automático (systemd o Docker), estado persistido, registro de actividad, aviso si el operador deja de dar señales de vida, copias de la base de datos y reloj sincronizado.
+- **El simulador pasa a ser un operador en directo (paper)**, no solo un replay: lleva su propia cartera, conoce sus posiciones y **vigila primero lo que tiene abierto**, consultando el pool directamente además del barrido general de candidatos. Todo lo que ve se sigue **grabando**, para poder reproducir sus decisiones (el replay se mantiene para auditoría y pruebas).
+- Las estrategias de comparación (`random_eligible`, `new_pool_momentum`, `agent_gated_rules`, `no_trade`) corren **en paralelo sobre el mismo flujo en directo** con las mismas reglas. La prueba de ventaja usa entradas de prueba sin restricción de capital; la cartera de 1 SOL va aparte.
+- El reloj de evaluación **no se acelera**: sigue siendo 4 semanas y 500 entradas desde el nuevo corte, que será el arranque del operador v2 **en el servidor** con su preregistro ya commiteado. Una sesión corta en el Mac sirve solo como prueba funcional, no para evaluar.
+- Se mantienen D2 (plan de operación común), D3 (capital por presupuesto de riesgo y contabilidad en SOL, parada automática del 20 %), D5 (retorno normalizado por entrada, bootstrap por bloques, que hay que escribir) y D6 (enmienda fechada y nuevo corte). El arreglo del tope de 300 pools y la métrica de cobertura siguen.
+
+### E2. D4 revisada: posiciones que dejan de verse (sustituye a la regla de 15 minutos)
+Ya no se da por perdida una posición solo por no haberla visto. Procedimiento, en orden:
+1. **Prioridad de vigilancia:** cada posición abierta se consulta directamente a intervalos cortos, por delante del barrido de candidatos.
+2. **Si falla una consulta:** reintentos con espera creciente y una **segunda fuente** de datos (por ejemplo DexScreener) para distinguir un fallo de la API de una moneda realmente desaparecida.
+3. **Resultados posibles:**
+   - **Vuelve a verse:** se opera con normalidad con el precio actual (sale según su plan).
+   - **Muerta confirmada** (liquidez ≈ 0, pool inexistente en dos fuentes durante una ventana de verificación, o invendible): **pérdida total**.
+   - **No se puede saber** (fuentes caídas): la posición queda "en verificación" y **no cuenta como pérdida**. Si no se resuelve en un plazo largo, se cierra al último precio confirmado **menos un recargo conservador de deslizamiento**, marcada como "no verificada".
+4. **Último intento de venta:** antes de cualquier cierre por falta de datos se simula una venta contra la última liquidez conocida, con deslizamiento. Si la última liquidez era sana y no hay evidencia de colapso, se reconoce un valor recuperado con recargo; **nunca se reconoce más de lo que la liquidez conocida permitiría**.
+5. **Sensibilidad obligatoria en el informe:** resultados con las "no verificadas" a pérdida total, a valor recuperado y excluidas.
+6. Opcional para más adelante: comprobar en cadena (RPC de Solana) si el pool conserva reservas; añade complejidad y límites de peticiones.
+
+### E3. Pendiente de decidir (no bloquea el spec)
+- Cómo llega el código al servidor (copia directa o un repositorio remoto; un `git push` requiere confirmación del usuario).
+- Si Claude Code en modo no interactivo, para la capa de agentes, se autentica en un servidor sin pantalla, o se usa clave de API. Es del plan 2.
