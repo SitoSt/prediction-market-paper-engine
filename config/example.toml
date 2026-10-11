@@ -122,3 +122,6 @@ operator_rug_rate = 0.02           # ASSUMPTION (E6): share of v2 entries drawn 
 # dead_liquidity_usd = 100                                    # A CoinGecko reserve below this is a DEAD verdict
 # coverage_slot_seconds = 300                                 # Width of a coverage slot: the day is split into slots of this size
 # coverage_max_age_seconds = 600                              # A pool is covered in a slot if its latest observation at the slot end is at most this old
+# Operator v2 (plan C). A-priori starting values, pending the v2 preregistration; never swept.
+# unverified_close_seconds = 86400                            # From the start of verification: a position still unseen is sold at its last snapshot (only while the SOL reference is fresh)
+# unverified_surcharge = 0.30                                 # Haircut on the last confirmed price for that sale, never above what the last liquidity allows
