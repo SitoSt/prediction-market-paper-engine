@@ -109,8 +109,9 @@ class WatchScheduler:
             if last is None or now - last >= interval:
                 failure = self._failures.get(key)
                 recent = int(failure is not None and now - failure.at < self._failure_cooldown)
-                if recent and failure.group == 1 and key not in open_pools:
-                    continue                          # alone and still failing: nothing left to split, wait the cooldown
+                if recent and failure.group == 1:
+                    continue                          # alone and still failing (open or not): wait the cooldown so the
+                                                      # sweep and the SOL reference run in between (plan C)
                 due.append((0 if key in open_pools else 1, recent, failure.streak if failure else 0,
                             last or datetime.min.replace(tzinfo=now.tzinfo), key))
         if not due:
@@ -126,6 +127,10 @@ class WatchScheduler:
         for key in keys:
             self.watch(key).last_attempt = now
             self._failures.pop(key, None)
+
+    def failure_at(self, key: PoolKey) -> datetime | None:
+        failure = self._failures.get(key)
+        return None if failure is None else failure.at
 
     def mark_failure(self, keys, now: datetime) -> None:
         """A provider error (not a 429) on a batch: no miss and no attempt mark, but retry these pools later and smaller."""
@@ -162,7 +167,11 @@ class SolUsdTracker:
         return True
 
     def __call__(self, snapshot: PoolSnapshot) -> Decimal:
-        index = bisect_right(self._times, snapshot.received_timestamp) - 1
-        if index < 0 or snapshot.received_timestamp - self._times[index] > self._max_age:
+        return self.at(snapshot.received_timestamp)
+
+    def at(self, moment: datetime) -> Decimal:
+        """The rate in force at `moment`; 0 when none is recorded or the last one is older than `max_age`."""
+        index = bisect_right(self._times, moment) - 1
+        if index < 0 or moment - self._times[index] > self._max_age:
             return Decimal(0)
         return self._prices[index]

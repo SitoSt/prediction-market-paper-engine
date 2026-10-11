@@ -31,6 +31,11 @@ UNIVERSE_RETRY_SECONDS = 300.0
 COLLAPSE_RETRY_SECONDS = 3600.0
 REQUEST_SOURCE = "dexscreener_request"
 VERIFICATION_SOURCE = "verification"
+WATCH_STATE_SOURCE = "watch_state"           # every verification-state change, recorded before the callback runs
+
+
+class CallbackFatal(Exception):
+    """Raised by a callback (the operator) that must stop the feed instead of being counted and skipped."""
 
 
 def _utcnow() -> datetime:
@@ -48,7 +53,7 @@ class Feed:
     def __init__(self, settings, *, dex, gecko, jupiter, database: Database,
                  open_positions: Callable[[], set[PoolKey]] = lambda: set(),
                  on_snapshot: Callable[[PoolSnapshot], None] | None = None,
-                 on_verification: Callable[[PoolKey, VerifyState], None] | None = None,
+                 on_verification: Callable[[PoolKey, VerifyState, datetime], None] | None = None,
                  clock=_utcnow, budget: RateBudget | None = None, logger=None):
         self._settings, self._clock = settings, clock
         self.budget = budget or RateBudget(settings.dex_requests_per_minute, settings.rate_limit_cooldown_seconds)
@@ -130,7 +135,7 @@ class Feed:
                     return await self._fetch(Batch((), False), now)      # the SOL/USD rate must not go stale
                 return IDLE_SECONDS
             return await self._fetch(batch, now)
-        except (asyncio.CancelledError, sqlite3.Error):
+        except (asyncio.CancelledError, sqlite3.Error, CallbackFatal):
             raise
         except Exception as error:  # noqa: BLE001 - the feed must outlive provider and callback faults
             self.stats["errors"] += 1
@@ -159,6 +164,8 @@ class Feed:
                 raise
             except sqlite3.Error as error:
                 self._logger.error("event=feed_storage_error error=%s", type(error).__name__)
+                raise
+            except CallbackFatal:
                 raise
             except Exception as error:  # noqa: BLE001 - the feed must outlive provider and callback faults
                 self.stats["errors"] += 1
@@ -302,7 +309,9 @@ class Feed:
             raise
         except Exception as error:  # noqa: BLE001 - the feed must outlive provider and callback faults
             self.stats["errors"] += 1
-            self.scheduler.mark_failure(batch.pools, self._clock())     # no miss, no attempt mark: retry smaller, later
+            failed_at = self._clock()
+            self._lone_failure_miss(batch, failed_at)
+            self.scheduler.mark_failure(batch.pools, failed_at)         # no attempt mark: retry smaller, later
             self._logger.warning("event=feed_dex_error error_type=%s", type(error).__name__)
             return ERROR_WAIT_SECONDS
         received = self._clock()
@@ -355,7 +364,7 @@ class Feed:
             else:
                 continue                                     # canary failed: nobody is charged
             if after is not before:
-                self._notify(key, after)
+                self._notify(key, after, received)
         for key in batch.pools:
             self._store.save_watch(self.scheduler.watch(key))
         await self._verify_due(received)
@@ -390,23 +399,46 @@ class Feed:
                 "status": result.status.value, "liquidity_usd": result.liquidity_usd,
                 "price_usd": None if result.price_usd is None else str(result.price_usd), "state": after.value}
             if after is not before:
-                self._notify(key, after)
+                self._notify(key, after, now)
         self._snapshots.append(NETWORK, "batch", VERIFICATION_SOURCE, now, {"results": recorded})
+
+    def _lone_failure_miss(self, batch, now: datetime) -> None:
+        """Spec §8.2: a pool that fails ALONE again after the reference answered in between is not being seen, so it
+        counts as a primary miss. A whole-feed outage never does: the reference fails too and stays stale."""
+        pools = [key for key in batch.pools if key[1] != self._settings.reference_sol_pool]
+        if len(pools) != 1:
+            return
+        key = pools[0]
+        previous = self.scheduler.failure_at(key)
+        if previous is None or self._last_reference_at is None or self._last_reference_at <= previous:
+            return
+        watch = self.scheduler.watch(key)
+        before = watch.state
+        after = self.verifier.primary(watch, False, now)
+        self._store.save_watch(watch)
+        if after is not before:
+            self._notify(key, after, now)
 
     def _emit(self, snapshot: PoolSnapshot) -> None:
         if self._on_snapshot is None:
             return
         try:
             self._on_snapshot(snapshot)
+        except (sqlite3.Error, CallbackFatal):
+            raise                                            # storage faults and operator faults stop the feed
         except Exception as error:  # noqa: BLE001 - the feed must outlive provider and callback faults
             self.stats["callback_errors"] += 1
             self._logger.warning("event=feed_callback_error error_type=%s", type(error).__name__)
 
-    def _notify(self, key: PoolKey, state: VerifyState) -> None:
+    def _notify(self, key: PoolKey, state: VerifyState, at: datetime) -> None:
+        """Raw first: the state change is recorded (replay reads it) before any callback sees it."""
+        self._snapshots.append(key[0], key[1], WATCH_STATE_SOURCE, at, {"state": state.value})
         if self._on_verification is None:
             return
         try:
-            self._on_verification(key, state)
+            self._on_verification(key, state, at)
+        except (sqlite3.Error, CallbackFatal):
+            raise
         except Exception as error:  # noqa: BLE001 - the feed must outlive provider and callback faults
             self.stats["callback_errors"] += 1
             self._logger.warning("event=feed_callback_error error_type=%s", type(error).__name__)
