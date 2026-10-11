@@ -25,7 +25,7 @@ Orden: revisión del spec por el usuario → planes A–E (motor v2, feed/vigila
 | 9 | Interfaz web para ver todo en tiempo real de forma interactiva | **PLANIFICAR** (el usuario escribirá su spec; solo lectura del estado) | spec §5 |
 | 10 | Capa de agentes, plan 2: Claude como proveedor (Claude Code `-p`, luego API), bucle en vivo, presupuesto de llamadas | **EN ESPERA** de 7 | `2026-10-11-agent-loop-paper-design.md` |
 | 11 | Rastreador de carteras (piezas 1–3: rastreador, descubrimiento/puntuación, copia paper) | **EN ESPERA** del usuario (cuenta Helius gratuita y ≥30 carteras con las descartadas) | `docs/research/council/2026-10-10-decision-record.md`, `wallet-candidates-2026-10-10.md` |
-| 12 | Universo de pools consolidados (medianos/grandes) | **EN ESPERA**: decisión abierta del usuario | spec §9, `memecoin-data-sources-spike-2026-10-10.md` |
+| 12 | Universo de pools consolidados (medianos/grandes), 0,2 SOL | **DECIDIDO el 11-oct (Enmienda 2)**: es el universo del operador v2 | spec §9, decision record Enmienda 2 |
 | 13 | Jev (TypeSafe) como proveedor de juicios | **APARCADO** (requiere créditos de pago) | spec de agentes §4 |
 | 14 | Sentimiento y redes sociales | **APARCADO**: experimento aparte tras 10 | spec de agentes §6 |
 | 15 | Ejecución con dinero real | **FUERA** por `CLAUDE.md`; decisión aparte del usuario, solo con evidencia previa | — |
@@ -57,7 +57,7 @@ Orden: revisión del spec por el usuario → planes A–E (motor v2, feed/vigila
 ## Decisiones pendientes del usuario
 
 1. Revisar el spec del operador v2 (sección 0 es el resumen en lenguaje llano).
-2. **Universo y capital:** arrancar con pools nuevos (propuesta del spec) o con medianos/grandes; capital de referencia 1 SOL (11-oct) o 0,2 SOL por sesión (10-oct).
+2. ~~Universo y capital~~ **Decidido el 11-oct:** consolidadas y 0,2 SOL. Falta: ¿solo etiqueta meme o todas las que pasen la regla? y clave gratuita de Jupiter.
 3. Cómo llega el código al servidor (un `git push` requiere confirmación expresa).
 4. Spec de la interfaz web (la hará el usuario).
 5. Cuenta Helius gratuita y lista de carteras (para la línea 11).

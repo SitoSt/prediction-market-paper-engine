@@ -91,3 +91,16 @@ Ya no se da por perdida una posición solo por no haberla visto. Procedimiento, 
 ### E3. Pendiente de decidir (no bloquea el spec)
 - Cómo llega el código al servidor (copia directa o un repositorio remoto; un `git push` requiere confirmación del usuario).
 - Si Claude Code en modo no interactivo, para la capa de agentes, se autentica en un servidor sin pantalla, o se usa clave de API. Es del plan 2.
+
+---
+
+## Enmienda 2 (11-oct-2026, decisión del usuario; prevalece sobre lo anterior donde difiera)
+
+Palabras del usuario: capital «para empezar, 0,2 solanas»; «las grandes o medianas, porque con las recién creadas siempre es el mismo patrón: pum, disparo hacia arriba nada más crearlas y empiezan a bajar hasta cero». Añade que en monedas consolidadas hay información acumulada (comunidad estable, transacciones consistentes) que reduce el riesgo de irse a cero. Cazar monedas al vuelo queda **aparcado** (carrera de bots de sub-segundo; nosotros hacemos polling con datos cacheados 30 s). Informes: `2026-10-11-consolidated-brief.md`, `-universe.md`, `-plan-capital.md`, `-quant-skeptic.md`.
+
+- **E4. Universo:** monedas consolidadas por regla aplicada en cada momento (Jupiter Token API, foto cada 6 h, un pool por token, GeckoTerminal cada 5 min); filtros de seguridad que no prometen ventaja. Reemplaza el universo de pools nuevos de D1/D3. Abierto: solo etiqueta `meme` o todos.
+- **E5. Plan de operación:** stop −10 %, parcial 50 % al +15 %, trailing 10 %, techo +50 %, máximo 24 h (48 h con parcial), enfriamiento de reentrada 24 h. Sustituye a D2.
+- **E6. Capital 0,2 SOL:** entrada 0,025 SOL, hasta 4 abiertas, caja ≥ 0,08, parada en 0,16; comisión de red real mucho menor que la supuesta (0,0002 SOL; verificada en fuentes primarias, prioridad medida en un solo día tranquilo), depósito de cuenta de token como caja bloqueada; rug 2 % por entrada (suposición, sensibilidad 0,5/5 %). Sustituye a D3 en tamaño y riesgo; la parada del 20 %, la contabilidad en SOL y «sin plazas fijas» se mantienen. La regla «una apuesta a la vez con 0,2 SOL» del spec queda **retirada**.
+- **E7. Estrategias y preregistro:** nula, `no_trade`, ruptura 24 h y reversión tras caída (máx. 3 + nula); `rules` y `new_pool_momentum` fuera de este universo. Preregistro nuevo en fichero aparte; la prior es negativa; 500 entradas pueden tardar 8–20 semanas y no llegar es «seguir recogiendo». Se conserva D4/E2 (posiciones no vistas), D5 (bootstrap por bloques) y D6 (nuevo corte).
+- **Pendiente del usuario:** aprobar el spec revisado y el universo (¿solo `meme`?); clave gratuita de Jupiter; cómo llega el código al servidor.
+- **No se pudo verificar:** tasa real de rug y MEV, prioridad en congestión, devolución del depósito de cuenta (Token-2022), términos de uso para conservar datos, comisión exacta del pool.
