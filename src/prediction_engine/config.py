@@ -149,6 +149,7 @@ class MemecoinSettings(StrictModel):
     position_poll_seconds: float = Field(default=30, ge=10)
     dex_requests_per_minute: float = Field(default=60, gt=0, le=300)
     rate_limit_cooldown_seconds: float = Field(default=60, ge=1)
+    failure_cooldown_seconds: float = Field(default=60, ge=1)      # a pool whose batch just failed waits behind the others
     secondary_monthly_call_cap: int = Field(default=8000, ge=0, le=10000)    # CoinGecko Demo allows 10,000 calls per month
     secondary_daily_call_cap: int = Field(default=266, ge=0)       # about 8,000 / 30: a bad day cannot eat the month
     miss_threshold: int = Field(default=3, ge=1)
@@ -157,6 +158,15 @@ class MemecoinSettings(StrictModel):
     dead_liquidity_usd: float = Field(default=100, ge=0)
     coverage_slot_seconds: int = Field(default=300, ge=30)
     coverage_max_age_seconds: int = Field(default=600, gt=0)
+
+    @field_validator("reference_sol_pool")
+    @classmethod
+    def validate_reference_pool(cls, value: str) -> str:
+        from prediction_engine.memecoin import addresses
+
+        if not addresses.is_valid_address(value):
+            raise ValueError("reference_sol_pool must be a base58 Solana address (32 to 44 characters)")
+        return value
 
     @field_validator("networks")
     @classmethod

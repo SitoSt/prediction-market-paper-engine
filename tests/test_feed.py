@@ -1,6 +1,7 @@
 import json
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from itertools import pairwise
 
 import pytest
 from memecoin_helpers import NOW, dex_item, make_snapshot
@@ -847,3 +848,67 @@ async def test_a_partial_outage_of_66_pools_stays_inside_the_daily_cap_with_one_
     assert http.calls and worst == 1
     assert max(per_day.values()) <= settings.secondary_daily_call_cap
     assert all(len(pools) <= 30 for _, pools in http.calls)
+
+
+# ---- one failing batch must not starve the sweep; address validation (final review, group 2) ----
+
+@pytest.mark.asyncio
+async def test_a_poison_pool_cannot_starve_the_other_pools(tmp_path):
+    clock, db = Clock(), Database.open(tmp_path / "m.db")
+
+    def answer(addresses):
+        if "bad" in addresses:
+            raise ValueError("400 Bad Request")
+        return [dex_item(a, base=WSOL if a == REF else "m" + a[1:]) for a in addresses]
+
+    dex = FnDex(answer)
+    stamps = []
+    original = dex.pairs
+
+    async def timed(addresses):
+        stamps.append((clock.now, "bad" in addresses))
+        return await original(addresses)
+
+    dex.pairs = timed
+    feed = Feed(MemecoinSettings(), dex=dex, gecko=FakeGecko(), jupiter=None, database=db, clock=clock)
+    pins = {f"m{i}": f"p{i}" for i in range(40)}
+    pins["mbad"] = "bad"
+    feed.use_universe(pins)
+    await simulate(feed, clock, 1)
+    answered = {a for r in dex.requests if "bad" not in r for a in r} - {REF}
+    assert answered == {f"p{i}" for i in range(40)}                    # every other pool was answered
+    failed = [when for when, bad in stamps if bad]
+    assert all((b - a).total_seconds() >= 5 for a, b in pairwise(failed))
+    assert len(failed) <= 70 and len(dex.requests) < 150               # the poison pool is retried once a cooldown
+
+
+@pytest.mark.asyncio
+async def test_an_open_pool_whose_batch_failed_is_polled_again_without_the_pool_that_failed_with_it(tmp_path):
+    def answer(addresses):
+        if "bad" in addresses:
+            raise ValueError("400")
+        return [dex_item(a, base=WSOL if a == REF else "mheld") for a in addresses]
+
+    clock, db = Clock(), Database.open(tmp_path / "m.db")
+    dex = FnDex(answer)
+    feed = Feed(MemecoinSettings(), dex=dex, gecko=FakeGecko(), jupiter=None, database=db, clock=clock,
+                open_positions=lambda: {HELD})
+    feed.use_universe({"mbad": "bad"})
+    feed.scheduler.watch(HELD).mint = "mheld"
+    await feed.step()
+    assert dex.requests[0] == ["held", "bad", REF]
+    clock.advance(5)
+    await feed.step()
+    assert dex.requests[1] == ["held", REF]
+
+
+@pytest.mark.asyncio
+@pytest.mark.strict_addresses
+async def test_invalid_addresses_never_reach_a_dexscreener_url(tmp_path):
+    good = "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2"
+    pool = "9wFFyRfZBsuAha4YcuxcXLKwMxJR43S7fPfQLusDBzvT"
+    feed, _, _, _ = make_feed(tmp_path, universe=False, dex_script=[[]], open_pools=lambda: {("solana", "bad/../x")})
+    feed.use_universe({"short": "nope", "mint": pool})
+    await feed.step()
+    assert feed._dex.requests == [[pool, good]]
+    assert feed.stats["invalid_address"] == 2

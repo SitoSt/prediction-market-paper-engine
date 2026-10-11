@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 
+from . import addresses as _addresses
 from .dexscreener import DexScreenerClient
 from .feed_storage import FeedRepository
 from .gecko import CapReached, CoinGeckoClient
@@ -21,6 +22,7 @@ class PinReport:
     unpinnable: dict[str, str] = field(default_factory=dict)
     changed: dict[str, tuple[str, str]] = field(default_factory=dict)
     skipped_cap: bool = False
+    invalid: int = 0
 
 
 async def pin_tokens(
@@ -31,6 +33,15 @@ async def pin_tokens(
     if len(mints) > MAX_PER_CALL:
         raise ValueError("pin_tokens takes at most 30 mints per call")
     report = PinReport()
+    valid = [mint for mint in mints if _addresses.is_valid_address(mint)]
+    for mint in mints:
+        if mint not in valid:
+            report.invalid += 1
+            report.unpinnable[mint] = "invalid_address"
+            repo.add_pin_event(mint, now, "unpinnable", {"reason": "invalid_address"})
+    mints = valid
+    if not mints:
+        return report
     try:
         found = await gecko.top_pools(mints)
     except CapReached:
@@ -48,6 +59,9 @@ async def pin_tokens(
             continue
         if choice is None:
             reason = "no_top_pool"
+        elif not _addresses.is_valid_address(choice.pool_address):
+            report.invalid += 1
+            reason = "invalid_address"
         elif not choice.base_is_token:
             reason = "token_not_base"
         elif choice.liquidity_usd is None or choice.liquidity_usd < floor:

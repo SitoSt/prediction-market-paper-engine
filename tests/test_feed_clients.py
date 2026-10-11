@@ -85,3 +85,16 @@ async def test_dexscreener_lets_transport_errors_and_429_propagate():
         await DexScreenerClient(FakeAny(RateLimitedError(0))).pairs(["A"])
     with pytest.raises(OSError):
         await DexScreenerClient(FakeAny(OSError("down"))).pairs(["A"])
+
+
+VALID = "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.strict_addresses
+async def test_dexscreener_never_sends_an_invalid_address_and_counts_it():
+    http = FakeAny({"pairs": []})
+    client = DexScreenerClient(http)
+    await client.pairs([VALID, "bad/../x", "short"])
+    assert http.calls == [(DEX_PAIRS_URL.format(addresses=VALID), None)] and client.invalid_dropped == 2
+    assert await client.pairs(["short"]) == [] and len(http.calls) == 1             # nothing valid: no request at all

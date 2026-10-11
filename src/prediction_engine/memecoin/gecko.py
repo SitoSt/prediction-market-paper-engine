@@ -10,6 +10,7 @@ from decimal import Decimal
 
 from pydantic import SecretStr
 
+from . import addresses as _addresses
 from .feed_storage import FeedRepository
 from .http import AnyJsonHttp
 from .secondary import SecondaryResult, SecondaryStatus
@@ -104,6 +105,12 @@ class CoinGeckoClient:
         self._http, self._key, self._counter, self._daily = http, api_key, counter, daily_counter
         self._dead = Decimal(str(dead_liquidity_usd))
         self._clock = clock or (lambda: datetime.now(UTC))
+        self.invalid_dropped = 0
+
+    def _valid(self, values: list[str]) -> list[str]:
+        valid = [value for value in dict.fromkeys(values) if _addresses.is_valid_address(value)]
+        self.invalid_dropped += len(set(values)) - len(valid)      # never put an unchecked string into a URL
+        return valid
 
     def _request(self) -> tuple[str, dict[str, str] | None]:
         if self._key:
@@ -126,6 +133,9 @@ class CoinGeckoClient:
         """Raises only CapReached, transport errors, or ValueError (bad batch size / payload not a JSON object)."""
         if not 1 <= len(mints) <= MAX_MINTS:
             raise ValueError("top_pools takes between 1 and 30 mints per call")
+        mints = self._valid(mints)
+        if not mints:
+            return {}
         payload = await self._get(f"/networks/{NETWORK}/tokens/multi/{','.join(mints)}?include=top_pools")
         if not isinstance(payload, dict):
             raise ValueError("unexpected CoinGecko payload: expected a JSON object")  # noqa: TRY004 - the contract is ValueError
@@ -156,9 +166,11 @@ class CoinGeckoClient:
         Cap reached, any failure or a payload that is not an object: every pool is UNAVAILABLE. A pool missing from
         a valid response, or with a reserve under the dead floor, is DEAD; an unknown reserve is UNAVAILABLE.
         """
-        unique = list(dict.fromkeys(addresses))
-        if not 1 <= len(unique) <= MAX_MINTS:
+        if not 1 <= len(set(addresses)) <= MAX_MINTS:
             raise ValueError("check_pools takes between 1 and 30 pool addresses per call")
+        unique = self._valid(addresses)
+        if not unique:
+            return {}
         unavailable = {address: SecondaryResult(SecondaryStatus.UNAVAILABLE) for address in unique}
         try:
             payload = await self._get(f"/networks/{NETWORK}/pools/multi/{','.join(unique)}")

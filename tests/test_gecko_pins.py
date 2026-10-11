@@ -391,3 +391,36 @@ async def test_both_counters_must_allow_and_both_are_recorded_before_the_request
     full, http2, _, _ = make_gecko(db, {"data": []}, cap=1, daily_cap=100)
     assert (await full.check_pools(["P1"]))["P1"].status is SecondaryStatus.UNAVAILABLE and http2.calls == []
     db.close()
+
+
+VALID_A = "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2"
+VALID_B = "So11111111111111111111111111111111111111112"
+
+
+@pytest.mark.asyncio
+@pytest.mark.strict_addresses
+async def test_gecko_never_sends_an_invalid_address(tmp_path):
+    db = Database.open(tmp_path / "m.db")
+    gecko, http, _, _ = make_gecko(db, {"data": []})
+    await gecko.check_pools([VALID_A, "bad/x", VALID_B])
+    assert http.calls[0][0].endswith(f"/pools/multi/{VALID_A},{VALID_B}")
+    assert (await gecko.check_pools(["bad/x"])) == {} and len(http.calls) == 1
+    await gecko.top_pools([VALID_A, "a,b"])
+    assert http.calls[1][0].endswith(f"/tokens/multi/{VALID_A}?include=top_pools")
+    assert await gecko.top_pools(["bad"]) == {} and len(http.calls) == 2
+    assert gecko.invalid_dropped == 4
+    db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.strict_addresses
+async def test_pin_tokens_drops_invalid_mints_and_invalid_candidate_pools(tmp_path):
+    db = Database.open(tmp_path / "m.db")
+    gecko, http, _, repo = make_gecko(db, tokens_payload((VALID_A, "bad/pool", VALID_A, "90000")))
+    dex = FakeDex([])
+    report = await pin_tokens(gecko, dex, repo, [VALID_A, "short-mint"], photo_id=1, now=NOW,
+                              min_liquidity_usd=1, received=NOW)
+    assert report.unpinnable == {"short-mint": "invalid_address", VALID_A: "invalid_address"} and report.invalid == 2
+    assert dex.requests == [] and repo.pins() == {}
+    assert http.calls[0][0].endswith(f"/tokens/multi/{VALID_A}?include=top_pools")
+    db.close()

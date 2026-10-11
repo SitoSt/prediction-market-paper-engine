@@ -55,6 +55,13 @@ class RateGate:
 
 
 @dataclass(frozen=True)
+class _Failure:
+    at: datetime
+    streak: int
+    group: int
+
+
+@dataclass(frozen=True)
 class Batch:
     pools: tuple[PoolKey, ...]
     has_open: bool
@@ -64,8 +71,10 @@ class WatchScheduler:
     def __init__(self, settings: MemecoinSettings):
         self._open_interval = timedelta(seconds=settings.position_poll_seconds)
         self._sweep_interval = timedelta(seconds=settings.sweep_interval_seconds)
+        self._failure_cooldown = timedelta(seconds=settings.failure_cooldown_seconds)
         self._universe: set[PoolKey] = set()
         self._watches: dict[PoolKey, PoolWatch] = {}
+        self._failures: dict[PoolKey, _Failure] = {}              # in memory only: a restart forgets them
 
     def set_universe(self, pools: set[PoolKey]) -> None:
         self._universe = set(pools)
@@ -83,22 +92,43 @@ class WatchScheduler:
         return [self._watches[key] for key in keys if key in self._watches]
 
     def next_batch(self, now: datetime, open_pools: set[PoolKey]) -> Batch | None:
-        """Everything due, open positions first (they are polled faster), oldest attempt first, at most 29 pools."""
-        due: list[tuple[int, datetime, PoolKey]] = []
+        """Everything due, open positions first (they are polled faster), oldest attempt first, at most 29 pools.
+
+        Pools whose last batch failed are ordered behind the others, and a failed group is retried in halves so one
+        bad pool cannot keep its neighbours from ever being answered: a batch only holds pools with the same failure
+        streak, and a pool that failed in a batch of n is retried in a batch of at most n // 2.
+        """
+        due: list[tuple[int, int, int, datetime, PoolKey]] = []
         for key in open_pools | self._universe:
             interval = self._open_interval if key in open_pools else self._sweep_interval
             last = self.watch(key).last_attempt
             if last is None or now - last >= interval:
-                due.append((0 if key in open_pools else 1, last or datetime.min.replace(tzinfo=now.tzinfo), key))
+                failure = self._failures.get(key)
+                recent = int(failure is not None and now - failure.at < self._failure_cooldown)
+                if recent and failure.group == 1 and key not in open_pools:
+                    continue                          # alone and still failing: nothing left to split, wait the cooldown
+                due.append((0 if key in open_pools else 1, recent, failure.streak if failure else 0,
+                            last or datetime.min.replace(tzinfo=now.tzinfo), key))
         if not due:
             return None
         due.sort()
-        chosen = due[:BATCH_CAPACITY]
-        return Batch(tuple(key for _, _, key in chosen), any(tier == 0 for tier, _, _ in chosen))
+        leader = self._failures.get(due[0][4])
+        streak = leader.streak if leader else 0
+        limit = BATCH_CAPACITY if leader is None else max(1, leader.group // 2)
+        chosen = [entry for entry in due if entry[2] == streak][:limit]
+        return Batch(tuple(entry[4] for entry in chosen), any(entry[0] == 0 for entry in chosen))
 
     def mark_attempt(self, keys, now: datetime) -> None:
         for key in keys:
             self.watch(key).last_attempt = now
+            self._failures.pop(key, None)
+
+    def mark_failure(self, keys, now: datetime) -> None:
+        """A provider error (not a 429) on a batch: no miss and no attempt mark, but retry these pools later and smaller."""
+        keys = list(keys)
+        for key in keys:
+            previous = self._failures.get(key)
+            self._failures[key] = _Failure(now, (previous.streak if previous else 0) + 1, len(keys))
 
 
 class SolUsdTracker:

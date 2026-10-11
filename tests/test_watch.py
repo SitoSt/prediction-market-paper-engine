@@ -127,3 +127,55 @@ def test_watches_accessor_returns_exactly_the_known_keys_and_creates_none():
     known = scheduler.watch(("solana", "a"))
     assert scheduler.watches([("solana", "a"), ("solana", "never-seen")]) == [known]
     assert scheduler.watches([("solana", "never-seen")]) == []
+
+
+def test_a_failed_batch_is_retried_after_the_other_due_pools():
+    scheduler = WatchScheduler(MemecoinSettings())
+    scheduler.set_universe({key(f"u{i:02d}") for i in range(41)})
+    first = scheduler.next_batch(at(0), set())
+    scheduler.mark_failure(first.pools, at(0))
+    second = scheduler.next_batch(at(5), set())
+    assert not set(second.pools) & set(first.pools)                          # the 12 pools that did not fail go first
+    assert len(second.pools) == 12
+
+
+def test_a_failing_group_is_halved_until_the_bad_pool_is_alone():
+    scheduler = WatchScheduler(MemecoinSettings())
+    names = {f"u{i:02d}" for i in range(29)} | {"bad"}
+    scheduler.set_universe({key(n) for n in names})
+    answered: set[str] = set()
+    now, requests = 0, 0
+    while len(answered) < 29 and requests < 40:
+        batch = scheduler.next_batch(at(now), set())
+        if batch is None:
+            now += 1
+            continue
+        requests += 1
+        if key("bad") in batch.pools:
+            scheduler.mark_failure(batch.pools, at(now))
+        else:
+            scheduler.mark_attempt(batch.pools, at(now))
+            answered |= {pool for _, pool in batch.pools}
+        now += 5
+    assert answered == {n for n in names if n != "bad"} and requests <= 16     # a handful of halvings, not a loop
+
+
+def test_an_open_pool_that_failed_with_a_universe_pool_is_retried_without_it():
+    scheduler = WatchScheduler(MemecoinSettings())
+    scheduler.set_universe({key("bad")})
+    batch = scheduler.next_batch(at(0), {key("held")})
+    assert set(batch.pools) == {key("held"), key("bad")}
+    scheduler.mark_failure(batch.pools, at(0))
+    retry = scheduler.next_batch(at(5), {key("held")})
+    assert retry.pools == (key("held"),) and retry.has_open
+
+
+def test_a_success_clears_the_failure_so_the_pool_rejoins_normal_batches():
+    scheduler = WatchScheduler(MemecoinSettings())
+    scheduler.set_universe({key("a"), key("b")})
+    batch = scheduler.next_batch(at(0), set())
+    scheduler.mark_failure(batch.pools, at(0))
+    assert len(scheduler.next_batch(at(5), set()).pools) == 1
+    scheduler.mark_attempt([key("a")], at(5))
+    scheduler.mark_attempt([key("b")], at(5))
+    assert len(scheduler.next_batch(at(400), set()).pools) == 2

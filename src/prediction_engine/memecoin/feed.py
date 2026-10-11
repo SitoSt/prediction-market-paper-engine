@@ -11,6 +11,7 @@ from datetime import UTC, date, datetime, timedelta
 
 from prediction_engine.storage import Database
 
+from . import addresses as _addresses
 from .coverage import coverage_for_day
 from .feed_storage import FeedRepository
 from .http import RateLimitedError
@@ -60,6 +61,7 @@ class Feed:
         self.sol_usd = SolUsdTracker(timedelta(seconds=settings.reference_max_age_seconds))
         self.stats: Counter[str] = Counter()
         self._mint_of: dict[PoolKey, str] = {}
+        self._invalid_seen: set[PoolKey] = set()
         self.scheduler.restore(self._store.load_watches())
         self._started = False
         self._next_refresh: datetime | None = None
@@ -92,7 +94,9 @@ class Feed:
 
     def use_universe(self, pins: dict[str, str]) -> None:
         """mint -> pinned pool address. Replaces the sweep set; keeps watch state of pools that stay."""
-        self._mint_of = {(NETWORK, pool): mint for mint, pool in pins.items()}
+        valid = {mint: pool for mint, pool in pins.items() if _addresses.is_valid_address(pool)}
+        self.stats["invalid_address"] += len(pins) - len(valid)
+        self._mint_of = {(NETWORK, pool): mint for mint, pool in valid.items()}
         self.scheduler.set_universe(set(self._mint_of))
         for key, mint in self._mint_of.items():
             self.scheduler.watch(key).mint = mint
@@ -108,7 +112,7 @@ class Feed:
             wait = self.budget.wait_seconds(now)
             if wait > 0:
                 return min(wait, 60.0)
-            batch = self.scheduler.next_batch(now, self._open_positions())
+            batch = self.scheduler.next_batch(now, self._valid_open_positions())
             if batch is not None and batch.has_open:
                 return await self._fetch(batch, now)        # open positions beat everything
             if self._pending:
@@ -122,6 +126,16 @@ class Feed:
             self.stats["errors"] += 1
             self._logger.warning("event=feed_step_error error_type=%s", type(error).__name__)
             return ERROR_WAIT_SECONDS
+
+    def _valid_open_positions(self) -> set[PoolKey]:
+        """Open positions with a usable pool address; a malformed one is counted once and never requested."""
+        keys = set(self._open_positions())
+        valid = {key for key in keys if _addresses.is_valid_address(key[1])}
+        for key in keys - valid:
+            if key not in self._invalid_seen:
+                self._invalid_seen.add(key)
+                self.stats["invalid_address"] += 1
+        return valid
 
     async def run(self, stop_event: asyncio.Event, wait=_real_wait) -> None:
         while not stop_event.is_set():
@@ -208,6 +222,7 @@ class Feed:
         if report.skipped_cap:
             self.stats["pin_skipped_cap"] += 1
             self._pending = []                               # the monthly cap is spent: retry at the next photo
+        self.stats["invalid_address"] += report.invalid
         self.stats["pinned"] += len(report.pinned)
         self.stats["unpinnable"] += len(report.unpinnable)
         self.stats["pin_changed"] += len(report.changed)
@@ -263,6 +278,7 @@ class Feed:
             raise
         except Exception as error:  # noqa: BLE001 - the feed must outlive provider and callback faults
             self.stats["errors"] += 1
+            self.scheduler.mark_failure(batch.pools, self._clock())     # no miss, no attempt mark: retry smaller, later
             self._logger.warning("event=feed_dex_error error_type=%s", type(error).__name__)
             return ERROR_WAIT_SECONDS
         received = self._clock()
@@ -320,7 +336,7 @@ class Feed:
     async def _verify_due(self, now: datetime) -> None:
         """At most ONE second-source call per step, for up to 30 due pools (oldest check first)."""
         reference = self._settings.reference_sol_pool
-        tracked = {key for key in self._open_positions() | set(self._mint_of) if key[1] != reference}
+        tracked = {key for key in self._valid_open_positions() | set(self._mint_of) if key[1] != reference}
         due = [watch for watch in self.scheduler.watches(sorted(tracked)) if self.verifier.secondary_due(watch, now)]
         if not due:
             return
