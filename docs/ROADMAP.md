@@ -6,7 +6,7 @@ Leyenda: **HECHO** · **PRÓXIMO** · **EN ESPERA** (depende de otra cosa o del 
 
 ## Próximo punto
 
-**Operador paper en directo v2** (spec: `docs/superpowers/specs/2026-10-11-live-paper-operator-v2-design.md`, aprobado por el usuario el 11-oct con la Enmienda 2: monedas consolidadas de Solana, 0,2 SOL). Un operador que corre 24/7 en el servidor Ubuntu con una cartera de prueba en SOL, vigila primero sus posiciones abiertas, usa un plan de operación común, reparte el dinero por riesgo y compara varias estrategias a la vez sobre los mismos datos en directo.
+**Operador paper en directo v2. Estado: plan A (motor) hecho y fusionado; siguiente, plan B** (arranque en `docs/superpowers/plan-b-kickoff.md`). Spec: `docs/superpowers/specs/2026-10-11-live-paper-operator-v2-design.md`, aprobado por el usuario el 11-oct con la Enmienda 2: monedas consolidadas de Solana, 0,2 SOL). Un operador que corre 24/7 en el servidor Ubuntu con una cartera de prueba en SOL, vigila primero sus posiciones abiertas, usa un plan de operación común, reparte el dinero por riesgo y compara varias estrategias a la vez sobre los mismos datos en directo.
 
 Orden: revisión del spec por el usuario → planes A–E (motor v2, feed/vigilancia, operador, evaluación, despliegue) → prueba funcional corta en el Mac → commit del preregistro v2 → arranque en el servidor → **nuevo corte** → 4 semanas y 500 entradas → veredicto.
 
@@ -57,7 +57,7 @@ Orden: revisión del spec por el usuario → planes A–E (motor v2, feed/vigila
 
 ## Decisiones pendientes del usuario
 
-1. ~~Revisar el spec del operador v2~~ **Aprobado el 11-oct.** Pendiente: decidir la fusión de la rama `feature/operator-v2-engine` en `main` (plan A hecho) y poner la clave gratuita de Jupiter en `.env` (plan B).
+1. ~~Revisar el spec del operador v2~~ **Aprobado el 11-oct.** Plan A **fusionado en `main` el 11-oct**. Pendiente: poner la clave gratuita de Jupiter en `.env` (plan B).
 2. ~~Universo y capital~~ **Decidido el 11-oct:** consolidadas y 0,2 SOL. Falta: ¿solo etiqueta meme o todas las que pasen la regla? y clave gratuita de Jupiter.
 3. Cómo llega el código al servidor (un `git push` requiere confirmación expresa).
 4. Spec de la interfaz web (la hará el usuario).
