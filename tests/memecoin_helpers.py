@@ -12,10 +12,10 @@ WINDOW_KEYS = ("m5", "m15", "h1", "h6", "h24")
 def raw_item(
     address: str = "pool-1", *, price: str = "0.01", liquidity: str = "20000",
     created_at: str = "2026-10-09T11:50:00Z", buys: int = 10, sells: int = 2,
-    change: str = "10", volume: str = "500",
+    change: str = "10", volume: str = "500", base_token: str | None = None, quote_token: str | None = None,
 ) -> dict:
     """A GeckoTerminal-shaped pool item. The default pool is 10 minutes old at NOW."""
-    return {
+    item = {
         "id": f"solana_{address}",
         "type": "pool",
         "attributes": {
@@ -30,16 +30,23 @@ def raw_item(
             "volume_usd": {key: volume for key in WINDOW_KEYS},
         },
     }
+    if base_token is not None:
+        item["relationships"] = {
+            "base_token": {"data": {"id": f"solana_{base_token}", "type": "token"}},
+            "quote_token": {"data": {"id": f"solana_{quote_token or 'quote'}", "type": "token"}},
+        }
+    return item
 
 
 def make_snapshot(
     *, network: str = "solana", pool: str = "pool-1", at: float = 0, price: str = "0.01",
     liquidity: str = "20000", created_ago: float = 600, buys: int = 10, sells: int = 2, change: str = "10",
+    token: str | None = None,
 ) -> PoolSnapshot:
     """A snapshot received `at` seconds after NOW for a pool created `created_ago` seconds before NOW."""
     window = PoolWindow(buys=buys, sells=sells, volume_usd=Decimal(500), price_change_pct=Decimal(change))
     return PoolSnapshot(
-        network=network, pool_address=pool, name=f"{pool} / SOL",
+        network=network, pool_address=pool, token_address=token, name=f"{pool} / SOL",
         pool_created_at=NOW - timedelta(seconds=created_ago), price_usd=Decimal(price),
         liquidity_usd=Decimal(liquidity), fdv_usd=Decimal(100000),
         windows={"m5": window, "m15": window, "h1": window},

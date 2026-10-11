@@ -21,6 +21,15 @@ def _decimal(value: object) -> Decimal | None:
     return parsed if parsed.is_finite() else None
 
 
+def _base_token(item: dict, network: str) -> str | None:
+    data = ((item.get("relationships") or {}).get("base_token") or {}).get("data")
+    token_id = data.get("id") if isinstance(data, dict) else None
+    prefix = f"{network}_"
+    if isinstance(token_id, str) and token_id.startswith(prefix) and len(token_id) > len(prefix):
+        return token_id[len(prefix):]
+    return None
+
+
 def _window(attributes: dict, key: str) -> PoolWindow | None:
     transactions = (attributes.get("transactions") or {}).get(key)
     volume = _decimal((attributes.get("volume_usd") or {}).get(key))
@@ -65,7 +74,8 @@ def parse_pool(item: object, network: str, received: datetime, source: str = SOU
     fdv = _decimal(attributes.get("fdv_usd"))
     try:
         return PoolSnapshot(
-            network=network, pool_address=address, name=str(attributes.get("name") or address),
+            network=network, pool_address=address, token_address=_base_token(item, network),
+            name=str(attributes.get("name") or address),
             pool_created_at=created_at, price_usd=price, liquidity_usd=liquidity,
             fdv_usd=fdv if fdv is not None and fdv >= 0 else None, windows=windows,
             source=source, received_timestamp=received,

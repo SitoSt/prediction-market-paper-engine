@@ -95,6 +95,7 @@ class MemeEngineV2:
         self._pending: list[_Pending] = []
         self._last: dict[PoolKey, PoolSnapshot] = {}
         self._last_exit: dict[PoolKey, datetime] = {}
+        self._token_key: dict[PoolKey, PoolKey] = {}
         self._last_rate: Decimal | None = None
         self._trade_counter = 0
         self._position_counter = 0
@@ -103,6 +104,7 @@ class MemeEngineV2:
 
     def process(self, snapshot: PoolSnapshot) -> None:
         key = (snapshot.network, snapshot.pool_address)
+        self._token_key[key] = (snapshot.network, snapshot.token_address or snapshot.pool_address)
         self._expire_stale_buys(snapshot.received_timestamp)
         self._execute_due(snapshot, key)
         self._last[key] = snapshot
@@ -144,7 +146,7 @@ class MemeEngineV2:
             return
         if any(o.key == key and o.kind == "buy" for o in self._pending):
             return
-        last_exit = self._last_exit.get(key)
+        last_exit = self._last_exit.get(self._token_key.get(key, key))
         if last_exit is not None and now - last_exit < timedelta(seconds=self._settings.reentry_cooldown_seconds):
             return
         self._position_counter += 1
@@ -268,7 +270,7 @@ class MemeEngineV2:
             self.cash_sol += position.deposit_sol
             self.locked_sol -= position.deposit_sol
             del self._positions[order.position_id]
-            self._last_exit[order.key] = now
+            self._last_exit[self._token_key.get(order.key, order.key)] = now
         else:
             position.state.partial_done = True
             position.exit_pending = False

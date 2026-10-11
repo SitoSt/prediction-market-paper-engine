@@ -87,3 +87,13 @@ def test_cash_effect_by_side_and_status():
 
 def test_snapshot_age_grows_with_receipt_time():
     assert make_snapshot(at=60, created_ago=600).age_seconds == 660
+
+
+def test_parse_pool_reads_the_base_token_from_relationships():
+    item = raw_item("pool-9", base_token="MintAAA", quote_token="So11111111111111111111111111111111111111112")
+    snapshot = parse_pool(item, "solana", NOW)
+    assert snapshot.token_address == "MintAAA"
+
+
+def test_parse_pool_without_relationships_has_no_token():
+    assert parse_pool(raw_item("pool-9"), "solana", NOW).token_address is None

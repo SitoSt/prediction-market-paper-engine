@@ -35,6 +35,7 @@ class PoolSnapshot(DomainModel):
 
     network: str = Field(min_length=1)
     pool_address: str = Field(min_length=1)
+    token_address: str | None = None
     name: str
     pool_created_at: datetime
     price_usd: PositiveDecimal

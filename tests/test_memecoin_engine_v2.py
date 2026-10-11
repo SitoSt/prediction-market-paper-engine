@@ -39,6 +39,10 @@ def snap(pool="pool-1", at=0, price="1.00", liquidity="100000"):
     return make_snapshot(pool=pool, at=at, price=price, liquidity=liquidity)
 
 
+def tsnap(pool, at, price="1.00"):
+    return make_snapshot(pool=pool, at=at, price=price, liquidity="100000", token="tok")
+
+
 def run(engine, snapshots):
     for snapshot in snapshots:
         engine.process(snapshot)
@@ -221,6 +225,17 @@ def test_reentry_in_the_same_pool_waits_for_the_cooldown():
     buys = [t for t in trades if t.side == "buy"]
     assert [t.status for t in buys] == ["filled", "filled"]
     assert buys[1].executed_at == snap(at=86440).received_timestamp
+
+
+def test_reentry_through_another_pool_of_the_same_token_waits_for_the_cooldown():
+    engine = make_engine()
+    trades = run(engine, [
+        tsnap("pool-1", 0), tsnap("pool-1", 5), tsnap("pool-1", 10, "0.85"), tsnap("pool-1", 20, "0.84"),
+        tsnap("pool-2", 30), tsnap("pool-2", 40), tsnap("pool-2", 86430), tsnap("pool-2", 86440),
+    ])
+    buys = [t for t in trades if t.side == "buy"]
+    assert [(t.pool_address, t.status) for t in buys] == [("pool-1", "filled"), ("pool-2", "filled")]
+    assert buys[1].executed_at == tsnap("pool-2", 86440).received_timestamp
 
 
 def test_cash_effects_in_sol_reconcile_after_a_full_close_with_fees_and_deposit():
