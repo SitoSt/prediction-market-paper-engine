@@ -132,3 +132,25 @@ def test_answers_depend_only_on_the_retained_horizon():
             assert full.get(mint, slot) == tail.get(mint, slot)
             assert full.get(mint, slot - 12) == tail.get(mint, slot - 12)
             assert full.previous(mint, slot) == tail.previous(mint, slot)
+
+
+def test_mints_that_went_silent_are_forgotten_and_return_cold():
+    grid = SlotGrid()
+    for k in range(300):
+        grid.observe(at_slot(k, mint="Gone"))
+    assert grid.coverage("Gone", BASE + 300).warm
+    for k in range(300, 300 + RETAIN_SLOTS + 2):
+        grid.observe(at_slot(k, mint="Live"))
+    assert "Gone" not in grid._series and "Gone" not in grid._last
+    assert set(grid._series) == {"Live"} and len(grid._series["Live"]) <= RETAIN_SLOTS
+    back = 300 + RETAIN_SLOTS + 3
+    assert grid.observe(at_slot(back, mint="Gone")) is not None
+    coverage = grid.coverage("Gone", BASE + back)
+    assert not coverage.warm and coverage.observed == 0 and not coverage.anchored
+
+
+def test_memory_stays_bounded_with_churning_mints():
+    grid = SlotGrid()
+    for k in range(3 * RETAIN_SLOTS):
+        grid.observe(at_slot(k, mint=f"M{k}"))
+    assert len(grid._series) <= RETAIN_SLOTS + 1 and len(grid._last) <= RETAIN_SLOTS + 1

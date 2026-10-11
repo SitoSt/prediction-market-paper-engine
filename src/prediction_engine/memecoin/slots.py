@@ -74,6 +74,7 @@ class SlotGrid:
     def __init__(self) -> None:
         self._series: dict[str, dict[int, SlotObs]] = {}
         self._last: dict[str, int] = {}
+        self._newest = -1 << 62              # newest slot seen on any mint; drives the purge of silent mints
 
     def observe(self, snapshot: PoolSnapshot) -> SlotObs | None:
         """Record `snapshot` if it is the first of its (mint, slot). None: no mint, same slot again, or late."""
@@ -84,6 +85,8 @@ class SlotGrid:
         last = self._last.get(mint)
         if last is not None and slot <= last:
             return None
+        if slot <= self._newest - RETAIN_SLOTS:
+            return None                      # older than anything retained (a purged mint cannot take it back)
         obs = SlotObs(
             mint=mint, slot=slot, received_timestamp=snapshot.received_timestamp,
             pool_address=snapshot.pool_address, price_usd=snapshot.price_usd, liquidity_usd=snapshot.liquidity_usd,
@@ -94,7 +97,17 @@ class SlotGrid:
         self._last[mint] = slot
         for old in [k for k in series if k <= slot - RETAIN_SLOTS]:
             del series[old]
+        if slot > self._newest:
+            self._newest = slot
+            self._forget_silent()
         return obs
+
+    def _forget_silent(self) -> None:
+        """Drop mints whose last slot left the retained horizon: they hold no readable slot and come back cold."""
+        cutoff = self._newest - RETAIN_SLOTS
+        for mint in [m for m, last in self._last.items() if last <= cutoff]:
+            del self._last[mint]
+            self._series.pop(mint, None)
 
     def get(self, mint: str, slot: int) -> SlotObs | None:
         return self._series.get(mint, {}).get(slot)
