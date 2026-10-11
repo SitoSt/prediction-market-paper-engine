@@ -52,3 +52,19 @@ def make_snapshot(
         windows={"m5": window, "m15": window, "h1": window},
         source="test", received_timestamp=NOW + timedelta(seconds=at),
     )
+
+
+def dex_item(
+    address: str = "pair-1", *, base: str = "MintA", price: str | None = "0.5", liquidity: float | None = 250000.0,
+    created_ms: int | None = 1_700_000_000_000,
+) -> dict:
+    """A DexScreener-shaped pair (latest/dex/pairs/solana/...)."""
+    windows = ("m5", "h1", "h6", "h24")
+    return {
+        "chainId": "solana", "dexId": "raydium", "pairAddress": address,
+        "baseToken": {"address": base, "symbol": "AAA"}, "quoteToken": {"address": "So11111111111111111111111111111111111111112", "symbol": "SOL"},
+        "priceUsd": price, "priceNative": "0.004", "liquidity": {"usd": liquidity, "base": 1000.0, "quote": 20.0},
+        "pairCreatedAt": created_ms, "fdv": 1000000,
+        "txns": {key: {"buys": 10, "sells": 5} for key in windows},
+        "volume": {key: 1000.0 for key in windows}, "priceChange": {key: 1.5 for key in windows},
+    }

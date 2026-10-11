@@ -18,7 +18,7 @@ from prediction_engine.storage import Database, LedgerRepository
 
 from .engine import MemeEngine
 from .models import MemeTrade, PoolSnapshot, usd
-from .normalize import parse_pool
+from .normalize import SOURCE, parse_pool
 from .storage import SnapshotRepository, TradeRepository
 from .strategies import build_strategy
 
@@ -37,7 +37,7 @@ def settings_fingerprint(settings: MemecoinSettings) -> str:
 
 def _iterate(source: Database, start: datetime, end: datetime, counters: dict[str, int]) -> Iterator[PoolSnapshot]:
     repository = SnapshotRepository(source)
-    for stored in repository.iter_range(start, end):
+    for stored in repository.iter_range(start, end, source=SOURCE):
         snapshot = parse_pool(stored.raw, stored.network, stored.received, stored.source)
         if snapshot is None:
             counters["skipped"] += 1

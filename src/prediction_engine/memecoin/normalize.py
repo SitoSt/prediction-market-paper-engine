@@ -82,3 +82,78 @@ def parse_pool(item: object, network: str, received: datetime, source: str = SOU
         )
     except ValueError:
         return None
+
+
+DEX_SOURCE = "dexscreener"
+DEX_REQUIRED_WINDOWS = ("m5", "h1", "h24")
+DEX_OPTIONAL_WINDOWS = ("h6",)
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if Decimal(str(value)).is_finite() else None
+
+
+def _dex_window(item: dict, key: str) -> PoolWindow | None:
+    transactions = (item.get("txns") or {}).get(key)
+    volume = _number((item.get("volume") or {}).get(key))
+    change = _number((item.get("priceChange") or {}).get(key))
+    if not isinstance(transactions, dict) or volume is None or volume < 0 or change is None:
+        return None
+    try:
+        return PoolWindow(
+            buys=int(transactions["buys"]), sells=int(transactions["sells"]),
+            volume_usd=Decimal(str(volume)), price_change_pct=Decimal(str(change)),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def parse_dexscreener_pair(item: object, received: datetime) -> PoolSnapshot | None:
+    """Return a snapshot, or None when the pair lacks anything the engine needs. Never raises."""
+    if not isinstance(item, dict) or item.get("chainId") != "solana":
+        return None
+    address = item.get("pairAddress")
+    base = item.get("baseToken") if isinstance(item.get("baseToken"), dict) else {}
+    token = base.get("address")
+    price = _decimal(item.get("priceUsd")) if isinstance(item.get("priceUsd"), str) else None
+    liquidity_raw = item.get("liquidity")
+    liquidity = _number(liquidity_raw.get("usd")) if isinstance(liquidity_raw, dict) else None
+    created_ms = item.get("pairCreatedAt")
+    if not isinstance(address, str) or not address or not isinstance(token, str) or not token:
+        return None
+    if price is None or price <= 0 or liquidity is None or liquidity < 0:
+        return None
+    if isinstance(created_ms, bool) or not isinstance(created_ms, int) or created_ms <= 0:
+        return None
+    windows: dict[str, PoolWindow] = {}
+    for key in DEX_REQUIRED_WINDOWS:
+        window = _dex_window(item, key)
+        if window is None:
+            return None
+        windows[key] = window
+    for key in DEX_OPTIONAL_WINDOWS:
+        window = _dex_window(item, key)
+        if window is not None:
+            windows[key] = window
+    quote = item.get("quoteToken") if isinstance(item.get("quoteToken"), dict) else {}
+    fdv = _number(item.get("fdv"))
+    try:
+        return PoolSnapshot(
+            network="solana", pool_address=address, token_address=token,
+            name=f"{base.get('symbol') or token}/{quote.get('symbol') or '?'}",
+            pool_created_at=datetime.fromtimestamp(created_ms / 1000, UTC), price_usd=price,
+            liquidity_usd=Decimal(str(liquidity)), fdv_usd=Decimal(str(fdv)) if fdv is not None and fdv >= 0 else None,
+            windows=windows, source=DEX_SOURCE, received_timestamp=received,
+        )
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def parse_snapshot(source: str, raw: object, network: str, received: datetime) -> PoolSnapshot | None:
+    if source == SOURCE:
+        return parse_pool(raw, network, received, source)
+    if source == DEX_SOURCE:
+        return parse_dexscreener_pair(raw, received)
+    return None
