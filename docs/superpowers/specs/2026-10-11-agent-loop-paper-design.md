@@ -42,10 +42,11 @@ recolector (ya existe) -> meme_snapshots
 Interfaz mínima: `judge(snapshot, context) -> Judgment`. Orden de construcción:
 
 1. **`rules` (gratis, hoy).** Código que calcula las mismas preguntas con datos del snapshot (liquidez, edad, concentración si hay datos, caída reciente). Es la línea base "sin IA" de la capa de agentes: si un LLM no la mejora, no vale su coste.
-2. **Un LLM como segundo proveedor.** Opciones por coste, **sin verificar hoy** (límites y precios gratuitos cambian; se comprueban al elegir):
-   - Un modelo local (p. ej. con Ollama; no está instalado ahora). Gratis, más lento y más débil.
-   - Una API con capa gratuita, con límite de peticiones.
-   - Claude Code en modo no interactivo, si el uso entra en tu suscripción. Hay que confirmar los límites.
+2. **Claude como segundo proveedor (decisión del usuario, 11-oct).** El usuario tiene suscripciones de Claude con límites amplios y créditos de API, y no le importa el coste mientras se aprenda algo. Dos backends detrás de la misma interfaz:
+   - **`claude_code` (primero):** Claude Code en modo no interactivo (`claude -p`, salida JSON con esquema), que consume la suscripción. Hay que comprobar sus límites reales y las condiciones de uso para un bucle automático; se usa una sola cuenta y no se rotan cuentas para esquivar límites.
+   - **`claude_api` (después):** la API de Claude con clave propia, que consume créditos. Misma interfaz, se activa por configuración. La clave va en variable de entorno, nunca en el repo.
+   - El modelo se elige por configuración y se registra en `meme_judgments`. Se empieza por un modelo pequeño y barato para el volumen y se reserva uno mayor para el escéptico o los casos dudosos.
+   - Un modelo local queda como opción futura, no necesaria ahora.
 3. **Jev,** cuando haya créditos. Entra como otro proveedor y se compara con los anteriores con las mismas métricas.
 
 ## 5. Presupuesto y frenos
@@ -84,5 +85,5 @@ No entra en la primera versión. Cuando entre: un proveedor de "sentimiento" que
 
 ## 10. Preguntas abiertas
 
-- ¿Qué LLM gratuito o local usamos primero? Hay que comprobar límites reales.
+- Resuelta: el primer LLM es Claude (Claude Code primero, API después). Queda por medir el límite real de `claude -p` en un bucle continuo.
 - ¿Cada cuántos minutos corre el bucle? Depende de cuánto tarde un pool en perder su ventaja; se mide con los datos que ya hay.
