@@ -1,10 +1,13 @@
+from datetime import timedelta
 from decimal import Decimal
 
 import pytest
-from memecoin_helpers import NOW, make_snapshot
+from memecoin_helpers import NOW, make_snapshot, raw_item
 
 from prediction_engine.config import MemecoinSettings
 from prediction_engine.memecoin.agents import ProviderError, RulesProvider, Verdict
+from prediction_engine.memecoin.replay import run_in_memory
+from prediction_engine.memecoin.storage import SnapshotRepository
 from prediction_engine.memecoin.strategies import (
     STRATEGY_NAMES,
     AgentGated,
@@ -17,6 +20,7 @@ from prediction_engine.memecoin.strategy import (
     OpenPosition,
     momentum_entry_ok,
 )
+from prediction_engine.storage import Database
 
 S = MemecoinSettings()
 
@@ -142,3 +146,42 @@ def test_agent_gated_rules_is_registered_and_round_trips_by_name():
     assert "agent_gated_rules" in STRATEGY_NAMES
     strategy = build_strategy("agent_gated_rules", S)
     assert strategy.name == "agent_gated_rules" and strategy.version == "1+1"
+
+
+SIM = MemecoinSettings(rug_rate=0, max_slippage=0.5, max_open_positions=5)
+
+
+def seeded(tmp_path, *, clean_liquidity="20000", risky_liquidity="6000"):
+    database = Database.open(tmp_path / "m.db")
+    repo = SnapshotRepository(database)
+    for pool, liquidity, created in (
+        ("clean", clean_liquidity, "2026-10-09T11:50:00Z"),     # age 600 s at NOW
+        ("risky", risky_liquidity, "2026-10-09T11:53:20Z"),     # age 400 s at NOW
+    ):
+        for seconds, price in [(0, "0.01"), (10, "0.01"), (30, "0.02"), (60, "0.02")]:
+            repo.append(
+                "solana", pool, "geckoterminal", NOW + timedelta(seconds=seconds),
+                raw_item(pool, price=price, liquidity=liquidity, created_at=created, buys=9, sells=3),
+            )
+    return database
+
+
+def bought(trades):
+    return sorted({t.pool_address for t in trades if t.side == "buy" and t.status == "filled"})
+
+
+def test_gated_replay_skips_the_risky_pool_that_momentum_enters(tmp_path):
+    database = seeded(tmp_path)
+    start, end = NOW - timedelta(hours=1), NOW + timedelta(hours=1)
+    momentum = run_in_memory(SIM, "new_pool_momentum", database, start, end)
+    gated = run_in_memory(SIM, "agent_gated_rules", database, start, end)
+    assert bought(momentum) == ["clean", "risky"]
+    assert bought(gated) == ["clean"]
+
+
+def test_gated_replay_is_deterministic(tmp_path):
+    database = seeded(tmp_path)
+    start, end = NOW - timedelta(hours=1), NOW + timedelta(hours=1)
+    first = run_in_memory(SIM, "agent_gated_rules", database, start, end, run_id="r")
+    second = run_in_memory(SIM, "agent_gated_rules", database, start, end, run_id="r")
+    assert [t.model_dump() for t in first] == [t.model_dump() for t in second]
