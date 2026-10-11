@@ -26,9 +26,10 @@ from .feed_storage import FeedRepository
 from .gecko import CoinGeckoClient, DailyCallCounter, MonthlyCallCounter
 from .http import HttpxJsonClient
 from .jupiter import JupiterClient
+from .operator import OperatorFault
 from .operator_report import build_operator_status
 from .operator_run import new_run_id, replay_range, replay_run, resume_run, start_run
-from .operator_storage import OperatorStore
+from .operator_storage import OperatorStore, ReplayDivergence
 from .replay import run_in_memory, run_replay, settings_fingerprint
 from .reports import build_meme_report, rug_sensitivity, summarize_trades
 from .storage import SnapshotRepository
@@ -275,6 +276,10 @@ def _operate(parser, settings, data_dir: Path, args) -> None:
     except ValueError as exc:
         database.close()
         parser.error(str(exc))
+    except (ReplayDivergence, OperatorFault) as exc:      # the recorded run no longer replays: not a usage error
+        database.close()
+        logger.error("event=memecoin_operate_resume_failed error_type=%s", type(exc).__name__)
+        parser.exit(1, f"{parser.prog}: error: {type(exc).__name__}: {exc}\n")
     on_snapshot, on_verification, on_batch_end = operator.feed_callbacks()
     feed, clients, _ = _build_feed(settings, database, open_positions=operator.open_positions,
                                    on_snapshot=on_snapshot, on_verification=on_verification,
@@ -292,6 +297,8 @@ def _operate(parser, settings, data_dir: Path, args) -> None:
             except (NotImplementedError, ValueError):
                 pass
         beat = asyncio.create_task(_heartbeat(store, operator.run_id, stop))
+        # a heartbeat that dies (a storage error) stops the feed; `await beat` below re-raises it: the run fails
+        beat.add_done_callback(lambda task: stop.set() if not task.cancelled() and task.exception() else None)
         try:
             feed.start()
             await feed.run(stop)

@@ -2,6 +2,7 @@
 
 import json
 import signal
+import sqlite3
 
 import pytest
 from test_feed_cli import (  # noqa: F401 - pytest fixture, requested by name
@@ -11,7 +12,9 @@ from test_feed_cli import (  # noqa: F401 - pytest fixture, requested by name
 )
 
 from prediction_engine.cli import build_parser, main
-from prediction_engine.memecoin.operator_storage import OperatorStore
+from prediction_engine.memecoin import cli as meme_cli
+from prediction_engine.memecoin.operator import OperatorFault
+from prediction_engine.memecoin.operator_storage import OperatorStore, ReplayDivergence
 from prediction_engine.storage import Database
 
 STRATEGIES = ["breakout_24h", "dip_reversion", "no_trade", "random_eligible_v2"]
@@ -115,3 +118,49 @@ def test_operator_status_of_an_unknown_run_says_so(tmp_path, capsys):
     Database.open(tmp_path / "memecoin.db").close()
     main(["memecoin", "operator-status", "--data-dir", str(tmp_path), "--run-id", "nope"])
     assert json.loads(capsys.readouterr().out) == {"error": "unknown operator run: nope"}
+
+
+@pytest.mark.usefixtures("fakes")
+@pytest.mark.parametrize("fault", [ReplayDivergence("trade op-1-cheap-t1 differs"), OperatorFault("accounting")])
+def test_a_resume_that_diverges_from_its_rows_is_a_clean_error(tmp_path, monkeypatch, capsys, fault):
+    opened = []
+    real_open = Database.open
+    monkeypatch.setattr(meme_cli.Database, "open", lambda path: opened.append(real_open(path)) or opened[-1])
+
+    def diverge(*_args, **_kwargs):
+        raise fault
+
+    monkeypatch.setattr(meme_cli, "resume_run", diverge)
+    with pytest.raises(SystemExit) as exit_info:
+        main(["memecoin", "operate", *seeded(tmp_path), *common(tmp_path), "--resume", "op-1", "--log-level", "ERROR"])
+    assert exit_info.value.code == 1                                          # not a usage error (2)
+    assert str(fault) in capsys.readouterr().err
+    with pytest.raises(sqlite3.ProgrammingError):                             # the database was closed
+        opened[0].connection.execute("SELECT 1")
+
+
+@pytest.mark.usefixtures("fakes")
+def test_a_heartbeat_that_dies_on_a_storage_error_stops_the_operator(tmp_path, monkeypatch):
+    real_heartbeat = OperatorStore.heartbeat
+
+    def heartbeat(self, run_id, at, *, last_event_at=None):
+        if last_event_at is None:                                             # only the wall-clock heartbeat task
+            raise sqlite3.OperationalError("disk I/O error")
+        return real_heartbeat(self, run_id, at, last_event_at=last_event_at)
+
+    def hang(*_args):
+        raise TimeoutError("the operator kept running after its heartbeat died")
+
+    monkeypatch.setattr(OperatorStore, "heartbeat", heartbeat)
+    previous = signal.signal(signal.SIGALRM, hang)
+    signal.alarm(20)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            main(["memecoin", "operate", *seeded(tmp_path), *common(tmp_path), "--log-level", "ERROR"])
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+    database = Database.open(tmp_path / "memecoin.db")
+    [status] = [row[0] for row in database.connection.execute("SELECT status FROM operator_runs")]
+    database.close()
+    assert status == "failed"
