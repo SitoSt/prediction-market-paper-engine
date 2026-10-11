@@ -80,16 +80,50 @@ def test_v1_replay_reads_only_geckoterminal_rows(tmp_path):
     lambda i: i.update(volume="x"),
     lambda i: i.update(priceChange=[1]),
     lambda i: i["volume"].update(h24=10**400),
-    lambda i: i["priceChange"].update(h1=10**400),
+    lambda i: i["txns"]["h24"].update(buys=float("inf")),
+    lambda i: i["txns"]["h24"].update(buys=True),
+    lambda i: i["txns"]["h24"].update(buys=1.9),
+    lambda i: i["txns"]["h24"].update(sells="5"),
+    lambda i: i["priceChange"].update(h24=10**400),
     lambda i: i.update(liquidity={"usd": 10**400}),
-    lambda i: i["txns"]["m5"].update(buys=float("inf")),
-    lambda i: i["txns"]["m5"].update(buys=True),
-    lambda i: i["txns"]["m5"].update(buys=1.9),
-    lambda i: i["txns"]["m5"].update(sells="5"),
 ])
-def test_malformed_provider_json_never_raises(mutate):
+def test_malformed_mandatory_data_returns_none_and_never_raises(mutate):
     item = dex_item()
     mutate(item)
+    assert parse_dexscreener_pair(item, NOW) is None
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda i: i["txns"].update(m5=[1]),
+    lambda i: i["volume"].update(h1="x"),
+    lambda i: i["priceChange"].update(h6=10**400),
+    lambda i: i["txns"]["m5"].update(buys=float("inf")),
+    lambda i: i["txns"]["m5"].update(buys=True),
+    lambda i: i["txns"]["h1"].update(buys=1.9),
+    lambda i: i["txns"]["h6"].update(sells="5"),
+])
+def test_a_malformed_optional_window_is_skipped_and_the_pair_stays_usable(mutate):
+    item = dex_item()
+    mutate(item)
+    snapshot = parse_dexscreener_pair(item, NOW)
+    assert snapshot is not None and "h24" in snapshot.windows and len(snapshot.windows) == 3
+
+
+def test_only_h24_is_mandatory():
+    item = dex_item()
+    for field in ("txns", "volume", "priceChange"):
+        for key in ("m5", "h1", "h6"):
+            del item[field][key]
+    assert set(parse_dexscreener_pair(item, NOW).windows) == {"h24"}
+    item = dex_item()
+    for field in ("txns", "volume", "priceChange"):
+        del item[field]["m5"]
+    assert set(parse_dexscreener_pair(item, NOW).windows) == {"h1", "h6", "h24"}
+
+
+def test_malformed_h24_makes_the_pair_unusable():
+    item = dex_item()
+    item["txns"]["h24"] = [1]
     assert parse_dexscreener_pair(item, NOW) is None
 
 

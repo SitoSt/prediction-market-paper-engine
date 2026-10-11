@@ -85,8 +85,9 @@ def parse_pool(item: object, network: str, received: datetime, source: str = SOU
 
 
 DEX_SOURCE = "dexscreener"
-DEX_REQUIRED_WINDOWS = ("m5", "h1", "h24")
-DEX_OPTIONAL_WINDOWS = ("h6",)
+# Only h24 is guaranteed: DexScreener omits m5/h1/h6 for quiet pools and they flicker in and out.
+DEX_REQUIRED_WINDOWS = ("h24",)
+DEX_OPTIONAL_WINDOWS = ("m5", "h1", "h6")
 
 
 def _number(value: object) -> float | None:
@@ -125,7 +126,12 @@ def _dex_window(item: dict, key: str) -> PoolWindow | None:
 
 
 def parse_dexscreener_pair(item: object, received: datetime) -> PoolSnapshot | None:
-    """Return a snapshot, or None when the pair lacks anything the engine needs. Never raises."""
+    """Return a snapshot, or None when the pair lacks anything the engine needs. Never raises.
+
+    Only the h24 window is mandatory; m5, h1 and h6 are included when they parse and skipped otherwise.
+    Strategies for this universe must read windows with `.get(...)`: V1 strategies index windows["m5"]
+    and must not be run on DexScreener snapshots.
+    """
     if not isinstance(item, dict) or item.get("chainId") != "solana":
         return None
     address = item.get("pairAddress")
