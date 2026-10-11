@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 _V1_SCHEMA = """
@@ -216,6 +216,9 @@ class Database:
             current = 6
         if current == 6:
             self._migrate_v7()
+            current = 7
+        if current == 7:
+            self._migrate_v8()
 
     def _migrate_v2(self) -> None:
         """Give every historical raw event the same identity used by new appends."""
@@ -444,6 +447,62 @@ class Database:
             )
             self.connection.execute(
                 "INSERT INTO schema_migrations(version, applied_at) VALUES (7, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
+            )
+            self.connection.execute("COMMIT")
+        except BaseException:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def _migrate_v8(self) -> None:
+        """Operator-v2 feed tables: universe photos, pins, watch state, coverage, API call counter. Re-runnable."""
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.connection.execute(
+                """CREATE TABLE IF NOT EXISTS universe_photos (
+                    photo_id INTEGER PRIMARY KEY, taken_at TEXT NOT NULL, tokens_seen INTEGER NOT NULL,
+                    tokens_passed INTEGER NOT NULL, rule_json TEXT NOT NULL)"""
+            )
+            self.connection.execute(
+                """CREATE TABLE IF NOT EXISTS universe_evaluations (
+                    photo_id INTEGER NOT NULL REFERENCES universe_photos(photo_id), mint TEXT NOT NULL, symbol TEXT NOT NULL,
+                    passed INTEGER NOT NULL, reasons_json TEXT NOT NULL, age_days REAL, liquidity_usd REAL, volume_24h_usd REAL,
+                    holder_count INTEGER, mint_disabled INTEGER, freeze_disabled INTEGER, tags_json TEXT NOT NULL,
+                    PRIMARY KEY (photo_id, mint))"""
+            )
+            self.connection.execute(
+                """CREATE TABLE IF NOT EXISTS universe_raw (
+                    photo_id INTEGER NOT NULL REFERENCES universe_photos(photo_id), mint TEXT NOT NULL, raw_json TEXT NOT NULL,
+                    PRIMARY KEY (photo_id, mint))"""
+            )
+            self.connection.execute(
+                """CREATE TABLE IF NOT EXISTS universe_pins (
+                    mint TEXT PRIMARY KEY, network TEXT NOT NULL, pool_address TEXT NOT NULL, pinned_at TEXT NOT NULL,
+                    photo_id INTEGER NOT NULL)"""
+            )
+            self.connection.execute(
+                """CREATE TABLE IF NOT EXISTS universe_pin_events (
+                    event_id INTEGER PRIMARY KEY, mint TEXT NOT NULL, observed_at TEXT NOT NULL, event TEXT NOT NULL,
+                    detail_json TEXT NOT NULL)"""
+            )
+            self.connection.execute(
+                """CREATE TABLE IF NOT EXISTS feed_watch_state (
+                    network TEXT NOT NULL, pool_address TEXT NOT NULL, mint TEXT, last_attempt TEXT, last_seen TEXT,
+                    consecutive_misses INTEGER NOT NULL DEFAULT 0, verify_state TEXT NOT NULL DEFAULT 'seen', verify_started TEXT,
+                    dead_since TEXT, last_secondary TEXT, last_secondary_status TEXT, secondary_checks INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (network, pool_address))"""
+            )
+            self.connection.execute(
+                """CREATE TABLE IF NOT EXISTS feed_coverage (
+                    day TEXT PRIMARY KEY, expected INTEGER NOT NULL, covered INTEGER NOT NULL, pools INTEGER NOT NULL,
+                    computed_at TEXT NOT NULL)"""
+            )
+            self.connection.execute(
+                """CREATE TABLE IF NOT EXISTS api_call_counter (
+                    month TEXT NOT NULL, provider TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (month, provider))"""
+            )
+            self.connection.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (8, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
             )
             self.connection.execute("COMMIT")
         except BaseException:
