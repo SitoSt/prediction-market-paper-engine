@@ -1,0 +1,72 @@
+# Roadmap del proyecto (actualizado el 11-oct-2026)
+
+Todo es **solo paper**: sin modo live, wallets, claves ni firma de órdenes (`CLAUDE.md`). "No-go / seguir recogiendo datos" es un resultado válido y esperable; ninguna estrategia se da por rentable.
+
+Leyenda: **HECHO** · **PRÓXIMO** · **EN ESPERA** (depende de otra cosa o del usuario) · **PLANIFICAR** (idea aceptada, sin diseño) · **APARCADO** · **FUERA** (prohibido por `CLAUDE.md` o decisión aparte).
+
+## Próximo punto
+
+**Operador paper en directo v2** (spec: `docs/superpowers/specs/2026-10-11-live-paper-operator-v2-design.md`, borrador pendiente de revisión del usuario). Un operador que corre 24/7 en el servidor Ubuntu con una cartera de prueba en SOL, vigila primero sus posiciones abiertas, usa un plan de operación común, reparte el dinero por riesgo y compara varias estrategias a la vez sobre los mismos datos en directo.
+
+Orden: revisión del spec por el usuario → planes A–E (motor v2, feed/vigilancia, operador, evaluación, despliegue) → prueba funcional corta en el Mac → commit del preregistro v2 → arranque en el servidor → **nuevo corte** → 4 semanas y 500 entradas → veredicto.
+
+## Vista general
+
+| # | Línea de trabajo | Estado | Dónde está |
+|---|---|---|---|
+| 1 | Motor paper de Polymarket (Tasks 1–13) | **HECHO** (pendiente verificar `docker build` y la conexión en vivo; el bloqueo de la DGOJ en España impide arrancar el recolector desde allí; un servidor en casa, en España, seguiría bloqueado) | `docs/HANDOFF.md`, specs/plan del 8-oct |
+| 2 | Meme coins V1: recolector, simulador, replay, informes | **HECHO** y fusionado en `main` (695 tests) | `docs/research/memecoin.md` |
+| 3 | Criterios go/no-go de meme coins (fijados antes de ver datos) | **HECHO**; el bootstrap que exigen **no está escrito** | `docs/research/memecoin-go-no-go.md` |
+| 4 | Capa de agentes, plan 1: proveedor `rules` + `agent_gated_rules` | **HECHO** y fusionado; su preregistro (corte 11-oct 11:12:46Z) queda **superado por el nuevo corte de v2** | `docs/research/agent-loop-preregistration.md` |
+| 5 | Diagnóstico de por qué hay pocas entradas | **HECHO** | `docs/research/entries-diagnosis-2026-10-11.md` |
+| 6 | Consejo del 11-oct (plan de operación, capital, vigilancia, evaluación) y su enmienda | **HECHO** | `docs/research/council/2026-10-11-decision-record.md` |
+| 7 | **Operador en directo v2** | **PRÓXIMO** (spec escrito) | spec del 11-oct |
+| 8 | Servidor Ubuntu 24/7 (despliegue del operador) | **EN ESPERA** de 7; decidir cómo llega el código | spec §12 |
+| 9 | Interfaz web para ver todo en tiempo real de forma interactiva | **PLANIFICAR** (el usuario escribirá su spec; solo lectura del estado) | spec §5 |
+| 10 | Capa de agentes, plan 2: Claude como proveedor (Claude Code `-p`, luego API), bucle en vivo, presupuesto de llamadas | **EN ESPERA** de 7 | `2026-10-11-agent-loop-paper-design.md` |
+| 11 | Rastreador de carteras (piezas 1–3: rastreador, descubrimiento/puntuación, copia paper) | **EN ESPERA** del usuario (cuenta Helius gratuita y ≥30 carteras con las descartadas) | `docs/research/council/2026-10-10-decision-record.md`, `wallet-candidates-2026-10-10.md` |
+| 12 | Universo de pools consolidados (medianos/grandes) | **EN ESPERA**: decisión abierta del usuario | spec §9, `memecoin-data-sources-spike-2026-10-10.md` |
+| 13 | Jev (TypeSafe) como proveedor de juicios | **APARCADO** (requiere créditos de pago) | spec de agentes §4 |
+| 14 | Sentimiento y redes sociales | **APARCADO**: experimento aparte tras 10 | spec de agentes §6 |
+| 15 | Ejecución con dinero real | **FUERA** por `CLAUDE.md`; decisión aparte del usuario, solo con evidencia previa | — |
+
+## Dependencias
+
+```
+2,3,4,5,6 (hecho) --> 7 operador v2 --> 8 servidor 24/7 --> evaluación 4 semanas
+                         |                   |
+                         +--> 9 interfaz web (lee el estado de 7)
+                         +--> 10 agentes con Claude (plan 2)
+                                  +--> 14 sentimiento (experimento aparte)
+11 rastreador de carteras  (independiente; espera al usuario)
+12 universo consolidado    (independiente; decisión del usuario)
+13 Jev                     (opcional, después de 10)
+15 dinero real             (solo tras evidencia y decisión explícita)
+```
+
+## Detalle del próximo punto: planes del operador v2
+
+| Plan | Contenido | Depende de |
+|---|---|---|
+| A | Motor v2: plan inmutable, tamaño por riesgo, ventas parciales, trailing, contabilidad en SOL, parada del 20 % | — |
+| B | Feed y vigilancia: niveles, presupuesto de peticiones, estado persistido, cobertura, fuente secundaria | — |
+| C | Operador: bucle, cartera por estrategia, registro de ventaja, persistencia v8, comando `memecoin operate`, latido | A, B |
+| D | Evaluación: bootstrap por bloques, informe v2, enmienda de preregistro | A (puede ir en paralelo) |
+| E | Despliegue en Ubuntu: Docker o systemd, copias, avisos | C |
+
+## Decisiones pendientes del usuario
+
+1. Revisar el spec del operador v2 (sección 0 es el resumen en lenguaje llano).
+2. **Universo y capital:** arrancar con pools nuevos (propuesta del spec) o con medianos/grandes; capital de referencia 1 SOL (11-oct) o 0,2 SOL por sesión (10-oct).
+3. Cómo llega el código al servidor (un `git push` requiere confirmación expresa).
+4. Spec de la interfaz web (la hará el usuario).
+5. Cuenta Helius gratuita y lista de carteras (para la línea 11).
+6. Región del servidor si algún día se quiere Polymarket (línea 1).
+
+## Pendientes técnicos conocidos
+
+- Escribir el bootstrap que exige el go/no-go.
+- Que `compare` y `report` muestren los umbrales `max_rug_risk` y `min_enter_probability` usados, y registrar los fallos del proveedor (antes de la evaluación).
+- Verificar el límite real de GeckoTerminal y de DexScreener.
+- Verificar `docker build` y la conexión en vivo (Polymarket).
+- Menores diferidos en `docs/superpowers/reviews/` y en el ledger de la ejecución del plan 1 (`.superpowers/sdd/`).
