@@ -1,0 +1,122 @@
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+from memecoin_helpers import make_snapshot
+
+from prediction_engine.config import MemecoinSettings
+from prediction_engine.memecoin.http import RateLimitedError
+from prediction_engine.memecoin.watch import (
+    BATCH_CAPACITY,
+    WSOL,
+    RateBudget,
+    RateGate,
+    SolUsdTracker,
+    WatchScheduler,
+)
+
+T0 = datetime(2026, 10, 11, 12, 0, tzinfo=UTC)
+
+
+def at(seconds):
+    return T0 + timedelta(seconds=seconds)
+
+
+def key(name):
+    return ("solana", name)
+
+
+def test_budget_spaces_requests_and_a_429_imposes_the_cooldown_not_retry_after():
+    budget = RateBudget(per_minute=4, cooldown_seconds=60)
+    assert budget.wait_seconds(at(0)) == 0
+    budget.record(at(0))
+    assert budget.wait_seconds(at(5)) == 10                 # 60/4 = 15 s spacing
+    budget.penalize(at(20))
+    assert budget.wait_seconds(at(21)) == 59                # cooldown 60 s from the 429, whatever retry-after said
+
+
+@pytest.mark.asyncio
+async def test_gate_records_requests_and_penalizes_on_429():
+    class Http:
+        async def get_any(self, url, *, headers=None):
+            raise RateLimitedError(0)
+
+    budget = RateBudget(4, 60)
+    gate = RateGate(Http(), budget, lambda: at(100))
+    with pytest.raises(RateLimitedError):
+        await gate.get_any("u")
+    assert budget.wait_seconds(at(101)) == 59
+
+
+def test_open_positions_come_first_and_are_polled_every_30_seconds():
+    scheduler = WatchScheduler(MemecoinSettings())
+    scheduler.set_universe({key("u1"), key("u2")})
+    batch = scheduler.next_batch(at(0), {key("held")})
+    assert batch.has_open and batch.pools[0] == key("held") and set(batch.pools) == {key("held"), key("u1"), key("u2")}
+    scheduler.mark_attempt(batch.pools, at(0))
+    assert scheduler.next_batch(at(20), {key("held")}) is None              # nothing due yet
+    later = scheduler.next_batch(at(31), {key("held")})
+    assert later.pools == (key("held"),) and later.has_open                  # only the open pool is due at 30 s
+    scheduler.mark_attempt(later.pools, at(31))
+    assert set(scheduler.next_batch(at(301), {key("held")}).pools) == {key("held"), key("u1"), key("u2")}
+
+
+def test_an_open_position_outside_the_universe_is_still_watched():
+    scheduler = WatchScheduler(MemecoinSettings())
+    scheduler.set_universe(set())                                           # token left the Jupiter list
+    assert scheduler.next_batch(at(0), {key("held")}).pools == (key("held"),)
+
+
+def test_a_pool_that_is_neither_open_nor_in_the_universe_is_not_watched():
+    scheduler = WatchScheduler(MemecoinSettings())
+    scheduler.set_universe({key("u1")})
+    scheduler.mark_attempt([key("old")], at(0))
+    assert scheduler.next_batch(at(1000), set()).pools == (key("u1"),)
+
+
+def test_batches_hold_at_most_29_pools_oldest_first_and_open_always_included():
+    scheduler = WatchScheduler(MemecoinSettings())
+    universe = {key(f"u{i:02d}") for i in range(40)}
+    scheduler.set_universe(universe)
+    batch = scheduler.next_batch(at(0), {key("held")})
+    assert len(batch.pools) == BATCH_CAPACITY and batch.pools[0] == key("held")
+    scheduler.mark_attempt(batch.pools, at(0))
+    second = scheduler.next_batch(at(1), {key("held")})
+    assert not set(second.pools) & set(batch.pools[1:])                     # the 12 never-attempted pools go next
+
+
+def test_scheduler_restores_attempt_times_after_a_restart():
+    scheduler = WatchScheduler(MemecoinSettings())
+    scheduler.set_universe({key("u1")})
+    scheduler.mark_attempt([key("u1")], at(0))
+    restored = WatchScheduler(MemecoinSettings())
+    restored.set_universe({key("u1")})
+    restored.restore({key("u1"): scheduler.watch(key("u1"))})
+    assert restored.next_batch(at(10), set()) is None
+
+
+def ref(price, seconds, token=WSOL):
+    return make_snapshot(pool="ref", at=seconds, price=price, token=token)
+
+
+def test_sol_usd_uses_the_latest_reference_at_or_before_the_snapshot():
+    tracker = SolUsdTracker(timedelta(seconds=900))
+    tracker.update(ref("100", 0))
+    tracker.update(ref("110", 60))
+    assert tracker(make_snapshot(at=30)) == Decimal(100)
+    assert tracker(make_snapshot(at=60)) == Decimal(110)
+
+
+def test_sol_usd_is_zero_when_unknown_or_stale():
+    tracker = SolUsdTracker(timedelta(seconds=900))
+    assert tracker(make_snapshot(at=0)) == Decimal(0)
+    tracker.update(ref("100", 0))
+    assert tracker(make_snapshot(at=901)) == Decimal(0)
+    assert tracker(make_snapshot(at=-5)) == Decimal(0)                      # nothing before the snapshot
+
+
+def test_an_inverted_or_foreign_reference_never_poisons_the_rate():
+    tracker = SolUsdTracker(timedelta(seconds=900))
+    tracker.update(ref("1.0", 0, token="EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"))   # USDC as base: price ~1
+    tracker.update(ref("1.0", 1, token=None))
+    assert tracker(make_snapshot(at=5)) == Decimal(0)

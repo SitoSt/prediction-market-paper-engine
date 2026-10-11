@@ -1,0 +1,122 @@
+"""Request budget, watch scheduling (open positions first) and the recorded SOL/USD reference."""
+
+from __future__ import annotations
+
+from bisect import bisect_right
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
+
+from prediction_engine.config import MemecoinSettings
+
+from .http import AnyJsonHttp, RateLimitedError
+from .models import PoolSnapshot
+from .verification import PoolWatch
+
+PoolKey = tuple[str, str]
+BATCH_CAPACITY = 29                      # 30 pairs per DexScreener call, one slot is the SOL/USDC reference pair
+WSOL = "So11111111111111111111111111111111111111112"
+
+
+class RateBudget:
+    """Minimum spacing between primary-source calls plus a cooldown after a 429."""
+
+    def __init__(self, per_minute: float, cooldown_seconds: float):
+        self._spacing = timedelta(seconds=60.0 / per_minute)
+        self._cooldown = timedelta(seconds=cooldown_seconds)
+        self._next_allowed: datetime | None = None
+
+    def wait_seconds(self, now: datetime) -> float:
+        if self._next_allowed is None:
+            return 0.0
+        return max(0.0, (self._next_allowed - now).total_seconds())
+
+    def record(self, now: datetime) -> None:
+        self._next_allowed = now + self._spacing
+
+    def penalize(self, now: datetime) -> None:
+        self._next_allowed = now + self._cooldown
+
+
+class RateGate:
+    """Wraps the real client: stamps every call into the budget and turns a 429 into the cooldown. Never sleeps."""
+
+    def __init__(self, http: AnyJsonHttp, budget: RateBudget, clock: Callable[[], datetime]):
+        self._http, self._budget, self._clock = http, budget, clock
+
+    async def get_any(self, url: str, *, headers: dict[str, str] | None = None) -> object:
+        self._budget.record(self._clock())
+        try:
+            return await self._http.get_any(url, headers=headers)
+        except RateLimitedError:
+            self._budget.penalize(self._clock())
+            raise
+
+
+@dataclass(frozen=True)
+class Batch:
+    pools: tuple[PoolKey, ...]
+    has_open: bool
+
+
+class WatchScheduler:
+    def __init__(self, settings: MemecoinSettings):
+        self._open_interval = timedelta(seconds=settings.position_poll_seconds)
+        self._sweep_interval = timedelta(seconds=settings.sweep_interval_seconds)
+        self._universe: set[PoolKey] = set()
+        self._watches: dict[PoolKey, PoolWatch] = {}
+
+    def set_universe(self, pools: set[PoolKey]) -> None:
+        self._universe = set(pools)
+
+    def restore(self, watches: dict[PoolKey, PoolWatch]) -> None:
+        self._watches.update(watches)
+
+    def watch(self, key: PoolKey) -> PoolWatch:
+        if key not in self._watches:
+            self._watches[key] = PoolWatch(network=key[0], pool_address=key[1])
+        return self._watches[key]
+
+    def next_batch(self, now: datetime, open_pools: set[PoolKey]) -> Batch | None:
+        """Everything due, open positions first (they are polled faster), oldest attempt first, at most 29 pools."""
+        due: list[tuple[int, datetime, PoolKey]] = []
+        for key in open_pools | self._universe:
+            interval = self._open_interval if key in open_pools else self._sweep_interval
+            last = self.watch(key).last_attempt
+            if last is None or now - last >= interval:
+                due.append((0 if key in open_pools else 1, last or datetime.min.replace(tzinfo=now.tzinfo), key))
+        if not due:
+            return None
+        due.sort()
+        chosen = due[:BATCH_CAPACITY]
+        return Batch(tuple(key for _, _, key in chosen), any(tier == 0 for tier, _, _ in chosen))
+
+    def mark_attempt(self, keys, now: datetime) -> None:
+        for key in keys:
+            self.watch(key).last_attempt = now
+
+
+class SolUsdTracker:
+    """`sol_usd(snapshot)` for engine v2: the recorded SOL/USDC reference price, never newer than the snapshot."""
+
+    def __init__(self, max_age: timedelta, keep: int = 2000):
+        self._max_age, self._keep = max_age, keep
+        self._times: list[datetime] = []
+        self._prices: list[Decimal] = []
+
+    def update(self, snapshot: PoolSnapshot) -> None:
+        if snapshot.token_address != WSOL:
+            return                                              # an inverted or foreign pair must never set the rate
+        if self._times and snapshot.received_timestamp < self._times[-1]:
+            return                                              # references arrive in order; ignore stragglers
+        self._times.append(snapshot.received_timestamp)
+        self._prices.append(snapshot.price_usd)
+        if len(self._times) > self._keep:
+            del self._times[:-self._keep], self._prices[:-self._keep]
+
+    def __call__(self, snapshot: PoolSnapshot) -> Decimal:
+        index = bisect_right(self._times, snapshot.received_timestamp) - 1
+        if index < 0 or snapshot.received_timestamp - self._times[index] > self._max_age:
+            return Decimal(0)
+        return self._prices[index]
