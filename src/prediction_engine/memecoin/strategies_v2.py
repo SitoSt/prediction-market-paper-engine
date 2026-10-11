@@ -23,7 +23,7 @@ from .models import ZERO, PoolSnapshot
 from .slots import LAG_SLOTS, Coverage, SlotGrid, SlotObs
 from .strategy import Action, Enter, OpenPosition
 
-REVERSION_MAX_RETURN = Decimal("-0.10")  # R_s <= -10 % over LAG_SLOTS (12 slots, 60 min)
+REVERSION_PRICE_FACTOR = Decimal("0.9")  # R_s <= -10 % over LAG_SLOTS (12 slots, 60 min) <=> P <= 0.9 * Q, exact
 REVERSION_LIQUIDITY_FLOOR = Decimal("0.5")   # liquidity_s >= 0.5 * liquidity_{s-12}; below is a liquidity pull
 BREAKOUT_FACTOR = Decimal("1.02")        # P_s >= 1.02 * M_s; the 2 % comes from costs, not from data
 NULL_ODDS = 2016                         # u < 1/2016: about one draw per mint per week (2016 slots)
@@ -97,7 +97,7 @@ def reversion_facts(grid: SlotGrid, mint: str, slot: int) -> Facts | None:
     lag = grid.get(mint, slot - LAG_SLOTS)
     if lag is None:
         return None
-    if obs.price_usd / lag.price_usd - 1 > REVERSION_MAX_RETURN:
+    if obs.price_usd > REVERSION_PRICE_FACTOR * lag.price_usd:
         return None
     if obs.liquidity_usd < REVERSION_LIQUIDITY_FLOOR * lag.liquidity_usd:
         return None

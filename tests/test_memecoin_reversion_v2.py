@@ -41,3 +41,12 @@ def test_an_unobserved_slot_twelve_back_means_no_signal():
 
 def test_the_same_warm_up_applies():
     assert fired_after(history(range(25, 312)) + [at_slot(312, price="0.50")])[1] == []
+
+
+def test_the_ten_percent_line_is_exact_without_division_rounding():
+    base = history(range(312), price="3")
+    on_line = fired_after(base + [at_slot(312, price="2.7")])[1]
+    just_above = fired_after(base + [at_slot(312, price="2.70000000000000000000000000000000001")])[1]
+    just_below = fired_after(base + [at_slot(312, price="2.69999999999999999999999999999999999")])[1]
+    assert on_line == [312] and just_below == [312]
+    assert just_above == []                          # -9.99...% must not round onto the line
