@@ -22,6 +22,14 @@ class PhotoRow(NamedTuple):
     tokens_passed: int
 
 
+class Pin(NamedTuple):
+    mint: str
+    network: str
+    pool_address: str
+    pinned_at: datetime
+    photo_id: int
+
+
 class FeedRepository:
     def __init__(self, database: Database):
         self.database = database
@@ -64,3 +72,29 @@ class FeedRepository:
         rows = self.database.connection.execute(
             "SELECT mint FROM universe_evaluations WHERE photo_id = ? AND passed = 1 ORDER BY mint", (photo_id,))
         return [row["mint"] for row in rows]
+
+    def pin(self, mint: str, network: str, pool_address: str, photo_id: int, pinned_at: datetime) -> None:
+        """First pin wins: a mint that already has a pin keeps it."""
+        self.database.connection.execute(
+            "INSERT OR IGNORE INTO universe_pins(mint, network, pool_address, pinned_at, photo_id) VALUES (?, ?, ?, ?, ?)",
+            (mint, network, pool_address, _ts(pinned_at), photo_id))
+
+    def pins(self) -> dict[str, Pin]:
+        rows = self.database.connection.execute("SELECT * FROM universe_pins ORDER BY mint")
+        return {row["mint"]: Pin(row["mint"], row["network"], row["pool_address"],
+                                 datetime.fromisoformat(row["pinned_at"]), row["photo_id"]) for row in rows}
+
+    def add_pin_event(self, mint: str, observed_at: datetime, event: str, detail: dict) -> None:
+        self.database.connection.execute(
+            "INSERT INTO universe_pin_events(mint, observed_at, event, detail_json) VALUES (?, ?, ?, ?)",
+            (mint, _ts(observed_at), event, json.dumps(detail, sort_keys=True)))
+
+    def counter_get(self, month: str, provider: str) -> int:
+        row = self.database.connection.execute(
+            "SELECT calls FROM api_call_counter WHERE month = ? AND provider = ?", (month, provider)).fetchone()
+        return int(row["calls"]) if row else 0
+
+    def counter_add(self, month: str, provider: str, n: int = 1) -> None:
+        self.database.connection.execute(
+            """INSERT INTO api_call_counter(month, provider, calls) VALUES (?, ?, ?)
+               ON CONFLICT(month, provider) DO UPDATE SET calls = calls + ?""", (month, provider, n, n))
