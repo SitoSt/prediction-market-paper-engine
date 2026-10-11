@@ -257,3 +257,100 @@ def test_watch_round_trip_keeps_every_field(tmp_path):
     bare = PoolWatch("solana", "q")
     repo.save_watch(bare)
     assert repo.load_watches()[("solana", "q")] == bare
+
+
+@pytest.mark.asyncio
+async def test_a_storage_error_stops_the_feed_loudly(tmp_path, monkeypatch):
+    import asyncio
+    import sqlite3
+
+    from prediction_engine.memecoin.storage import SnapshotRepository
+
+    def broken(*args, **kwargs):
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(SnapshotRepository, "append", broken)
+    feed, _, _, _ = make_feed(tmp_path, dex_script=[[ref_item()]])
+    with pytest.raises(sqlite3.OperationalError):
+        await feed.step()
+    feed, _, _, _ = make_feed(tmp_path / "b", dex_script=[[ref_item()]])
+    with pytest.raises(sqlite3.OperationalError):
+        await feed.run(asyncio.Event(), wait=lambda e, s: asyncio.sleep(0))
+
+
+@pytest.mark.asyncio
+async def test_a_provider_outage_backs_off_five_seconds(tmp_path):
+    feed, _, _, _ = make_feed(tmp_path, dex_script=[OSError("down")])
+    assert await feed.step() == 5.0
+    assert await feed.step() > 0 and len(feed._dex.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_restored_watches_outside_the_tracked_set_are_never_checked(tmp_path):
+    from prediction_engine.memecoin.verification import PoolWatch
+
+    db = Database.open(tmp_path / "m.db")
+    FeedRepository(db).save_watch(PoolWatch("solana", "stale", state=VerifyState.VERIFYING, consecutive_misses=3,
+                                            verify_started=NOW))
+    gecko = FakeGecko()
+    feed, _, _, _ = make_feed(tmp_path, dex_script=[[dex_item("poolA", base="mintA"), ref_item()]], gecko=gecko, db=db)
+    await feed.step()
+    assert gecko.calls == []
+
+
+@pytest.mark.asyncio
+async def test_one_failing_verification_does_not_stop_the_others(tmp_path):
+    class Flaky(FakeGecko):
+        async def check_pool(self, pool):
+            self.calls.append(pool)
+            if pool == "held":
+                raise ValueError("boom")
+            return DEAD
+
+    gecko = Flaky()
+    feed, _, _, clock = make_feed(tmp_path, dex_script=[[ref_item()]] * 3, universe=False,
+                                  open_pools=lambda: {HELD, ("solana", "held2")}, gecko=gecko)
+    for _ in range(3):
+        await feed.step()
+        clock.advance(31)
+    assert feed.stats["verify_errors"] >= 1 and "held2" in gecko.calls
+    assert feed.scheduler.watch(("solana", "held2")).secondary_checks == 1
+
+
+@pytest.mark.asyncio
+async def test_the_reference_pairs_watch_is_never_checked(tmp_path):
+    from prediction_engine.memecoin.verification import PoolWatch
+
+    db = Database.open(tmp_path / "m.db")
+    FeedRepository(db).save_watch(PoolWatch("solana", REF, state=VerifyState.VERIFYING, verify_started=NOW))
+    gecko = FakeGecko()
+    feed, _, _, _ = make_feed(tmp_path, dex_script=[[ref_item()]], universe=False,
+                              open_pools=lambda: {("solana", REF)}, gecko=gecko, db=db)
+    await feed.step()
+    assert gecko.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_duplicate_pair_address_is_processed_once_but_recorded_twice(tmp_path):
+    first, second = dex_item("poolA", base="mintA", price="0.5"), dex_item("poolA", base="mintA", price="0.9")
+    feed, db, snaps, _ = make_feed(tmp_path, dex_script=[[first, second, ref_item()]])
+    await feed.step()
+    assert len(snaps) == 1 and snaps[0].price_usd == Decimal("0.5")
+    assert [p for p, _, _ in rows(db)] == ["poolA", "poolA", REF]
+
+
+def test_use_universe_sets_the_mint_on_the_watch(tmp_path):
+    feed, _, _, _ = make_feed(tmp_path, dex_script=[])
+    assert feed.scheduler.watch(POOL_A).mint == "mintA"
+
+
+@pytest.mark.asyncio
+async def test_a_non_sqlite_error_inside_the_step_is_still_swallowed(tmp_path):
+    feed, _, _, _ = make_feed(tmp_path, dex_script=[[ref_item()]], gecko=None)
+
+    def bad(snapshot):
+        raise ValueError("x")
+
+    feed._on_snapshot = bad
+    feed._dex.script = [[dex_item("poolA", base="mintA"), ref_item()]]
+    assert await feed.step() == 0.0 and feed.stats["callback_errors"] == 1

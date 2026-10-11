@@ -120,3 +120,10 @@ def test_an_inverted_or_foreign_reference_never_poisons_the_rate():
     tracker.update(ref("1.0", 0, token="EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"))   # USDC as base: price ~1
     tracker.update(ref("1.0", 1, token=None))
     assert tracker(make_snapshot(at=5)) == Decimal(0)
+
+
+def test_watches_accessor_returns_exactly_the_known_keys_and_creates_none():
+    scheduler = WatchScheduler(MemecoinSettings())
+    known = scheduler.watch(("solana", "a"))
+    assert scheduler.watches([("solana", "a"), ("solana", "never-seen")]) == [known]
+    assert scheduler.watches([("solana", "never-seen")]) == []

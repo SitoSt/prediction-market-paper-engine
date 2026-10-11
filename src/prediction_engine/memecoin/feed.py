@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -58,6 +59,8 @@ class Feed:
         """mint -> pinned pool address. Replaces the sweep set; keeps watch state of pools that stay."""
         self._mint_of = {(NETWORK, pool): mint for mint, pool in pins.items()}
         self.scheduler.set_universe(set(self._mint_of))
+        for key, mint in self._mint_of.items():
+            self.scheduler.watch(key).mint = mint
 
     async def step(self) -> float:
         """One scheduling decision, at most one DexScreener call. Only cancellation escapes."""
@@ -69,9 +72,8 @@ class Feed:
             batch = self.scheduler.next_batch(now, self._open_positions())
             if batch is None:
                 return IDLE_SECONDS
-            await self._fetch(batch, now)
-            return 0.0
-        except asyncio.CancelledError:
+            return await self._fetch(batch, now)
+        except (asyncio.CancelledError, sqlite3.Error):
             raise
         except Exception as error:  # noqa: BLE001 - the feed must outlive provider and callback faults
             self.stats["errors"] += 1
@@ -84,6 +86,9 @@ class Feed:
                 delay = await self.step()
             except asyncio.CancelledError:
                 raise
+            except sqlite3.Error as error:
+                self._logger.error("event=feed_storage_error error=%s", type(error).__name__)
+                raise
             except Exception as error:  # noqa: BLE001 - the feed must outlive provider and callback faults
                 self.stats["errors"] += 1
                 self._logger.warning("event=feed_step_error error_type=%s", type(error).__name__)
@@ -93,7 +98,7 @@ class Feed:
             else:
                 await asyncio.sleep(0)
 
-    async def _fetch(self, batch, now: datetime) -> None:
+    async def _fetch(self, batch, now: datetime) -> float:
         reference = self._settings.reference_sol_pool
         addresses = list(dict.fromkeys([pool for _, pool in batch.pools] + [reference]))
         requested = set(addresses)
@@ -104,16 +109,17 @@ class Feed:
             self.stats["rate_limited"] += 1
             self.budget.penalize(now)
             self._logger.warning("event=feed_rate_limited")
-            return
+            return 0.0
         except asyncio.CancelledError:
             raise
         except Exception as error:  # noqa: BLE001 - the feed must outlive provider and callback faults
             self.stats["errors"] += 1
             self._logger.warning("event=feed_dex_error error_type=%s", type(error).__name__)
-            return
+            return ERROR_WAIT_SECONDS
         received = self._clock()
         seen: set[PoolKey] = set()
         reference_usable = False
+        processed: set[str] = set()
         for item in items if isinstance(items, list) else []:
             if not isinstance(item, dict):
                 continue
@@ -122,6 +128,9 @@ class Feed:
                 continue
             self._snapshots.append(NETWORK, address, DEX_SOURCE, received, item)     # raw first
             self.stats["snapshots"] += 1
+            if address in processed:
+                continue                                     # duplicate: recorded above, processed once (first wins)
+            processed.add(address)
             snapshot = parse_dexscreener_pair(item, received)
             if snapshot is None:
                 self.stats["unusable_item"] += 1
@@ -157,12 +166,23 @@ class Feed:
         for key in batch.pools:
             self._store.save_watch(self.scheduler.watch(key))
         await self._verify_due(received)
+        return 0.0
 
     async def _verify_due(self, now: datetime) -> None:
-        for key, watch in list(self.scheduler._watches.items()):
+        reference = self._settings.reference_sol_pool
+        tracked = {key for key in self._open_positions() | set(self._mint_of) if key[1] != reference}
+        for watch in self.scheduler.watches(sorted(tracked)):
             if not self.verifier.secondary_due(watch, now):
                 continue
-            result = await self._gecko.check_pool(watch.pool_address)
+            key = (watch.network, watch.pool_address)
+            try:
+                result = await self._gecko.check_pool(watch.pool_address)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001 - one failing check must not block the others
+                self.stats["verify_errors"] += 1
+                self._logger.warning("event=feed_verify_error error_type=%s", type(error).__name__)
+                continue
             before = watch.state
             after = self.verifier.secondary(watch, result, now)
             self._store.save_watch(watch)

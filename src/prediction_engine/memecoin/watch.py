@@ -78,6 +78,10 @@ class WatchScheduler:
             self._watches[key] = PoolWatch(network=key[0], pool_address=key[1])
         return self._watches[key]
 
+    def watches(self, keys) -> list[PoolWatch]:
+        """The existing watches for exactly these keys; creates none."""
+        return [self._watches[key] for key in keys if key in self._watches]
+
     def next_batch(self, now: datetime, open_pools: set[PoolKey]) -> Batch | None:
         """Everything due, open positions first (they are polled faster), oldest attempt first, at most 29 pools."""
         due: list[tuple[int, datetime, PoolKey]] = []
