@@ -48,7 +48,8 @@ Orden: revisión del spec por el usuario → planes A–E (motor v2, feed/vigila
 
 | Plan | Contenido | Depende de |
 |---|---|---|
-| A | Motor v2: plan inmutable, tamaño por riesgo, ventas parciales, trailing, contabilidad en SOL, parada del 20 % | — |
+| A | **HECHO** (motor v2: plan inmutable, tamaño por riesgo, ventas parciales, trailing, SOL, parada del 20 %; falta cablearlo en replay/operador, plan C) | — |
+| A2 | Estrategias para consolidadas (ruptura 24 h, reversión tras caída) y regla de universo | A, B |
 | B | Feed y vigilancia: niveles, presupuesto de peticiones, estado persistido, cobertura, fuente secundaria | — |
 | C | Operador: bucle, cartera por estrategia, registro de ventaja, persistencia v8, comando `memecoin operate`, latido | A, B |
 | D | Evaluación: bootstrap por bloques, informe v2, enmienda de preregistro | A (puede ir en paralelo) |

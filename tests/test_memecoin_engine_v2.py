@@ -274,3 +274,14 @@ def test_equity_values_all_positions_at_one_current_rate_without_side_effects():
     expected = engine.cash_sol + engine.locked_sol + Decimal("2.5") / Decimal(200)
     assert engine.equity_sol() == pytest.approx(expected, abs=Decimal("0.0001"))
     assert engine._last_rate == Decimal(200)
+
+
+def test_same_input_gives_the_same_trades_and_cash():
+    def once():
+        engine = make_engine(operator_rug_rate=0.3, seed=7)
+        sequence = [snap(p, t, price=price) for t, price in [(0, "1"), (5, "1"), (10, "1.2"), (20, "1.1"), (30, "0.8")]
+                    for p in ("a", "b", "c")]
+        run(engine, sequence)
+        return [t.model_dump() for t in engine.trades], engine.cash_sol, engine.locked_sol
+
+    assert once() == once()
