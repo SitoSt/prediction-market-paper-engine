@@ -13,8 +13,11 @@ RATE = Decimal(150)
 SETTINGS = MemecoinSettings(v2_null_seed=3)
 
 
+MINTS = tuple(f"M{k}" for k in range(20))     # 20 mints so the 1-in-2016 null draw fires after T (6 hits)
+
+
 def universe(_at):
-    return frozenset({"MintA"})
+    return frozenset(MINTS) | {"MintA"}
 
 
 def rate(_snapshot):
@@ -48,14 +51,17 @@ def test_no_trade_keeps_the_portfolio_at_exactly_its_capital():
 
 def walk():
     rng = random.Random(11)
-    price, out = Decimal("1.00"), []
-    for k in range(1200):
-        price = (price * Decimal(str(round(rng.uniform(0.95, 1.06), 4)))).quantize(Decimal("0.000001"))
-        if rng.random() < 0.03:
-            continue
-        out.append(at_slot(k, price=str(price)))
-        if rng.random() < 0.5:
-            out.append(at_slot(k, offset=30, price=str(price * 2)))   # tier-0 repeat: must be ignored
+    out = []
+    for mint in MINTS:
+        price = Decimal("1.00")
+        for k in range(1200):
+            price = (price * Decimal(str(round(rng.uniform(0.95, 1.06), 4)))).quantize(Decimal("0.000001"))
+            if rng.random() < 0.03:
+                continue
+            out.append(at_slot(k, mint=mint, price=str(price)))
+            if rng.random() < 0.5:
+                out.append(at_slot(k, mint=mint, offset=30, price=str(price * 2)))   # tier-0 repeat: ignored
+    out.sort(key=lambda snapshot: snapshot.received_timestamp)
     return out
 
 
@@ -73,4 +79,4 @@ def test_replay_from_t_reproduces_a_continuous_run(name):
             replay.on_snapshot(snapshot, [])
     expected = [record for record in full.signals if record.decided_at >= t]
     assert replay.signals == expected
-    assert expected or name == "random_eligible_v2"     # the walk must exercise the signal strategies
+    assert expected                                     # the walk must make every strategy fire after T
