@@ -97,3 +97,14 @@ def test_a_snapshot_without_a_mint_is_ignored_and_drain_empties():
     assert strategy.on_snapshot(make_snapshot(at=0), []) == []
     run(strategy, history(range(300)) + TAIL[:1])
     assert len(strategy.drain_signals()) == 1 and strategy.signals == []
+
+
+def test_a_failing_sol_usd_source_leaves_the_sol_price_empty_and_the_signal_intact():
+    def no_price_yet(_snapshot):
+        raise LookupError("no SOL/USD price yet")
+
+    strategy = Breakout24h(universe=universe, sol_usd=no_price_yet)
+    actions = run(strategy, history(range(300)) + TAIL[:1])
+    record = strategy.signals[0]
+    assert record.price_sol is None and record.price_usd == Decimal("1.02")
+    assert [isinstance(a, Enter) for a in actions[-1]] == [True]

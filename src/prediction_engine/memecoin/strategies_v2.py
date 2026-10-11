@@ -155,12 +155,21 @@ class SlotStrategy:
         self.signals.append(self._record(snapshot, facts, len(universe)))
         return [Enter(ZERO, self.name)]                  # engine v2 ignores the amount
 
+    def _rate(self, snapshot: PoolSnapshot) -> Decimal:
+        """SOL/USD for the diagnostic `price_sol` only; a source that raises (no price yet) means no field."""
+        if self._sol_usd is None:
+            return ZERO
+        try:
+            return self._sol_usd(snapshot)
+        except Exception:  # noqa: BLE001 - diagnostics must never break the decision path
+            return ZERO
+
     def _record(self, snapshot: PoolSnapshot, facts: Facts, universe_size: int) -> SignalRecord:
         """Every record carries P, M, R and both liquidities when observable, whichever condition fired."""
         obs, coverage = facts.obs, facts.coverage
         previous = self.grid.previous(obs.mint, obs.slot)
         lag = self.grid.get(obs.mint, obs.slot - LAG_SLOTS)
-        rate = self._sol_usd(snapshot) if self._sol_usd is not None else ZERO
+        rate = self._rate(snapshot)
         return SignalRecord(
             signal_id=f"{self.name}|{obs.mint}|{obs.slot}", strategy=self.name, strategy_version=self.version,
             reason=self.name, mint=obs.mint, pool_address=obs.pool_address,
