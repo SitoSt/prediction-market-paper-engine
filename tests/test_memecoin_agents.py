@@ -1,10 +1,17 @@
 from decimal import Decimal
 
-from memecoin_helpers import make_snapshot
+import pytest
+from memecoin_helpers import NOW, make_snapshot
 
 from prediction_engine.config import MemecoinSettings
-from prediction_engine.memecoin.agents import RulesProvider, Verdict
-from prediction_engine.memecoin.strategy import momentum_entry_ok
+from prediction_engine.memecoin.agents import ProviderError, RulesProvider, Verdict
+from prediction_engine.memecoin.strategies import AgentGated, NewPoolMomentum
+from prediction_engine.memecoin.strategy import (
+    Enter,
+    Exit,
+    OpenPosition,
+    momentum_entry_ok,
+)
 
 S = MemecoinSettings()
 
@@ -53,3 +60,74 @@ def test_momentum_entry_ok_matches_the_band_edges():
     assert momentum_entry_ok(make_snapshot(buys=9, sells=3, change="5"), S)
     assert momentum_entry_ok(make_snapshot(buys=9, sells=3, change="200"), S)
     assert not momentum_entry_ok(make_snapshot(buys=9, sells=3, change="200.1"), S)
+
+
+class StubProvider:
+    name = "stub"
+    version = "9"
+
+    def __init__(self, verdict=None, error=None):
+        self.verdict, self.error, self.calls = verdict, error, 0
+
+    def judge(self, snapshot):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.verdict
+
+
+def held(exit_pending=False):
+    return OpenPosition(
+        position_id="p1", network="solana", pool_address="pool-1", quantity=Decimal(1000),
+        cost_usd=Decimal(10), entry_price_usd=Decimal("0.01"), opened_at=NOW, exit_pending=exit_pending,
+    )
+
+
+def test_identity_includes_the_provider():
+    strategy = AgentGated(S, StubProvider(Verdict(Decimal(0), Decimal(1))))
+    assert (strategy.name, strategy.version) == ("agent_gated_stub", "1+9")
+
+
+def test_enters_when_the_verdict_passes_both_thresholds():
+    provider = StubProvider(Verdict(Decimal("0.2"), Decimal("0.9")))
+    assert AgentGated(S, provider).on_snapshot(make_snapshot(), []) == [Enter(Decimal(10), "agent_gated")]
+
+
+def test_thresholds_are_inclusive():
+    boundary = Verdict(rug_risk=Decimal("0.35"), enter=Decimal("0.5"))
+    assert AgentGated(S, StubProvider(boundary)).on_snapshot(make_snapshot(), []) != []
+    assert AgentGated(S, StubProvider(Verdict(Decimal("0.36"), Decimal(1)))).on_snapshot(make_snapshot(), []) == []
+    assert AgentGated(S, StubProvider(Verdict(Decimal(0), Decimal("0.49")))).on_snapshot(make_snapshot(), []) == []
+
+
+def test_provider_error_means_no_entry_and_no_crash():
+    provider = StubProvider(error=ProviderError("timeout"))
+    assert AgentGated(S, provider).on_snapshot(make_snapshot(), []) == []
+    assert provider.calls == 1
+
+
+def test_unexpected_exceptions_are_not_swallowed():
+    with pytest.raises(ZeroDivisionError):
+        AgentGated(S, StubProvider(error=ZeroDivisionError())).on_snapshot(make_snapshot(), [])
+
+
+def test_ineligible_pool_does_not_call_the_provider():
+    provider = StubProvider(Verdict(Decimal(0), Decimal(1)))
+    assert AgentGated(S, provider).on_snapshot(make_snapshot(liquidity="100"), []) == []
+    assert provider.calls == 0
+
+
+def test_held_position_only_exits_and_does_not_call_the_provider():
+    provider = StubProvider(Verdict(Decimal(0), Decimal(1)))
+    strategy = AgentGated(S, provider)
+    assert strategy.on_snapshot(make_snapshot(price="0.02"), [held()]) == [Exit("p1", "take_profit")]
+    assert strategy.on_snapshot(make_snapshot(price="0.02"), [held(exit_pending=True)]) == []
+    assert provider.calls == 0
+
+
+def test_rules_gate_blocks_a_risky_pool_that_plain_momentum_would_buy():
+    risky = make_snapshot(liquidity="6000", created_ago=400, buys=9, sells=3, change="10")   # risk 0.45
+    assert NewPoolMomentum(S).on_snapshot(risky, []) == [Enter(Decimal(10), "momentum")]
+    assert AgentGated(S, RulesProvider(S)).on_snapshot(risky, []) == []
+    clean = make_snapshot(buys=9, sells=3, change="10")
+    assert AgentGated(S, RulesProvider(S)).on_snapshot(clean, []) == [Enter(Decimal(10), "agent_gated")]

@@ -107,6 +107,8 @@ class MemecoinSettings(StrictModel):
     stop_loss_pct: float = Field(default=20, gt=0, lt=100)
     max_hold_seconds: int = Field(default=1800, gt=0)
     random_entry_probability: float = Field(default=0.02, gt=0, le=1)
+    max_rug_risk: float = Field(default=0.35, ge=0, le=1)           # agent-gated: skip pools judged riskier than this
+    min_enter_probability: float = Field(default=0.5, gt=0, le=1)   # agent-gated: minimum verdict.enter to buy
 
     @field_validator("networks")
     @classmethod

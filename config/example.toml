@@ -75,3 +75,5 @@ max_slippage = 0.15
 latency_seconds = 5
 rug_rate = 0.10                     # ASSUMPTION: share of entries that cannot be sold; always shown in reports
 seed = 0
+max_rug_risk = 0.35                 # agent_gated_*: skip pools whose judged rug risk is above this (placeholder)
+min_enter_probability = 0.5         # agent_gated_*: minimum judged entry probability (placeholder)

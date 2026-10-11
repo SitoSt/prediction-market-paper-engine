@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from prediction_engine.config import MemecoinSettings
 
+from .agents import JudgmentProvider, ProviderError
 from .models import PoolSnapshot, usd
 from .strategy import (
     Action,
@@ -60,6 +61,35 @@ class RandomEligible:
             return []
         if self._draw(snapshot) < usd(self._settings.random_entry_probability):
             return [Enter(usd(self._settings.order_usd), "random")]
+        return []
+
+
+class AgentGated:
+    """Shared eligibility and exits; enters only when a judgment provider's verdict passes both thresholds.
+
+    A provider error means no entry: an unanswered pool is never traded on an optimistic default.
+    """
+
+    def __init__(self, settings: MemecoinSettings, provider: JudgmentProvider):
+        self._settings = settings
+        self._provider = provider
+        self.name = f"agent_gated_{provider.name}"
+        self.version = f"1+{provider.version}"
+
+    def on_snapshot(self, snapshot: PoolSnapshot, positions: Sequence[OpenPosition]) -> list[Action]:
+        if positions:
+            return list(exit_actions(positions, snapshot, self._settings))
+        if not is_eligible(snapshot, self._settings):
+            return []
+        try:
+            verdict = self._provider.judge(snapshot)
+        except ProviderError:
+            return []
+        if (
+            verdict.enter >= usd(self._settings.min_enter_probability)
+            and verdict.rug_risk <= usd(self._settings.max_rug_risk)
+        ):
+            return [Enter(usd(self._settings.order_usd), "agent_gated")]
         return []
 
 
