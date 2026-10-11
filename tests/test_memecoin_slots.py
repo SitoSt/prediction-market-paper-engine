@@ -1,14 +1,16 @@
+import random
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
 from memecoin_helpers import NOW, make_snapshot
-from slot_helpers import BASE, at_slot
+from slot_helpers import BASE, at_slot, history
 
 from prediction_engine.memecoin.slots import (
     RETAIN_SLOTS,
     SLOT_SECONDS,
     SlotGrid,
+    build_grid,
     preload_start,
     slot_of,
     slot_start,
@@ -67,3 +69,66 @@ def test_history_older_than_the_horizon_is_dropped():
     grid.observe(at_slot(RETAIN_SLOTS))
     assert grid.get("MintA", BASE) is None
     assert grid.get("MintA", BASE + 1) is not None
+
+
+S = BASE + 300
+
+
+def cov(slots):
+    return build_grid(history(slots)).coverage("MintA", S)
+
+
+def test_a_full_day_and_its_anchor_are_warm():
+    c = cov(range(300))
+    assert (c.observed, c.max_gap, c.anchored, c.warm) == (288, 0, True, True)
+
+
+def test_a_coin_seen_for_less_than_the_anchor_is_cold():
+    c = cov(range(13, 300))                           # nothing observed in [s-300, s-288]
+    assert (c.observed, c.max_gap, c.anchored, c.warm) == (287, 1, False, False)
+
+
+def test_a_gap_of_twelve_slots_is_allowed_and_thirteen_is_not():
+    twelve = cov([k for k in range(300) if not 100 <= k < 112])
+    thirteen = cov([k for k in range(300) if not 100 <= k < 113])
+    assert twelve.max_gap == 12 and twelve.warm
+    assert thirteen.max_gap == 13 and not thirteen.warm
+
+
+def test_needs_260_of_288_observed_slots():
+    missing = {k for k in range(12, 300) if k % 10 == 0}            # 28 single-slot holes
+    enough = cov([k for k in range(300) if k not in missing])
+    short = cov([k for k in range(300) if k not in missing | {15}])
+    assert enough.observed == 260 and enough.warm
+    assert short.observed == 259 and not short.warm
+
+
+def test_the_high_reads_the_previous_288_slots_only():
+    snaps = history(range(300))
+    snaps[5] = at_slot(5, price="9.00")              # slot 5 is outside [s-288, s-1]
+    snaps[200] = at_slot(200, price="1.50")
+    assert build_grid(snaps).max_price("MintA", S) == Decimal("1.50")
+    assert SlotGrid().max_price("MintA", S) is None
+
+
+def test_answers_depend_only_on_the_retained_horizon():
+    rng = random.Random(7)
+    snaps = []
+    for k in range(900):
+        for mint in ("MintA", "MintB"):
+            if rng.random() < 0.08:
+                continue
+            snaps.append(at_slot(k, offset=rng.choice([0, 30, 90]), mint=mint, price=f"{1 + rng.random():.4f}"))
+            if rng.random() < 0.3:
+                snaps.append(at_slot(k, offset=200, mint=mint, price="5.0000"))     # tier-0 repeat, same slot
+    full = build_grid(snaps)
+    last = snaps[-1].received_timestamp
+    tail = build_grid([s for s in snaps if s.received_timestamp >= preload_start(last)])
+    end = slot_of(last)
+    for mint in ("MintA", "MintB"):
+        for slot in (end, end - 1):
+            assert full.coverage(mint, slot) == tail.coverage(mint, slot)
+            assert full.max_price(mint, slot) == tail.max_price(mint, slot)
+            assert full.get(mint, slot) == tail.get(mint, slot)
+            assert full.get(mint, slot - 12) == tail.get(mint, slot - 12)
+            assert full.previous(mint, slot) == tail.previous(mint, slot)

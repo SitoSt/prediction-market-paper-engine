@@ -54,6 +54,17 @@ class SlotObs:
     h24_change_pct: Decimal | None
 
 
+@dataclass(frozen=True)
+class Coverage:
+    observed: int          # observed slots in [s-288, s-1]
+    max_gap: int           # longest run of unobserved slots inside [s-288, s-1] (cut at the window edges)
+    anchored: bool         # some observed slot in [s-300, s-288]
+
+    @property
+    def warm(self) -> bool:
+        return self.anchored and self.observed >= MIN_OBSERVED_SLOTS and self.max_gap <= MAX_GAP_SLOTS
+
+
 def _change(snapshot: PoolSnapshot, key: str) -> Decimal | None:
     window = snapshot.windows.get(key)
     return window.price_change_pct if window is not None else None
@@ -93,6 +104,25 @@ class SlotGrid:
         series = self._series.get(mint, {})
         earlier = [k for k in series if slot - HORIZON_SLOTS <= k < slot]
         return series[max(earlier)] if earlier else None
+
+    def coverage(self, mint: str, slot: int) -> Coverage:
+        series = self._series.get(mint, {})
+        observed = run = longest = 0
+        for k in range(slot - WINDOW_SLOTS, slot):
+            if k in series:
+                observed += 1
+                run = 0
+            else:
+                run += 1
+                longest = max(longest, run)
+        anchored = any(k in series for k in range(slot - HORIZON_SLOTS, slot - WINDOW_SLOTS + 1))
+        return Coverage(observed=observed, max_gap=longest, anchored=anchored)
+
+    def max_price(self, mint: str, slot: int) -> Decimal | None:
+        """M_s: highest first-snapshot price over the observed slots in [s-288, s-1]."""
+        series = self._series.get(mint, {})
+        prices = [series[k].price_usd for k in range(slot - WINDOW_SLOTS, slot) if k in series]
+        return max(prices) if prices else None
 
 
 def build_grid(snapshots: Iterable[PoolSnapshot]) -> SlotGrid:
