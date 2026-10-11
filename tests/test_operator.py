@@ -188,3 +188,15 @@ def test_the_unverified_close_converts_with_the_fresh_sol_rate(store):
     [row] = store.database.connection.execute(
         "SELECT sol_usd FROM operator_trades WHERE reason = 'unverified_close'").fetchall()
     assert row["sol_usd"] == "200"
+
+
+def test_a_due_position_that_could_not_be_closed_stays_due(store, monkeypatch):
+    operator = held_then_indeterminate(store, tracker(*range(0, 40000, 600)))
+    engine = operator.engines["cheap"]
+    real = engine.close_unverified
+    monkeypatch.setattr(engine, "close_unverified", lambda *args: 0)          # e.g. no usable snapshot or rate yet
+    operator.on_verification(("solana", "other"), VerifyState.MISSING, at(4200))
+    assert KEY in operator.open_positions()
+    monkeypatch.setattr(engine, "close_unverified", real)
+    operator.on_verification(("solana", "other"), VerifyState.SEEN, at(4300))
+    assert [t.reason for t in store.trades("op", "cheap") if t.side == "sell"] == ["unverified_close"]

@@ -145,13 +145,15 @@ class Operator:
         if not due or rate <= 0:
             return
         for key in sorted(due):
-            del self._verify[key]
             healthy = self._liquidity.get(key, Decimal(0)) >= self._dead_liquidity
             for engine in self.engines.values():
                 if healthy:
                     engine.close_unverified(key, at, self._surcharge, rate)
                 else:
                     engine.mark_dead(key, at, "unverified_unhealthy")
+            if not any(position.key == key and not position.stuck
+                       for engine in self.engines.values() for position in engine.positions):
+                del self._verify[key]                    # a position that could not be closed stays due
 
     def _record_signals(self, name: str, engine: MemeEngineV2) -> None:
         drain = getattr(self.strategies[name], "drain_signals", None)
