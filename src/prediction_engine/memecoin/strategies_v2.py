@@ -21,6 +21,8 @@ from .models import ZERO, PoolSnapshot
 from .slots import LAG_SLOTS, Coverage, SlotGrid, SlotObs
 from .strategy import Action, Enter, OpenPosition
 
+REVERSION_MAX_RETURN = Decimal("-0.10")  # R_s <= -10 % over LAG_SLOTS (12 slots, 60 min)
+REVERSION_LIQUIDITY_FLOOR = Decimal("0.5")   # liquidity_s >= 0.5 * liquidity_{s-12}; below is a liquidity pull
 BREAKOUT_FACTOR = Decimal("1.02")        # P_s >= 1.02 * M_s; the 2 % comes from costs, not from data
 
 UniverseSource = Callable[[datetime], AbstractSet[str]]
@@ -76,6 +78,23 @@ def breakout_facts(grid: SlotGrid, mint: str, slot: int) -> Facts | None:
         return None
     high = grid.max_price(mint, slot)
     if high is None or obs.price_usd < BREAKOUT_FACTOR * high:
+        return None
+    return Facts(obs, coverage)
+
+
+def reversion_facts(grid: SlotGrid, mint: str, slot: int) -> Facts | None:
+    obs = grid.get(mint, slot)
+    if obs is None:
+        return None
+    coverage = grid.coverage(mint, slot)
+    if not coverage.warm:
+        return None
+    lag = grid.get(mint, slot - LAG_SLOTS)
+    if lag is None:
+        return None
+    if obs.price_usd / lag.price_usd - 1 > REVERSION_MAX_RETURN:
+        return None
+    if obs.liquidity_usd < REVERSION_LIQUIDITY_FLOOR * lag.liquidity_usd:
         return None
     return Facts(obs, coverage)
 
@@ -151,3 +170,13 @@ class Breakout24h(SlotStrategy):
 
     def _facts(self, mint: str, slot: int) -> Facts | None:
         return breakout_facts(self.grid, mint, slot)
+
+
+class DipReversion(SlotStrategy):
+    """Enter after a 10 % drop over 12 slots that kept at least half of its liquidity (council section 2)."""
+
+    name = "dip_reversion"
+    version = "1"
+
+    def _facts(self, mint: str, slot: int) -> Facts | None:
+        return reversion_facts(self.grid, mint, slot)
