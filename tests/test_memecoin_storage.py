@@ -17,19 +17,19 @@ def database(tmp_path):
     db.close()
 
 
-def test_schema_is_v7_with_meme_tables(tmp_path):
+def test_schema_is_v8_with_meme_tables(tmp_path):
     db = Database.open(tmp_path / "m.db")
-    assert SCHEMA_VERSION == 7 and db.schema_version == 7
+    assert SCHEMA_VERSION == 8 and db.schema_version == 8
     assert {"meme_snapshots", "meme_trades", "meme_judgments"} <= db.table_names()
     db.close()
 
 
-def test_v7_migration_is_idempotent_when_rerun(tmp_path):
+def test_v7_and_v8_migrations_are_idempotent_when_rerun(tmp_path):
     db = Database.open(tmp_path / "m.db")
-    db.connection.execute("DELETE FROM schema_migrations WHERE version = 7")
+    db.connection.execute("DELETE FROM schema_migrations WHERE version >= 7")
     db.close()
     reopened = Database.open(tmp_path / "m.db")
-    assert reopened.schema_version == 7
+    assert reopened.schema_version == 8
     reopened.close()
 
 

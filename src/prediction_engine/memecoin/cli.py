@@ -1,4 +1,4 @@
-"""`prediction-engine memecoin ...` commands: collect, replay, report, compare."""
+"""`prediction-engine memecoin ...` commands: collect, replay, report, compare, feed, universe-photo."""
 
 from __future__ import annotations
 
@@ -7,21 +7,32 @@ import asyncio
 import json
 import logging
 import signal
-from datetime import datetime
+import sqlite3
+import time
+from collections import Counter
+from datetime import UTC, datetime
 from pathlib import Path
 
 from prediction_engine.config import load_config
+from prediction_engine.envfile import load_env_file
 from prediction_engine.service import configure_logging
 from prediction_engine.storage import Database
 
 from .collector import Collector
+from .dexscreener import DexScreenerClient
+from .feed import Feed
+from .feed_storage import FeedRepository
+from .gecko import CoinGeckoClient, DailyCallCounter, MonthlyCallCounter
 from .http import HttpxJsonClient
+from .jupiter import JupiterClient
 from .replay import run_in_memory, run_replay, settings_fingerprint
 from .reports import build_meme_report, rug_sensitivity, summarize_trades
 from .storage import SnapshotRepository
 from .strategies import STRATEGY_NAMES
+from .watch import RateBudget, RateGate
 
 MEME_DATABASE_NAME = "memecoin.db"
+PHOTO_DRAIN_LIMIT_SECONDS = 20 * 60
 
 
 def add_memecoin_parser(commands) -> None:
@@ -31,6 +42,9 @@ def add_memecoin_parser(commands) -> None:
     def common(parser: argparse.ArgumentParser) -> None:
         parser.add_argument("--config", type=Path, default=None, help="path to a TOML configuration file")
         parser.add_argument("--data-dir", type=Path, default=None, help="directory holding memecoin.db and replay databases")
+
+    def env_file(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--env-file", type=Path, default=Path(".env"), help="file with JUPITER_API_KEY / COINGECKO_DEMO_API_KEY")
 
     collect = sub.add_parser("collect", help="record public pool snapshots (read only)")
     common(collect)
@@ -49,6 +63,15 @@ def add_memecoin_parser(commands) -> None:
     report.add_argument("--rug-rates", default=None, help="comma-separated rug rates for a sensitivity table (needs --from/--to)")
     report.add_argument("--from", dest="start", default=None)
     report.add_argument("--to", dest="end", default=None)
+
+    feed = sub.add_parser("feed", help="operator v2 feed: watch the universe under a request budget (long running)")
+    common(feed)
+    env_file(feed)
+    feed.add_argument("--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING", "ERROR"))
+
+    photo = sub.add_parser("universe-photo", help="take one universe photo, pin its tokens and print a JSON summary")
+    common(photo)
+    env_file(photo)
 
     compare = sub.add_parser("compare", help="replay the same range once per strategy and list the results side by side")
     common(compare)
@@ -77,9 +100,15 @@ def run_memecoin(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
     from prediction_engine.cli import _parse_instant  # lazy: cli imports this module
 
     command = args.memecoin_command
+    if command in ("feed", "universe-photo"):
+        load_env_file(args.env_file)                         # before _load: load_config reads the environment
     settings, data_dir = _load(parser, args)
     if command == "collect":
         _collect(settings, data_dir, args.log_level)
+    elif command == "feed":
+        _feed(settings, data_dir, args.log_level)
+    elif command == "universe-photo":
+        _universe_photo(settings, data_dir)
     elif command == "replay":
         start, end = _parse_instant(parser, "--from", args.start), _parse_instant(parser, "--to", args.end)
         _replay(parser, settings, data_dir, args, start, end)
@@ -115,6 +144,132 @@ def _collect(settings, data_dir: Path, log_level: str) -> None:
         stats = getattr(collector, "stats", None)
         logging.getLogger("prediction_engine.memecoin").info("event=memecoin_collect_exit stats=%s", dict(stats or {}))
         database.close()
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _make_dex_http() -> HttpxJsonClient:
+    return HttpxJsonClient(min_interval_seconds=0.5)
+
+
+def _make_jupiter_http() -> HttpxJsonClient:
+    return HttpxJsonClient(min_interval_seconds=1.1, timeout=60)
+
+
+def _make_gecko_http() -> HttpxJsonClient:
+    return HttpxJsonClient(min_interval_seconds=1)
+
+
+def _build_feed(settings, database: Database) -> tuple[Feed, list, MonthlyCallCounter]:
+    """The real clients and the Feed. The DexScreener gate and the feed share ONE budget (see RateGate / Feed._fetch)."""
+    budget = RateBudget(settings.dex_requests_per_minute, settings.rate_limit_cooldown_seconds)
+    clients = [_make_dex_http(), _make_jupiter_http(), _make_gecko_http()]
+    dex_http, jupiter_http, gecko_http = clients
+    repo = FeedRepository(database)
+    counter = MonthlyCallCounter(repo, settings.secondary_monthly_call_cap)
+    daily = DailyCallCounter(repo, settings.secondary_daily_call_cap)
+    clock = _utcnow
+    feed = Feed(
+        settings, dex=DexScreenerClient(RateGate(dex_http, budget, clock)),
+        gecko=CoinGeckoClient(gecko_http, settings.coingecko_demo_api_key, counter,
+                              dead_liquidity_usd=settings.dead_liquidity_usd, daily_counter=daily),
+        jupiter=JupiterClient(jupiter_http, settings.jupiter_api_key), database=database,
+        open_positions=lambda: set(), on_snapshot=None, budget=budget,
+    )
+    return feed, clients, counter
+
+
+async def _close_all(clients: list) -> None:
+    for client in clients:
+        try:
+            await client.aclose()
+        except Exception:  # noqa: BLE001, S110 - closing is best effort; the original outcome matters more
+            pass
+
+
+def _feed(settings, data_dir: Path, log_level: str) -> None:
+    configure_logging(log_level)
+    logger = logging.getLogger("prediction_engine.memecoin")
+    database = Database.open(data_dir / MEME_DATABASE_NAME)
+    feed, clients, _ = _build_feed(settings, database)
+
+    async def main() -> None:
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for number in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(number, stop.set)
+            except (NotImplementedError, ValueError):
+                pass
+        try:
+            feed.start()
+            await feed.run(stop)
+        finally:
+            await _close_all(clients)
+
+    try:
+        asyncio.run(main())
+    except sqlite3.Error as error:
+        logger.error("event=memecoin_feed_failed error_type=%s", type(error).__name__)
+        raise
+    finally:
+        logger.info("event=memecoin_feed_exit stats=%s", dict(feed.stats))
+        database.close()
+
+
+def _unpinnable_reasons(database: Database, mints: list[str], pinned: set[str]) -> dict[str, int]:
+    """Latest recorded reason per passed mint that has no pin; a mint never attempted (cap, outage) is `not_attempted`."""
+    counts: Counter[str] = Counter()
+    for mint in mints:
+        if mint in pinned:
+            continue
+        row = database.connection.execute(
+            "SELECT detail_json FROM universe_pin_events WHERE mint = ? AND event = 'unpinnable' ORDER BY event_id DESC LIMIT 1",
+            (mint,)).fetchone()
+        counts[json.loads(row["detail_json"]).get("reason", "unknown") if row else "not_attempted"] += 1
+    return dict(sorted(counts.items()))
+
+
+def _universe_photo(settings, data_dir: Path) -> None:
+    database = Database.open(data_dir / MEME_DATABASE_NAME)
+    feed, clients, counter = _build_feed(settings, database)
+    result: dict = {}
+
+    async def main() -> None:
+        try:
+            feed.start()
+            photo_id = await feed.refresh_universe()
+            if photo_id is None:
+                result.update({"error": "universe_refresh_failed", "stats": dict(feed.stats)})
+                return
+            deadline = time.monotonic() + PHOTO_DRAIN_LIMIT_SECONDS
+            while feed.pins_pending and time.monotonic() < deadline:
+                wait = await feed.step()
+                await asyncio.sleep(min(wait, 5.0))
+            repo = FeedRepository(database)
+            photo = repo.latest_photo()
+            mints = repo.passed_mints(photo_id)
+            pins = set(repo.pins())
+            result.update({
+                "photo_id": photo_id, "tokens_seen": photo.tokens_seen, "tokens_passed": photo.tokens_passed,
+                "pinned": sum(1 for mint in mints if mint in pins),
+                "unpinnable": _unpinnable_reasons(database, mints, pins),
+                "gecko_calls_this_month": counter.used(datetime.now(UTC)),
+            })
+            if feed.pins_pending:
+                result["warning"] = "pin queue not drained within the time limit"
+        finally:
+            await _close_all(clients)
+
+    try:
+        asyncio.run(main())
+    finally:
+        database.close()
+    print(json.dumps(result, indent=2))
+    if "error" in result:
+        raise SystemExit(1)
 
 
 def _replay(parser, settings, data_dir: Path, args, start: datetime, end: datetime) -> None:

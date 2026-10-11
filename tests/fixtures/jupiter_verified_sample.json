@@ -1,0 +1,206 @@
+[
+ {
+  "id": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+  "symbol": "PUMP",
+  "name": "Pump",
+  "decimals": 6,
+  "liquidity": 44384868.10755684,
+  "holderCount": 332288,
+  "tags": [
+   "defi",
+   "community-assist",
+   "moonshot-verified",
+   "token-2022",
+   "verified"
+  ],
+  "firstPool": {
+   "id": "GLZRp9CSaLeVUf9y3BKfv8b4QnivkL7sY7jTfQk8waQS",
+   "createdAt": "2025-07-12T15:11:26Z"
+  },
+  "stats24h": {
+   "priceChange": 4.251097859980881,
+   "buyVolume": 22536021.64772026,
+   "sellVolume": 20334262.73297777,
+   "numBuys": 291707,
+   "numSells": 276276
+  },
+  "audit": {
+   "mintAuthorityDisabled": true,
+   "freezeAuthorityDisabled": true,
+   "topHoldersPercentage": 59.37764186739625,
+   "devMints": 1
+  },
+  "isVerified": true,
+  "organicScore": 98.58976320391174,
+  "createdAt": "2025-07-10T13:10:28Z",
+  "usdPrice": 0.005814492496946513,
+  "mcap": 2693105145.982997,
+  "fdv": 4818176576.454861
+ },
+ {
+  "id": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+  "symbol": "JUP",
+  "name": "Jupiter",
+  "decimals": 6,
+  "liquidity": 5912045.3680458125,
+  "holderCount": 838287,
+  "tags": [
+   "strict",
+   "verified",
+   "defi",
+   "birdeye-trending",
+   "community",
+   "moonshot-verified"
+  ],
+  "firstPool": {
+   "id": "2pspvjWWaf3dNgt3jsgSzFCNvMGPb7t8FrEYvLGjvcCe",
+   "createdAt": "2024-01-29T17:33:29Z"
+  },
+  "stats24h": {
+   "priceChange": 2.5289052508211727,
+   "buyVolume": 6173770.305520496,
+   "sellVolume": 6129197.308920619,
+   "numBuys": 65254,
+   "numSells": 66179
+  },
+  "audit": {
+   "mintAuthorityDisabled": true,
+   "freezeAuthorityDisabled": true,
+   "topHoldersPercentage": 15.447146570387527,
+   "devMints": 1
+  },
+  "isVerified": true,
+  "organicScore": 99.91281901153278,
+  "createdAt": "2024-06-07T10:56:42.584Z",
+  "usdPrice": 0.3724780903524063,
+  "mcap": 1236392302.4183238,
+  "fdv": 2555753273.680733
+ },
+ {
+  "id": "7KEPApdbBMByrmqihz3bht2uMhFQcatjfSFQCKq66kH3",
+  "symbol": "DARK",
+  "name": "DarkSwap",
+  "decimals": 6,
+  "liquidity": 410916.6385191733,
+  "holderCount": 8328,
+  "tags": [
+   "verified",
+   "token-2022"
+  ],
+  "firstPool": {
+   "id": "Cprsvqk2riV3WmTewKK9m6cm62zaAqLDArAbBmN3pe4f",
+   "createdAt": "2026-10-01T17:36:20Z"
+  },
+  "stats24h": {
+   "priceChange": -26.57547749911615,
+   "buyVolume": 1206453.3988794938,
+   "sellVolume": 1323076.3678484168,
+   "numBuys": 7932,
+   "numSells": 8022
+  },
+  "audit": {
+   "mintAuthorityDisabled": true,
+   "freezeAuthorityDisabled": true,
+   "topHoldersPercentage": 14.650984199803583,
+   "devBalancePercentage": 0.00017999949589855683,
+   "devMigrations": 1,
+   "devMints": 1
+  },
+  "isVerified": true,
+  "organicScore": 78.94535540295874,
+  "createdAt": "2026-10-01T17:36:20Z",
+  "usdPrice": 0.0030888019891490773,
+  "mcap": 3086646.910546568,
+  "fdv": 3086646.910546568
+ },
+ {
+  "id": "8RNUw4N655VSrZKuhGdywhbSMDTrheguFPfxbpE2NZHQ",
+  "symbol": "PURR",
+  "name": "Hypurr",
+  "decimals": 9,
+  "liquidity": 31632.32448313053,
+  "holderCount": 13762,
+  "tags": [
+   "verified",
+   "token-2022"
+  ],
+  "firstPool": {
+   "id": "Ad7pbBvVRNofo96WR6eHwmU2o4naZ6Lao1J98hW8a1TQ",
+   "createdAt": "2026-08-20T01:07:00Z"
+  },
+  "stats24h": {
+   "priceChange": -10.216413286160975,
+   "buyVolume": 74888.7544806187,
+   "sellVolume": 84235.02923525636,
+   "numBuys": 973,
+   "numSells": 854
+  },
+  "audit": {
+   "mintAuthorityDisabled": true,
+   "freezeAuthorityDisabled": true,
+   "topHoldersPercentage": 25.25249891754643,
+   "devBalancePercentage": 0.0007209898537845017,
+   "devMigrations": 11,
+   "devMints": 8483
+  },
+  "isVerified": true,
+  "organicScore": 67.97399569159337,
+  "createdAt": "2026-08-20T01:07:00Z",
+  "usdPrice": 0.0023889244472822223,
+  "mcap": 2301097.531265249,
+  "fdv": 2301097.531265249
+ },
+ {
+  "id": "9BEcn9aPEmhSPbPQeFGjidRiEKki46fVQDyPpSQXPA2D",
+  "symbol": "jlUSDC",
+  "name": "Jupiter Lend USDC",
+  "decimals": 6,
+  "liquidity": 497713308.113989,
+  "holderCount": 13696,
+  "tags": [
+   "verified",
+   "jup-lend-earn",
+   "yb",
+   "yield",
+   "community-assist"
+  ],
+  "firstPool": {
+   "id": "GWSbFnbhACm2xH6MeUmEwtYUm4adgtksPBWDVJE1fykw",
+   "createdAt": "2025-08-15T13:02:42Z"
+  },
+  "stats24h": {
+   "priceChange": 0.005326591402403283,
+   "buyVolume": 25047044.05768937,
+   "sellVolume": 24493308.346350033,
+   "numBuys": 610,
+   "numSells": 1466
+  },
+  "audit": {
+   "freezeAuthorityDisabled": true,
+   "topHoldersPercentage": 52.92227432697298,
+   "devMints": 13
+  },
+  "isVerified": true,
+  "organicScore": 87.39043477210244,
+  "createdAt": "2025-07-25T13:18:02Z",
+  "usdPrice": 1.0634234737513082,
+  "mcap": 497713308.113989,
+  "fdv": 497713308.113989
+ },
+ {
+  "id": "F2PYZNM8vfWLoTLNLpY8Un8yb7jeQ1V62gpsZZZeL9gm",
+  "symbol": "FIG",
+  "name": "Figma - Backpack Securities",
+  "decimals": 6,
+  "tags": [
+   "token-2022",
+   "verified"
+  ],
+  "audit": {
+   "devMints": 1
+  },
+  "isVerified": true,
+  "organicScore": 0,
+  "createdAt": "2026-08-24T22:00:27Z"
+ }
+]

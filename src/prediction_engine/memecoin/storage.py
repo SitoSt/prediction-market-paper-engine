@@ -48,11 +48,12 @@ class SnapshotRepository:
         )
         return int(cursor.lastrowid)
 
-    def iter_range(self, start: datetime, end: datetime) -> Iterator[StoredSnapshot]:
+    def iter_range(self, start: datetime, end: datetime, source: str | None = None) -> Iterator[StoredSnapshot]:
+        clause, extra = ("AND source = ?", (source,)) if source is not None else ("", ())
         rows = self.database.connection.execute(
-            """SELECT * FROM meme_snapshots WHERE received_timestamp >= ? AND received_timestamp <= ?
+            f"""SELECT * FROM meme_snapshots WHERE received_timestamp >= ? AND received_timestamp <= ? {clause}
                ORDER BY received_timestamp, snapshot_id""",
-            (_timestamp(start), _timestamp(end)),
+            (_timestamp(start), _timestamp(end), *extra),
         )
         for row in rows:
             try:

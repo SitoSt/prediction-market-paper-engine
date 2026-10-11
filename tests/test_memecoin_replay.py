@@ -5,7 +5,12 @@ import pytest
 from memecoin_helpers import NOW, raw_item
 
 from prediction_engine.config import MemecoinSettings
-from prediction_engine.memecoin.replay import load_snapshots, run_in_memory, run_replay
+from prediction_engine.memecoin.replay import (
+    load_snapshots,
+    run_in_memory,
+    run_replay,
+    settings_fingerprint,
+)
 from prediction_engine.memecoin.storage import SnapshotRepository, TradeRepository
 from prediction_engine.storage import Database
 
@@ -119,13 +124,20 @@ def test_failed_replay_marks_the_run_failed_and_releases_the_file(tmp_path, sour
 def test_corrupt_stored_rows_are_skipped_and_counted_not_fatal(tmp_path, source):
     source.connection.execute(
         "INSERT INTO meme_snapshots(network, pool_address, source, received_timestamp, raw_json) VALUES (?, ?, ?, ?, ?)",
-        ("solana", "broken", "gt", (NOW + timedelta(seconds=15)).isoformat(), "{not json"),
+        ("solana", "broken", "geckoterminal", (NOW + timedelta(seconds=15)).isoformat(), "{not json"),
     )
     source.connection.execute(
         "INSERT INTO meme_snapshots(network, pool_address, source, received_timestamp, raw_json) VALUES (?, ?, ?, ?, ?)",
-        ("solana", "broken2", "gt", "2026-10-09T12:00:20+00:00", "[]"),
+        ("solana", "broken2", "geckoterminal", "2026-10-09T12:00:20+00:00", "[]"),
     )
     assert len(list(load_snapshots(source, START, END))) == 5
     result = run_replay(settings(), "no_trade", source, START, END, target_path=tmp_path / "r.db", run_id="corrupt")
     assert result.snapshots == 5 and result.skipped >= 1
     assert any("corrupt" in warning for warning in result.warnings)
+
+
+def test_the_fingerprint_does_not_depend_on_the_api_keys():
+    bare = settings()
+    keyed = settings(jupiter_api_key="jup-secret", coingecko_demo_api_key="cg-secret")
+    assert settings_fingerprint(bare) == settings_fingerprint(keyed)
+    assert settings_fingerprint(bare) != settings_fingerprint(settings(latency_seconds=6))     # real settings still count

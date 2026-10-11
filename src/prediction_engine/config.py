@@ -130,6 +130,43 @@ class MemecoinSettings(StrictModel):
     network_fee_sol: float = Field(default=0.0002, ge=0)
     account_deposit_sol: float = Field(default=0.00149, ge=0)
     operator_rug_rate: float = Field(default=0.02, ge=0, le=1)   # v2 only; ASSUMPTION (E6), V1 keeps rug_rate=0.10
+    # operator v2 feed (plan B; Solana only; a-priori starting values, never swept)
+    jupiter_api_key: SecretStr | None = None
+    coingecko_demo_api_key: SecretStr | None = None
+    universe_refresh_seconds: int = Field(default=21600, ge=60)
+    universe_min_age_days: float = Field(default=14, ge=0)
+    universe_min_liquidity_usd: float = Field(default=50000, ge=0)
+    universe_min_volume_24h_usd: float = Field(default=100000, ge=0)
+    universe_min_holders: int | None = Field(default=None, ge=0)   # PENDING preregistration: None = rule off (holders still stored)
+    universe_excluded_tags: list[str] = Field(default_factory=lambda: [
+        "stable", "lst", "original-lst", "stocks", "xstocks", "prestocks", "equities", "ondo", "rwa", "commodities",
+        "pre-ipo", "yb", "yield", "jup-lend-earn", "duplicate", "internal", "deprecated",
+    ])
+    universe_excluded_mints: list[str] = Field(default_factory=lambda: ["So11111111111111111111111111111111111111112"])
+    reference_sol_pool: str = "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2"
+    reference_max_age_seconds: int = Field(default=900, gt=0)
+    sweep_interval_seconds: float = Field(default=300, ge=30)
+    position_poll_seconds: float = Field(default=30, ge=10)
+    dex_requests_per_minute: float = Field(default=60, gt=0, le=300)
+    rate_limit_cooldown_seconds: float = Field(default=60, ge=1)
+    failure_cooldown_seconds: float = Field(default=60, ge=1)      # a pool whose batch just failed waits behind the others
+    secondary_monthly_call_cap: int = Field(default=8000, ge=0, le=10000)    # CoinGecko Demo allows 10,000 calls per month
+    secondary_daily_call_cap: int = Field(default=266, ge=0)       # about 8,000 / 30: a bad day cannot eat the month
+    miss_threshold: int = Field(default=3, ge=1)
+    verification_window_seconds: int = Field(default=1800, gt=0)
+    verification_backoff_seconds: float = Field(default=60, gt=0)
+    dead_liquidity_usd: float = Field(default=100, ge=0)
+    coverage_slot_seconds: int = Field(default=300, ge=30)
+    coverage_max_age_seconds: int = Field(default=600, gt=0)
+
+    @field_validator("reference_sol_pool")
+    @classmethod
+    def validate_reference_pool(cls, value: str) -> str:
+        from prediction_engine.memecoin import addresses
+
+        if not addresses.is_valid_address(value):
+            raise ValueError("reference_sol_pool must be a base58 Solana address (32 to 44 characters)")
+        return value
 
     @field_validator("networks")
     @classmethod
@@ -240,6 +277,15 @@ def load_config(path: Path | None) -> AppConfig:
             reference_settings[settings_key] = environment_value
     if reference_settings:
         flattened["reference_feed"] = reference_settings
+    memecoin_settings = dict(flattened.get("memecoin", {}))
+    for environment_name, settings_key in (
+        ("JUPITER_API_KEY", "jupiter_api_key"), ("COINGECKO_DEMO_API_KEY", "coingecko_demo_api_key"),
+    ):
+        environment_value = os.environ.get(environment_name)
+        if environment_value:
+            memecoin_settings.setdefault(settings_key, environment_value)
+    if memecoin_settings:
+        flattened["memecoin"] = memecoin_settings
     try:
         return AppConfig.model_validate(flattened)
     except Exception as exc:
