@@ -226,7 +226,7 @@ class Feed:
     async def _pin_step(self, now: datetime) -> float:
         """One chunk: one CoinGecko call plus at most one DexScreener call, charged to the DexScreener budget."""
         chunk = self._pending.pop(0)
-        self.budget.record(now)
+        self.budget.record(self._clock())               # a fresh time: `now` predates a refresh that can take a minute
         try:
             report = await pin_tokens(self._gecko, self._dex, self._store, chunk, photo_id=self._photo_id, now=now,
                                       min_liquidity_usd=self._settings.universe_min_liquidity_usd,
@@ -236,7 +236,7 @@ class Feed:
         except Exception as error:  # noqa: BLE001 - the chunk is dropped and retried at the next photo
             self.stats["pin_errors"] += 1
             if isinstance(error, RateLimitedError):
-                self.budget.penalize(now)
+                self.budget.penalize(self._clock())
             self._logger.warning("event=feed_pin_error error_type=%s", type(error).__name__)
             self._finish_pins()
             return ERROR_WAIT_SECONDS
@@ -272,6 +272,7 @@ class Feed:
         first = max(first, yesterday - timedelta(days=30))
         pins = self._store.pins()
         pools = sorted({pins[mint].pool_address for mint in self._passed if mint in pins})
+        entered = {(NETWORK, pins[mint].pool_address): pins[mint].pinned_at for mint in self._passed if mint in pins}
         slot, max_age = self._settings.coverage_slot_seconds, self._settings.coverage_max_age_seconds
         day = first
         while day <= yesterday:
@@ -279,7 +280,7 @@ class Feed:
                 start = datetime(day.year, day.month, day.day, tzinfo=UTC)
                 times = self._store.snapshot_times(NETWORK, pools, start - timedelta(seconds=max_age),
                                                    start + timedelta(days=1))
-                expected, covered = coverage_for_day(times, day, slot, max_age)
+                expected, covered = coverage_for_day(times, day, slot, max_age, entered)
                 self._store.save_coverage(day, expected, covered, len(pools), now)
             day += timedelta(days=1)
 
@@ -287,13 +288,14 @@ class Feed:
         reference = self._settings.reference_sol_pool
         addresses = list(dict.fromkeys([pool for _, pool in batch.pools] + [reference]))
         requested = set(addresses)
+        now = self._clock()                                  # fresh: the step's `now` predates a refresh that can take a minute
         self.budget.record(now)
         self._snapshots.append(NETWORK, "batch", REQUEST_SOURCE, now, {"addresses": addresses})     # before the request
         try:
             items = await self._dex.pairs(addresses)
         except RateLimitedError:
             self.stats["rate_limited"] += 1
-            self.budget.penalize(now)
+            self.budget.penalize(self._clock())
             self._logger.warning("event=feed_rate_limited")
             return 0.0
         except asyncio.CancelledError:

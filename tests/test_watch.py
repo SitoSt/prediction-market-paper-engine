@@ -187,3 +187,18 @@ def test_the_tracker_keeps_only_a_plausible_sol_price(price, kept):
     tracker = SolUsdTracker(timedelta(seconds=900))
     assert tracker.update(ref(price, 0)) is kept
     assert tracker(make_snapshot(at=1)) == (Decimal(price) if kept else Decimal(0))
+
+
+def test_penalize_and_record_never_shorten_a_pending_wait():
+    budget = RateBudget(per_minute=60, cooldown_seconds=60)
+    budget.penalize(at(0))
+    budget.record(at(5))                                    # a stray request must not cut the 429 cooldown short
+    assert budget.wait_seconds(at(6)) == 54
+    budget.penalize(at(10))                                 # a later 429 extends it
+    assert budget.wait_seconds(at(11)) == 59
+    budget.penalize(at(5))                                  # an older timestamp cannot shorten it
+    assert budget.wait_seconds(at(11)) == 59
+    spaced = RateBudget(per_minute=60, cooldown_seconds=60)
+    spaced.record(at(0))
+    spaced.record(at(100))                                  # after the wait has passed, the new spacing applies
+    assert spaced.wait_seconds(at(100)) == 1

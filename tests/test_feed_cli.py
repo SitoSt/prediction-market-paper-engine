@@ -110,8 +110,26 @@ def test_universe_photo_reports_an_outage_and_exits_1(tmp_path, capsys, fakes):
     assert fakes["jupiter"].closed
 
 
-def test_feed_stops_on_a_signal_exits_cleanly_and_leaves_the_photo_table(tmp_path, fakes):
-    fakes["overrides"]["jupiter"] = FakeHttp("jupiter", on_call=lambda: signal.raise_signal(signal.SIGINT))
+def test_feed_stops_on_a_signal_exits_cleanly_and_leaves_the_photo_table(tmp_path, monkeypatch, fakes):
+    import asyncio
+
+    handlers = {}
+    probe = asyncio.new_event_loop()
+    loop_class = type(probe)
+    probe.close()
+    original = loop_class.add_signal_handler
+
+    def record(self, number, callback, *args):
+        handlers[number] = (callback, args)
+        return original(self, number, callback, *args)
+
+    monkeypatch.setattr(loop_class, "add_signal_handler", record)
+
+    def deliver():
+        callback, args = handlers[signal.SIGINT]               # what the OS would call; no real signal is sent
+        callback(*args)
+
+    fakes["overrides"]["jupiter"] = FakeHttp("jupiter", on_call=deliver)
     main(["memecoin", "feed", *common(tmp_path), "--log-level", "ERROR"])
     database = sqlite3.connect(tmp_path / "memecoin.db")
     try:

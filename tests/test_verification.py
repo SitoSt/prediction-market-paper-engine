@@ -79,3 +79,58 @@ def test_secondary_checks_back_off_and_only_run_while_verifying():
     assert not verifier.secondary_due(watch, at(60 + 119)) and verifier.secondary_due(watch, at(60 + 120))
     verifier.primary(watch, True, at(300))
     assert not verifier.secondary_due(watch, at(10_000))
+
+
+def test_a_dead_confirmed_pool_turns_verifying_on_an_alive_verdict_and_seen_on_a_sighting():
+    verifier, watch = Verifier(S), PoolWatch("solana", "P")
+    missing(verifier, watch, 3)
+    verifier.secondary(watch, DEAD, at(100))
+    assert verifier.secondary(watch, DEAD, at(1900)) is VerifyState.DEAD_CONFIRMED
+    assert verifier.secondary(watch, ALIVE, at(2000)) is VerifyState.VERIFYING and watch.dead_since is None
+    verifier.secondary(watch, DEAD, at(2100))
+    verifier.secondary(watch, DEAD, at(4000))
+    assert watch.state is VerifyState.DEAD_CONFIRMED
+    assert verifier.primary(watch, True, at(4100)) is VerifyState.SEEN
+    assert (watch.consecutive_misses, watch.secondary_checks, watch.last_secondary) == (0, 0, None)
+
+
+def test_an_indeterminate_pool_turns_verifying_on_an_alive_verdict_and_seen_on_a_sighting():
+    verifier, watch = Verifier(S), PoolWatch("solana", "P")
+    missing(verifier, watch, 3)
+    verifier.secondary(watch, DOWN, at(100))
+    assert verifier.secondary(watch, DOWN, at(2000)) is VerifyState.INDETERMINATE
+    assert verifier.secondary(watch, ALIVE, at(2100)) is VerifyState.VERIFYING
+    verifier.secondary(watch, DOWN, at(4000))
+    assert watch.state is VerifyState.INDETERMINATE
+    assert verifier.primary(watch, True, at(4100)) is VerifyState.SEEN
+
+
+def test_another_miss_leaves_dead_confirmed_and_indeterminate_unchanged():
+    for result, state in ((DEAD, VerifyState.DEAD_CONFIRMED), (DOWN, VerifyState.INDETERMINATE)):
+        verifier, watch = Verifier(S), PoolWatch("solana", "P")
+        missing(verifier, watch, 3)
+        verifier.secondary(watch, result, at(100))
+        assert verifier.secondary(watch, result, at(2000)) is state
+        misses, started = watch.consecutive_misses, watch.verify_started
+        assert verifier.primary(watch, False, at(2100)) is state
+        assert watch.consecutive_misses == misses + 1 and watch.verify_started == started
+
+
+def test_the_backoff_stops_doubling_after_four_checks():
+    verifier, watch = Verifier(S), PoolWatch("solana", "P")
+    missing(verifier, watch, 3)
+    for index in range(7):
+        verifier.secondary(watch, DOWN, at(100 + index))
+    base = 60 * 2 ** 4                                       # capped at 16x the base wait
+    last = watch.last_secondary
+    assert watch.secondary_checks == 7
+    assert not verifier.secondary_due(watch, last + timedelta(seconds=base - 1))
+    assert verifier.secondary_due(watch, last + timedelta(seconds=base))
+
+
+def test_a_second_source_verdict_is_ignored_while_seen_or_missing_and_touches_no_counter():
+    verifier, watch = Verifier(S), PoolWatch("solana", "P")
+    assert verifier.secondary(watch, DEAD, at(0)) is VerifyState.SEEN
+    missing(verifier, watch, 2)
+    assert verifier.secondary(watch, ALIVE, at(100)) is VerifyState.MISSING
+    assert (watch.secondary_checks, watch.last_secondary, watch.last_secondary_status, watch.dead_since) == (0, None, None, None)

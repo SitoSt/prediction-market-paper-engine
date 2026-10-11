@@ -10,7 +10,7 @@ from pathlib import Path
 def load_env_file(path: Path, environ: MutableMapping[str, str] | None = None) -> list[str]:
     target = os.environ if environ is None else environ
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")        # a BOM must not hide the first key
     except FileNotFoundError:
         return []
     loaded: list[str] = []

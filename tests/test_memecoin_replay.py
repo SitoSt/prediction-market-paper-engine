@@ -5,7 +5,12 @@ import pytest
 from memecoin_helpers import NOW, raw_item
 
 from prediction_engine.config import MemecoinSettings
-from prediction_engine.memecoin.replay import load_snapshots, run_in_memory, run_replay
+from prediction_engine.memecoin.replay import (
+    load_snapshots,
+    run_in_memory,
+    run_replay,
+    settings_fingerprint,
+)
 from prediction_engine.memecoin.storage import SnapshotRepository, TradeRepository
 from prediction_engine.storage import Database
 
@@ -129,3 +134,10 @@ def test_corrupt_stored_rows_are_skipped_and_counted_not_fatal(tmp_path, source)
     result = run_replay(settings(), "no_trade", source, START, END, target_path=tmp_path / "r.db", run_id="corrupt")
     assert result.snapshots == 5 and result.skipped >= 1
     assert any("corrupt" in warning for warning in result.warnings)
+
+
+def test_the_fingerprint_does_not_depend_on_the_api_keys():
+    bare = settings()
+    keyed = settings(jupiter_api_key="jup-secret", coingecko_demo_api_key="cg-secret")
+    assert settings_fingerprint(bare) == settings_fingerprint(keyed)
+    assert settings_fingerprint(bare) != settings_fingerprint(settings(latency_seconds=6))     # real settings still count

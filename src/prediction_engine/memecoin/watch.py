@@ -33,11 +33,14 @@ class RateBudget:
             return 0.0
         return max(0.0, (self._next_allowed - now).total_seconds())
 
+    def _extend(self, until: datetime) -> None:
+        self._next_allowed = until if self._next_allowed is None else max(self._next_allowed, until)
+
     def record(self, now: datetime) -> None:
-        self._next_allowed = now + self._spacing
+        self._extend(now + self._spacing)               # never shortens a longer pending wait (e.g. a 429 cooldown)
 
     def penalize(self, now: datetime) -> None:
-        self._next_allowed = now + self._cooldown
+        self._extend(now + self._cooldown)
 
 
 class RateGate:

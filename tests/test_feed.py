@@ -405,14 +405,14 @@ def pin_rows(database):
     return {r["mint"]: r["pool_address"] for r in database.connection.execute("SELECT * FROM universe_pins")}
 
 
-def seed_photo(database, taken_at, mints, pins):
-    """A stored photo whose tokens all pass, plus pins mint -> pool."""
+def seed_photo(database, taken_at, mints, pins, pinned_at=None):
+    """A stored photo whose tokens all pass, plus pins mint -> pool (pinned at `pinned_at`, default the photo time)."""
     settings = MemecoinSettings()
     repo = FeedRepository(database)
     photo_id = repo.save_photo(taken_at, [evaluate_token(jup(m), taken_at, settings) for m in mints],
                                {m: jup(m) for m in mints}, rule_description(settings))
     for mint, pool in pins.items():
-        repo.pin(mint, "solana", pool, photo_id, taken_at)
+        repo.pin(mint, "solana", pool, photo_id, pinned_at or taken_at)
     return photo_id
 
 
@@ -659,7 +659,7 @@ async def test_a_storage_error_during_the_refresh_propagates(tmp_path, monkeypat
 async def test_coverage_row_is_written_once_at_the_day_rollover(tmp_path):
     db = Database.open(tmp_path / "m.db")
     clock = Clock()
-    seed_photo(db, NOW, ["mintA"], {"mintA": "poolA"})
+    seed_photo(db, NOW, ["mintA"], {"mintA": "poolA"}, pinned_at=NOW - timedelta(days=5))
     snapshots = SnapshotRepository(db)
     day_start = datetime(2026, 10, 9, tzinfo=UTC)
     for index in range(144, 289):                                  # 12:00 until midnight, every five minutes
@@ -703,7 +703,8 @@ async def test_a_restart_never_overwrites_a_day_that_is_already_stored(tmp_path)
 async def test_a_restart_days_later_fills_every_down_day_and_a_second_start_adds_nothing(tmp_path):
     db = Database.open(tmp_path / "m.db")
     clock = Clock()
-    seed_photo(db, datetime(2026, 10, 13, tzinfo=UTC), ["mintA"], {"mintA": "poolA"})
+    seed_photo(db, datetime(2026, 10, 13, tzinfo=UTC), ["mintA"], {"mintA": "poolA"},
+               pinned_at=datetime(2026, 10, 1, tzinfo=UTC))
     FeedRepository(db).save_coverage(date(2026, 10, 9), 288, 7, 1, NOW)
     snapshots = SnapshotRepository(db)
     day = datetime(2026, 10, 11, tzinfo=UTC)
@@ -1099,3 +1100,52 @@ async def test_an_implausible_sol_price_never_becomes_the_rate_and_is_counted(tm
     assert feed.sol_usd(make_snapshot(at=0)) == Decimal(0)
     assert feed.stats["reference_implausible"] == (0 if price == "0" else 1)    # a zero price is simply unusable
     assert len(snaps) == 1                                                     # the pool itself is still recorded and emitted
+
+
+# ---- penalty path uses a fresh clock (final review, group 5) ----
+
+@pytest.mark.asyncio
+async def test_a_slow_universe_refresh_does_not_leave_the_budget_stamped_with_the_stale_time(tmp_path):
+    class SlowJupiter(FakeJupiter):
+        async def verified_tokens(self):
+            clock.advance(60)                                # the refresh took a minute
+            return await super().verified_tokens()
+
+    db, clock = Database.open(tmp_path / "m.db"), Clock()
+    seed_photo(db, NOW - timedelta(hours=7), ["mintA"], {"mintA": "poolA"})
+    feed, _, _, _ = make_feed(tmp_path, universe=False, db=db, clock=clock, jupiter=SlowJupiter([[jup("mintA")]]),
+                              gecko=FakeGecko(pools={"mintA": "poolA"}), dex_script=[[dex_item("poolA", base="mintA")]])
+    feed.start()
+    await feed.step()                                        # refresh (60 s) then the pin chunk
+    assert feed.budget.wait_seconds(clock.now) == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_a_429_after_a_slow_refresh_cools_down_from_the_real_time_of_the_429(tmp_path):
+    class SlowJupiter(FakeJupiter):
+        async def verified_tokens(self):
+            clock.advance(60)
+            return await super().verified_tokens()
+
+    db, clock = Database.open(tmp_path / "m.db"), Clock()
+    seed_photo(db, NOW - timedelta(hours=7), ["mintA"], {"mintA": "poolA"})
+    feed, _, _, _ = make_feed(tmp_path, universe=False, db=db, clock=clock, jupiter=SlowJupiter([[jup("mintA")]]),
+                              gecko=FakeGecko(pools={"mintA": "poolA"}), dex_script=[RateLimitedError(0)],
+                              open_pools=lambda: {POOL_A})
+    feed.start()
+    await feed.step()                                        # a slow refresh, then the open position's call gets a 429
+    assert feed.stats["rate_limited"] == 1 and feed.budget.wait_seconds(clock.now) == pytest.approx(60.0)
+
+
+@pytest.mark.asyncio
+async def test_a_pool_is_expected_only_from_the_slot_where_it_was_pinned(tmp_path):
+    db, clock = Database.open(tmp_path / "m.db"), Clock()
+    seed_photo(db, datetime(2026, 10, 9, 18, 0, tzinfo=UTC), ["mintA"], {"mintA": "poolA"})
+    snapshots = SnapshotRepository(db)
+    start = datetime(2026, 10, 9, 18, 0, tzinfo=UTC)
+    for index in range(73):                                        # 18:00 until midnight, every five minutes
+        snapshots.append("solana", "poolA", "dexscreener", start + timedelta(seconds=300 * index), {"i": index})
+    clock.now = datetime(2026, 10, 10, 0, 0, 5, tzinfo=UTC)
+    feed, _, _, _ = make_feed(tmp_path, universe=False, db=db, clock=clock, jupiter=FakeJupiter([]), dex_script=[])
+    feed.start()
+    assert coverage_rows(db) == {"2026-10-09": (73, 73, 1)}
