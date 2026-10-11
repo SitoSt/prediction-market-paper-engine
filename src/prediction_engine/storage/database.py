@@ -222,6 +222,7 @@ class Database:
             current = 8
         if current == 8:
             self._migrate_v9()
+        self._complete_v9()
 
     def _migrate_v2(self) -> None:
         """Give every historical raw event the same identity used by new appends."""
@@ -520,7 +521,8 @@ class Database:
                 """CREATE TABLE IF NOT EXISTS operator_runs (
                     run_id TEXT PRIMARY KEY, started_at TEXT NOT NULL, first_snapshot_id INTEGER NOT NULL,
                     settings_fingerprint TEXT NOT NULL, strategies_json TEXT NOT NULL, status TEXT NOT NULL,
-                    heartbeat_at TEXT, last_event_at TEXT, stopped_at TEXT, stop_reason TEXT)"""
+                    heartbeat_at TEXT, last_event_at TEXT, stopped_at TEXT, stop_reason TEXT,
+                    last_snapshot_id INTEGER)"""
             )
             self.connection.execute(
                 """CREATE TABLE IF NOT EXISTS operator_trades (
@@ -555,6 +557,12 @@ class Database:
         except BaseException:
             self.connection.execute("ROLLBACK")
             raise
+
+    def _complete_v9(self) -> None:
+        """`operator_runs.last_snapshot_id` was added to v9 after the first v9 databases existed: add it if missing."""
+        columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(operator_runs)")}
+        if columns and "last_snapshot_id" not in columns:
+            self.connection.execute("ALTER TABLE operator_runs ADD COLUMN last_snapshot_id INTEGER")
 
     @property
     def schema_version(self) -> int:

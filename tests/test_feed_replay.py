@@ -100,3 +100,9 @@ def test_rows_are_replayed_in_arrival_order_even_if_the_clock_stepped_back(tmp_p
         rows.append("solana", "poolA", "dexscreener", when, dex_item("poolA", base="mintA", price=price))
     prices = [str(e.snapshot.price_usd) for e in FeedEventReader(database, MemecoinSettings()).events()]
     assert prices == ["1.0", "2.0"]
+
+
+def test_dexscreener_rows_before_any_request_row_were_never_emitted(tmp_path):
+    database = Database.open(tmp_path / "m.db")
+    SnapshotRepository(database).append("solana", "poolA", "dexscreener", NOW, dex_item("poolA", base="mintA"))
+    assert list(FeedEventReader(database, MemecoinSettings()).events()) == []

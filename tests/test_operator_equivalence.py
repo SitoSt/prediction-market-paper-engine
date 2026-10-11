@@ -165,3 +165,60 @@ async def test_a_range_replay_primes_from_the_preload_start(tmp_path):
     assert cheap.grid.get("mintA", cheap.grid._last["mintA"]) is not None       # primed history before the range
     assert all(row["decided_at"] >= (NOW + timedelta(hours=1)).isoformat() for row in OperatorStore(target).signals("r"))
     assert replayed.engines["no_trade"].cash_sol == Decimal("0.2")
+
+
+def close(database, run_id, at):
+    store = OperatorStore(database)
+    with store.transaction():
+        store.close_run(run_id, at, "stopped", "signal", last_snapshot_id=store.latest_snapshot_id())
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_run_replays_only_its_own_rows_and_refuses_to_resume_over_foreign_ones(tmp_path):
+    settings = op_settings()
+    database = recording(tmp_path / "live.db")
+    clock = Clock()
+    operator = start_run(settings, database, now=clock.now, run_id="a", make_strategies=make_strategies)
+    await run_until(live_feed(database, operator, clock), clock, NOW + timedelta(hours=2))
+    close(database, "a", clock.now)
+    own = outputs(database, "a")
+    clock.advance(600)
+    plain = Feed(settings, dex=Market(clock), gecko=Gecko(), jupiter=None, database=database, clock=clock)
+    plain.use_universe(PINS)                                     # the plain `feed` keeps recording into the same db
+    await run_until(plain, clock, NOW + timedelta(hours=4))
+    target = Database.open(tmp_path / "replay.db")
+    replay_run(settings, database, target, run_id="a", make_strategies=make_strategies)
+    assert outputs(target, "a") == own
+    with pytest.raises(ValueError, match="another writer"):
+        resume_run(settings, database, run_id="a", make_strategies=make_strategies)
+
+
+@pytest.mark.asyncio
+async def test_a_crashed_run_ends_where_the_next_run_starts(tmp_path):
+    settings = op_settings()
+    database = recording(tmp_path / "live.db")
+    clock = Clock()
+    first = start_run(settings, database, now=clock.now, run_id="a", make_strategies=make_strategies)
+    await run_until(live_feed(database, first, clock), clock, NOW + timedelta(hours=2))
+    own = outputs(database, "a")                                 # crash: never closed
+    clock.advance(600)
+    second = start_run(settings, database, now=clock.now, run_id="b", make_strategies=make_strategies)
+    await run_until(live_feed(database, second, clock), clock, NOW + timedelta(hours=4))
+    target = Database.open(tmp_path / "replay.db")
+    replay_run(settings, database, target, run_id="a", make_strategies=make_strategies)
+    assert outputs(target, "a") == own
+    with pytest.raises(ValueError, match="another writer"):
+        resume_run(settings, database, run_id="a", make_strategies=make_strategies)
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_run_resumes_when_nothing_was_written_after_it(tmp_path):
+    settings = op_settings()
+    database = recording(tmp_path / "live.db")
+    clock = Clock()
+    operator = start_run(settings, database, now=clock.now, run_id="a", make_strategies=make_strategies)
+    await run_until(live_feed(database, operator, clock), clock, NOW + timedelta(hours=1))
+    close(database, "a", clock.now)
+    resume_run(settings, database, run_id="a", make_strategies=make_strategies)
+    run = OperatorStore(database).run("a")
+    assert run.status == "running" and run.last_snapshot_id is None          # open again: its rows go on

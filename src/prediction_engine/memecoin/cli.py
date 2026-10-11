@@ -307,7 +307,8 @@ def _operate(parser, settings, data_dir: Path, args) -> None:
     finally:
         try:
             with store.transaction():
-                store.close_run(operator.run_id, _utcnow(), outcome["status"], outcome["reason"])
+                store.close_run(operator.run_id, _utcnow(), outcome["status"], outcome["reason"],
+                                last_snapshot_id=store.latest_snapshot_id())     # the feed has stopped writing
         except sqlite3.Error:
             logger.error("event=memecoin_operate_close_failed run_id=%s", operator.run_id)
         logger.info("event=memecoin_operate_exit run_id=%s stats=%s", operator.run_id, dict(feed.stats))

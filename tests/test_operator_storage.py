@@ -100,3 +100,30 @@ def test_a_failed_transaction_leaves_nothing_behind(store):
 
 def test_to_json_is_canonical():
     assert to_json({"b": Decimal("1.0"), "a": NOW}) == '{"a":"2026-10-09T12:00:00+00:00","b":"1.0"}'
+
+
+def test_a_closed_run_keeps_its_last_row_and_a_resume_reopens_it(store):
+    store.begin_run("op-1", NOW, 5, "abc", ("no_trade",))
+    assert store.run("op-1").last_snapshot_id is None
+    store.close_run("op-1", NOW, "stopped", "signal", last_snapshot_id=17)
+    assert store.run("op-1").last_snapshot_id == 17 and store.run_bound("op-1") == 17
+    store.mark_running("op-1")
+    assert store.run("op-1").last_snapshot_id is None and store.run_bound("op-1") is None
+
+
+def test_an_unclosed_run_ends_right_before_the_next_run_started(store):
+    store.begin_run("a", NOW, 5, "abc", ("no_trade",))
+    store.begin_run("b", NOW + timedelta(hours=1), 40, "abc", ("no_trade",))
+    store.begin_run("c", NOW + timedelta(hours=2), 90, "abc", ("no_trade",))
+    assert (store.run_bound("a"), store.run_bound("b"), store.run_bound("c")) == (39, 89, None)
+
+
+def test_a_v9_database_created_before_the_last_row_column_gains_it(tmp_path):
+    path = tmp_path / "old.db"
+    database = Database.open(path)
+    database.connection.execute("ALTER TABLE operator_runs DROP COLUMN last_snapshot_id")
+    database.close()
+    reopened = Database.open(path)
+    columns = {row["name"] for row in reopened.connection.execute("PRAGMA table_info(operator_runs)")}
+    assert "last_snapshot_id" in columns and reopened.schema_version == 9
+    reopened.close()

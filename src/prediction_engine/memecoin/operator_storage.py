@@ -62,6 +62,7 @@ class OperatorRun(NamedTuple):
     heartbeat_at: datetime | None
     last_event_at: datetime | None
     stop_reason: str | None
+    last_snapshot_id: int | None = None        # the run's last raw row, set when it stops; None while it runs
 
 
 @dataclass(frozen=True)
@@ -118,13 +119,30 @@ class OperatorStore:
         row = self.database.connection.execute("SELECT * FROM operator_runs WHERE run_id = ?", (run_id,)).fetchone()
         if row is None:
             return None
+        columns = row.keys()                      # a read-only v9 source created before the column may lack it
         return OperatorRun(row["run_id"], datetime.fromisoformat(row["started_at"]), row["first_snapshot_id"],
                            row["settings_fingerprint"], tuple(json.loads(row["strategies_json"])), row["status"],
-                           _dt(row["heartbeat_at"]), _dt(row["last_event_at"]), row["stop_reason"])
+                           _dt(row["heartbeat_at"]), _dt(row["last_event_at"]), row["stop_reason"],
+                           row["last_snapshot_id"] if "last_snapshot_id" in columns else None)
+
+    def run_bound(self, run_id: str) -> int | None:
+        """The last raw row that belongs to the run: the one stored when it stopped or, for a run that never closed
+        (a crash), the row right before the first row of the next run started after it; None = up to the end."""
+        run = self.run(run_id)
+        if run is None or run.last_snapshot_id is not None:
+            return None if run is None else run.last_snapshot_id
+        row = self.database.connection.execute(
+            "SELECT MIN(first_snapshot_id) FROM operator_runs WHERE started_at > ?", (_ts(run.started_at),)).fetchone()
+        return None if row[0] is None else int(row[0]) - 1
+
+    def latest_snapshot_id(self) -> int:
+        row = self.database.connection.execute("SELECT COALESCE(MAX(snapshot_id), 0) FROM meme_snapshots").fetchone()
+        return int(row[0])
 
     def mark_running(self, run_id: str) -> None:
         self.database.connection.execute(
-            "UPDATE operator_runs SET status = 'running', stopped_at = NULL, stop_reason = NULL WHERE run_id = ?",
+            """UPDATE operator_runs SET status = 'running', stopped_at = NULL, stop_reason = NULL, last_snapshot_id = NULL
+               WHERE run_id = ?""",
             (run_id,))
 
     def heartbeat(self, run_id: str, at: datetime, *, last_event_at: datetime | None = None) -> None:
@@ -133,10 +151,12 @@ class OperatorStore:
             "UPDATE operator_runs SET heartbeat_at = ?, last_event_at = COALESCE(?, last_event_at) WHERE run_id = ?",
             (_ts(at), _opt_ts(last_event_at), run_id))
 
-    def close_run(self, run_id: str, at: datetime, status: str, reason: str) -> None:
+    def close_run(self, run_id: str, at: datetime, status: str, reason: str, *,
+                  last_snapshot_id: int | None = None) -> None:
+        """`last_snapshot_id` bounds the run's rows for later replays and resumes (other writers may follow)."""
         self.database.connection.execute(
-            "UPDATE operator_runs SET status = ?, stopped_at = ?, stop_reason = ? WHERE run_id = ?",
-            (status, _ts(at), reason, run_id))
+            "UPDATE operator_runs SET status = ?, stopped_at = ?, stop_reason = ?, last_snapshot_id = ? WHERE run_id = ?",
+            (status, _ts(at), reason, last_snapshot_id, run_id))
 
     # ---------------------------------------------------------------- trades
 

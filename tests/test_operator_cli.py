@@ -73,6 +73,7 @@ def test_operate_starts_a_run_stops_on_a_signal_and_can_resume_it(tmp_path, caps
     run = OperatorStore(database).run(run_id)
     assert (run.status, run.stop_reason, sorted(run.strategies)) == ("stopped", "signal", STRATEGIES)
     assert run.heartbeat_at is not None
+    assert run.last_snapshot_id == OperatorStore(database).latest_snapshot_id()     # its rows end here
     database.close()
     main(["memecoin", "operator-status", *seeded(tmp_path), "--data-dir", str(tmp_path)])
     status = json.loads(capsys.readouterr().out)

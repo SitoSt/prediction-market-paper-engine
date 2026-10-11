@@ -3,7 +3,8 @@
 Live and replay must see the same observations in the same order, so this module copies the feed's emit filter:
 - rows are read in INSERTION order (`snapshot_id`), which is the live arrival order even if the wall clock steps
   back (receipt times only select the range);
-- a `dexscreener_request` row opens a batch; inside a batch only requested addresses count, the first item per
+- a `dexscreener_request` row opens a batch (dexscreener rows before the first one in the range are skipped: live
+  never emitted them in this range); inside a batch only requested addresses count, the first item per
   address wins, the SOL/USDC reference updates the rate BEFORE the batch's pools are emitted, unusable items and the
   reference itself are never emitted, and a pool whose base token is not its pinned mint is dropped;
 - a `watch_state` row (written by `Feed._notify` before its callback) is a verification-state change.
@@ -82,7 +83,7 @@ class FeedEventReader:
         for row in rows:
             source = row["source"]
             if source == DEX_SOURCE:
-                if requested is None or row["pool_address"] in requested:
+                if requested is not None and row["pool_address"] in requested:     # no request row: never emitted
                     batch.append(row)
                 continue
             yield from self._flush(batch)

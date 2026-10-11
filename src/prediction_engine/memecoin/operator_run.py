@@ -5,19 +5,22 @@ snapshots received from `preload_start(started_at)` up to that row, then every e
 in insertion order. A resume does exactly that on the live database before handing over to the feed; the store
 refuses any rewritten row that differs (`ReplayDivergence`), and a changed settings fingerprint is refused up front.
 No path calls `engine.finish()`: stopping writes nothing that a continuous run would not write.
+The run's rows end at its stored `last_snapshot_id` (written when it stops) or, after a crash, right before the next
+run started; other writers (a plain `feed`, a later run) may follow, so replay and resume never read past that bound,
+and a resume refuses when rows were written after it (the run's rows must stay one contiguous range).
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime
 
 from prediction_engine.config import MemecoinSettings
 from prediction_engine.storage import Database
 
-from .feed_replay import FeedEventReader, SnapshotEvent, UniverseHistory
+from .feed_replay import FeedEvent, FeedEventReader, SnapshotEvent, UniverseHistory
 from .operator import Operator
-from .operator_storage import OperatorStore
+from .operator_storage import OperatorRun, OperatorStore
 from .replay import settings_fingerprint
 from .slots import preload_start
 from .strategies_v2 import UniverseSource, V2Strategy
@@ -40,6 +43,11 @@ def _operator(settings, store, run_id, reader, source, make_strategies, clock) -
 def _prime(operator: Operator, reader: FeedEventReader, started_at: datetime, first_snapshot_id: int) -> None:
     events = reader.events(start=preload_start(started_at), before_id=first_snapshot_id)
     operator.prime(event.snapshot for event in events if isinstance(event, SnapshotEvent))
+
+
+def _own_events(reader: FeedEventReader, store: OperatorStore, run: OperatorRun) -> Iterator[FeedEvent]:
+    bound = store.run_bound(run.run_id)
+    return reader.events(after_id=run.first_snapshot_id - 1, before_id=None if bound is None else bound + 1)
 
 
 def _drive(operator: Operator, events) -> int:
@@ -81,8 +89,11 @@ def resume_run(settings: MemecoinSettings, database: Database, *, run_id: str,
     operator = _operator(settings, store, run_id, reader, database, make_strategies, clock)
     if tuple(operator.engines) != run.strategies:
         raise ValueError("the strategy set changed since the run started: start a new run instead of resuming")
+    bound = store.run_bound(run_id)
+    if bound is not None and reader.last_snapshot_id() > bound:
+        raise ValueError("rows were written after the run ended (another writer): start a new run instead of resuming")
     _prime(operator, reader, run.started_at, run.first_snapshot_id)
-    _drive(operator, reader.events(after_id=run.first_snapshot_id - 1))
+    _drive(operator, _own_events(reader, store, run))
     with store.transaction():
         store.mark_running(run_id)
     return operator
@@ -91,7 +102,8 @@ def resume_run(settings: MemecoinSettings, database: Database, *, run_id: str,
 def replay_run(settings: MemecoinSettings, source: Database, target: Database, *, run_id: str,
                make_strategies: StrategyFactory | None = None) -> Operator:
     """Re-run a recorded run from the source rows into a fresh target database (audit and the equivalence test)."""
-    run = OperatorStore(source).run(run_id)
+    recorded = OperatorStore(source)
+    run = recorded.run(run_id)
     if run is None:
         raise ValueError(f"unknown operator run: {run_id!r}")
     store, reader = OperatorStore(target), FeedEventReader(source, settings)
@@ -100,9 +112,10 @@ def replay_run(settings: MemecoinSettings, source: Database, target: Database, *
         store.begin_run(run_id, run.started_at, run.first_snapshot_id, settings_fingerprint(settings),
                         tuple(operator.engines))
     _prime(operator, reader, run.started_at, run.first_snapshot_id)
-    _drive(operator, reader.events(after_id=run.first_snapshot_id - 1))
+    _drive(operator, _own_events(reader, recorded, run))
     with store.transaction():
-        store.close_run(run_id, operator.last_event_at or run.started_at, "replayed", "replay_complete")
+        store.close_run(run_id, operator.last_event_at or run.started_at, "replayed", "replay_complete",
+                        last_snapshot_id=recorded.run_bound(run_id))
     return operator
 
 
