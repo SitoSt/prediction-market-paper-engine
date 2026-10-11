@@ -149,7 +149,8 @@ class MemecoinSettings(StrictModel):
     position_poll_seconds: float = Field(default=30, ge=10)
     dex_requests_per_minute: float = Field(default=60, gt=0, le=300)
     rate_limit_cooldown_seconds: float = Field(default=60, ge=1)
-    secondary_monthly_call_cap: int = Field(default=8000, ge=0)    # CoinGecko Demo allows 10,000 calls per month
+    secondary_monthly_call_cap: int = Field(default=8000, ge=0, le=10000)    # CoinGecko Demo allows 10,000 calls per month
+    secondary_daily_call_cap: int = Field(default=266, ge=0)       # about 8,000 / 30: a bad day cannot eat the month
     miss_threshold: int = Field(default=3, ge=1)
     verification_window_seconds: int = Field(default=1800, gt=0)
     verification_backoff_seconds: float = Field(default=60, gt=0)

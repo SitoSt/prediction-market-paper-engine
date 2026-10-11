@@ -12,7 +12,7 @@ def test_feed_defaults_are_the_a_priori_values():
     assert "stable" in settings.universe_excluded_tags and "lst" in settings.universe_excluded_tags
     assert "So11111111111111111111111111111111111111112" in settings.universe_excluded_mints
     assert settings.dex_requests_per_minute == 60 and settings.rate_limit_cooldown_seconds == 60
-    assert settings.secondary_monthly_call_cap == 8000
+    assert settings.secondary_monthly_call_cap == 8000 and settings.secondary_daily_call_cap == 266
     assert settings.jupiter_api_key is None and settings.coingecko_demo_api_key is None
 
 
@@ -36,6 +36,7 @@ def test_toml_value_wins_over_the_environment(monkeypatch, tmp_path):
 @pytest.mark.parametrize("field, value", [
     ("dex_requests_per_minute", 0), ("dex_requests_per_minute", 301), ("miss_threshold", 0),
     ("sweep_interval_seconds", 10), ("position_poll_seconds", 5), ("secondary_monthly_call_cap", -1),
+    ("secondary_monthly_call_cap", 10001), ("secondary_daily_call_cap", -1),
 ])
 def test_out_of_range_feed_values_are_rejected(field, value):
     with pytest.raises(ValueError):

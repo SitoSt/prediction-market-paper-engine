@@ -54,6 +54,7 @@ class FakeGecko:
         self.pools = pools                      # mint -> pool address; None means "p" + mint tail
         self.top_error = top_error
         self.pool_calls = []
+        self.batches = []
 
     async def top_pools(self, mints):
         self.pool_calls.append(list(mints))
@@ -66,9 +67,10 @@ class FakeGecko:
                 found[mint] = PoolChoice(mint, pool, Decimal(100000), True)
         return found
 
-    async def check_pool(self, pool):
-        self.calls.append(pool)
-        return self.results.pop(0)
+    async def check_pools(self, addresses):
+        self.batches.append(list(addresses))
+        self.calls.extend(addresses)
+        return {address: self.results.pop(0) for address in addresses}
 
 
 def ref_item(price="100"):
@@ -102,9 +104,9 @@ def make_feed(tmp_path, *, dex_script, open_pools=lambda: set(), gecko=None, uni
     return feed, database, snaps, clock
 
 
-def rows(database):
+def rows(database, source="dexscreener"):
     return [(r["pool_address"], r["source"], json.loads(r["raw_json"]))
-            for r in database.connection.execute("SELECT * FROM meme_snapshots ORDER BY snapshot_id")]
+            for r in database.connection.execute("SELECT * FROM meme_snapshots WHERE source = ? ORDER BY snapshot_id", (source,))]
 
 
 @pytest.mark.asyncio
@@ -330,22 +332,22 @@ async def test_restored_watches_outside_the_tracked_set_are_never_checked(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_one_failing_verification_does_not_stop_the_others(tmp_path):
+async def test_a_failing_second_source_call_is_counted_and_retried_on_the_next_step(tmp_path):
     class Flaky(FakeGecko):
-        async def check_pool(self, pool):
-            self.calls.append(pool)
-            if pool == "held":
+        async def check_pools(self, addresses):
+            if not self.calls:
+                self.calls.append("boom")
                 raise ValueError("boom")
-            return DEAD
+            return await super().check_pools(addresses)
 
-    gecko = Flaky()
-    feed, _, _, clock = make_feed(tmp_path, dex_script=[[ref_item()]] * 3, universe=False,
+    gecko = Flaky([DEAD, DEAD])
+    feed, _, _, clock = make_feed(tmp_path, dex_script=[[ref_item()]] * 5, universe=False,
                                   open_pools=lambda: {HELD, ("solana", "held2")}, gecko=gecko)
-    for _ in range(3):
+    for _ in range(4):
         await feed.step()
         clock.advance(31)
-    assert feed.stats["verify_errors"] >= 1 and "held2" in gecko.calls
-    assert feed.scheduler.watch(("solana", "held2")).secondary_checks == 1
+    assert feed.stats["verify_errors"] == 1
+    assert feed.scheduler.watch(("solana", "held2")).secondary_checks == 1       # the retry went through
 
 
 @pytest.mark.asyncio
@@ -714,3 +716,134 @@ async def test_a_restart_days_later_fills_every_down_day_and_a_second_start_adds
     again, _, _, _ = make_feed(tmp_path / "b", universe=False, db=db, clock=clock, jupiter=FakeJupiter([]), dex_script=[])
     again.start()
     assert len(coverage_rows(db)) == 4 and coverage_rows(db)["2026-10-10"] == (288, 1, 1)
+
+
+# ---- CoinGecko budget protection (final review, group 1) ----
+
+class FnDex:
+    """DexScreener fake driven by a function of the requested addresses."""
+
+    def __init__(self, fn):
+        self.fn, self.requests = fn, []
+
+    async def pairs(self, addresses):
+        self.requests.append(list(addresses))
+        return self.fn(addresses)
+
+
+class CountingHttp:
+    """CoinGecko http fake: every pool of every request is alive; records (time, step) of each call."""
+
+    def __init__(self, clock):
+        self.clock, self.calls = clock, []
+
+    async def get_any(self, url, *, headers=None):
+        pools = url.rsplit("/", 1)[1].split(",")
+        self.calls.append((self.clock(), pools))
+        return {"data": [{"id": f"solana_{p}", "attributes": {
+            "address": p, "reserve_in_usd": "5000", "base_token_price_usd": "1"}} for p in pools]}
+
+
+def real_gecko(db, clock, settings):
+    from prediction_engine.memecoin.gecko import (
+        CoinGeckoClient,
+        DailyCallCounter,
+        MonthlyCallCounter,
+    )
+
+    repo = FeedRepository(db)
+    http = CountingHttp(clock)
+    return CoinGeckoClient(http, None, MonthlyCallCounter(repo, settings.secondary_monthly_call_cap),
+                           dead_liquidity_usd=settings.dead_liquidity_usd, clock=clock,
+                           daily_counter=DailyCallCounter(repo, settings.secondary_daily_call_cap)), http
+
+
+async def simulate(feed, clock, hours, http=None):
+    end = clock.now + timedelta(hours=hours)
+    worst = 0
+    while clock.now < end:
+        before = len(http.calls) if http else 0
+        wait = await feed.step()
+        if http:
+            worst = max(worst, len(http.calls) - before)
+        clock.advance(max(wait, 1.0))
+    return worst
+
+
+@pytest.mark.asyncio
+async def test_all_due_pools_are_verified_in_one_batched_call_per_step(tmp_path):
+    gecko = FakeGecko([DEAD] * 3)
+    held = {("solana", "h1"), ("solana", "h2"), ("solana", "h3")}
+    feed, _, _, clock = make_feed(tmp_path, dex_script=[[ref_item()]] * 3, universe=False,
+                                  open_pools=lambda: held, gecko=gecko)
+    for _ in range(3):
+        await feed.step()
+        clock.advance(31)
+    assert gecko.batches == [["h1", "h2", "h3"]]
+
+
+@pytest.mark.asyncio
+async def test_a_step_sends_at_most_thirty_pools_oldest_check_first_and_the_rest_wait(tmp_path):
+    from prediction_engine.memecoin.verification import PoolWatch
+
+    db = Database.open(tmp_path / "m.db")
+    repo = FeedRepository(db)
+    pools = [f"q{i:02d}" for i in range(35)]
+    for index, pool in enumerate(pools):
+        repo.save_watch(PoolWatch("solana", pool, state=VerifyState.VERIFYING, consecutive_misses=3, verify_started=NOW,
+                                  last_secondary=None if index >= 5 else NOW - timedelta(days=1), secondary_checks=1))
+    gecko = FakeGecko([SecondaryResult(SecondaryStatus.ALIVE)] * 70)
+    feed, _, _, _ = make_feed(tmp_path, dex_script=[[ref_item()]], universe=False,
+                                  open_pools=lambda: {("solana", p) for p in pools}, gecko=gecko, db=db)
+    await feed.step()
+    assert len(gecko.batches) == 1 and len(gecko.batches[0]) == 30
+    assert set(gecko.batches[0]) >= set(pools[5:])                  # never-checked pools go first, then the oldest checks
+
+
+@pytest.mark.asyncio
+async def test_every_verdict_round_is_recorded_as_a_verification_row(tmp_path):
+    gecko = FakeGecko([SecondaryResult(SecondaryStatus.ALIVE, 5000.0, Decimal("1.5"))])
+    feed, db, _, clock = make_feed(tmp_path, dex_script=[[ref_item()]] * 3, universe=False,
+                                   open_pools=lambda: {HELD}, gecko=gecko)
+    for _ in range(3):
+        await feed.step()
+        clock.advance(31)
+    (pool, source, raw), = rows(db, "verification")
+    assert (pool, source) == ("batch", "verification")
+    assert raw == {"results": {"held": {"status": "alive", "liquidity_usd": 5000.0, "price_usd": "1.5",
+                                        "state": "verifying"}}}
+
+
+@pytest.mark.asyncio
+async def test_three_pools_alive_in_gecko_but_never_seen_cost_one_call_per_round_not_per_pool(tmp_path):
+    clock, db = Clock(), Database.open(tmp_path / "m.db")
+    settings = MemecoinSettings()
+    gecko, http = real_gecko(db, clock, settings)
+    absent = {"p0", "p1", "p2"}
+
+    def answer(addresses):
+        return [dex_item(a, base=WSOL if a == REF else "m" + a[1:]) for a in addresses if a not in absent]
+
+    feed = Feed(settings, dex=FnDex(answer), gecko=gecko, jupiter=None, database=db, clock=clock)
+    feed.use_universe({f"m{i}": f"p{i}" for i in range(66)})
+    worst = await simulate(feed, clock, 24, http)
+    rounds = 6 + 86400 // 960                                       # 60, 120, 240, 480, then 960 s forever
+    assert 0 < len(http.calls) <= rounds and len(http.calls) <= settings.secondary_daily_call_cap
+    assert worst == 1 and all(len(pools) == 3 for _, pools in http.calls)
+
+
+@pytest.mark.asyncio
+async def test_a_partial_outage_of_66_pools_stays_inside_the_daily_cap_with_one_call_per_step(tmp_path):
+    from collections import Counter as C
+
+    clock, db = Clock(), Database.open(tmp_path / "m.db")
+    settings = MemecoinSettings()
+    gecko, http = real_gecko(db, clock, settings)
+    feed = Feed(settings, dex=FnDex(lambda a: [dex_item(REF, base=WSOL)]), gecko=gecko, jupiter=None, database=db,
+                clock=clock)
+    feed.use_universe({f"m{i}": f"p{i}" for i in range(66)})
+    worst = await simulate(feed, clock, 24, http)
+    per_day = C(when.date() for when, _ in http.calls)
+    assert http.calls and worst == 1
+    assert max(per_day.values()) <= settings.secondary_daily_call_cap
+    assert all(len(pools) <= 30 for _, pools in http.calls)

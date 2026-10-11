@@ -13,6 +13,7 @@ from prediction_engine.memecoin.gecko import (
     KEYLESS_BASE,
     CapReached,
     CoinGeckoClient,
+    DailyCallCounter,
     MonthlyCallCounter,
     _decimal,
 )
@@ -59,11 +60,13 @@ class FakeDex:
         return [item for item in self.items if item["pairAddress"] in addresses]
 
 
-def make_gecko(db, payload, *, cap=100, key="demo-key"):
+def make_gecko(db, payload, *, cap=100, key="demo-key", daily_cap=None):
     repo = FeedRepository(db)
     http = FakeAny(payload)
     counter = MonthlyCallCounter(repo, cap)
-    return CoinGeckoClient(http, SecretStr(key) if key else None, counter, dead_liquidity_usd=100, clock=lambda: NOW), http, counter, repo
+    daily = DailyCallCounter(repo, daily_cap) if daily_cap is not None else None
+    return CoinGeckoClient(http, SecretStr(key) if key else None, counter, dead_liquidity_usd=100, clock=lambda: NOW,
+                           daily_counter=daily), http, counter, repo
 
 
 @pytest.mark.asyncio
@@ -307,4 +310,84 @@ async def test_pin_tokens_survives_malformed_dexscreener_items(tmp_path):
 
     report = await pin_tokens(gecko, JunkDex(), repo, ["A", "B"], photo_id=1, now=NOW, min_liquidity_usd=1, received=NOW)
     assert report.pinned == [] and report.unpinnable == {"A": "dex_unusable", "B": "dex_unusable"}
+    db.close()
+
+
+def multi_payload(*entries):
+    """entries: (pool, reserve, price) -> a pools/multi response."""
+    return {"data": [{"id": f"solana_{p}", "type": "pool", "attributes": {
+        "address": p, "reserve_in_usd": r, "base_token_price_usd": price}} for p, r, price in entries]}
+
+
+@pytest.mark.asyncio
+async def test_check_pools_uses_one_request_and_classifies_every_pool(tmp_path):
+    db = Database.open(tmp_path / "m.db")
+    payload = multi_payload(("P1", "250000", "1.5"), ("P2", "5", "0.1"), ("P3", None, "2"))
+    gecko, http, counter, _ = make_gecko(db, payload)
+    results = await gecko.check_pools(["P1", "P2", "P3", "P4"])
+    assert len(http.calls) == 1 and http.calls[0][0].endswith("/networks/solana/pools/multi/P1,P2,P3,P4")
+    assert results["P1"].status is SecondaryStatus.ALIVE and results["P1"].price_usd == Decimal("1.5")
+    assert results["P1"].liquidity_usd == 250000.0
+    assert results["P2"].status is SecondaryStatus.DEAD                    # reserve below the dead floor
+    assert results["P3"].status is SecondaryStatus.UNAVAILABLE             # reserve unknown
+    assert results["P4"].status is SecondaryStatus.DEAD                    # omitted from a valid response
+    assert set(results) == {"P1", "P2", "P3", "P4"} and counter.used(NOW) == 1
+    db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [["not", "an", "object"], OSError("down")])
+async def test_check_pools_marks_every_pool_unavailable_on_a_bad_answer(tmp_path, payload):
+    db = Database.open(tmp_path / "m.db")
+    gecko, _, _, _ = make_gecko(db, payload)
+    results = await gecko.check_pools(["P1", "P2"])
+    assert {a: r.status for a, r in results.items()} == {"P1": SecondaryStatus.UNAVAILABLE, "P2": SecondaryStatus.UNAVAILABLE}
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_check_pools_takes_between_one_and_thirty_addresses(tmp_path):
+    db = Database.open(tmp_path / "m.db")
+    gecko, http, _, _ = make_gecko(db, {"data": []})
+    for bad in ([], [f"P{i}" for i in range(31)]):
+        with pytest.raises(ValueError):
+            await gecko.check_pools(bad)
+    assert len(await gecko.check_pools([f"P{i}" for i in range(30)])) == 30 and len(http.calls) == 1
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_check_pools_reports_unavailable_when_the_cap_is_reached(tmp_path):
+    db = Database.open(tmp_path / "m.db")
+    gecko, http, _, _ = make_gecko(db, {"data": []}, cap=0)
+    results = await gecko.check_pools(["P1", "P2"])
+    assert all(r.status is SecondaryStatus.UNAVAILABLE for r in results.values()) and http.calls == []
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_the_daily_cap_stops_calls_and_the_day_rolls_over(tmp_path):
+    db = Database.open(tmp_path / "m.db")
+    gecko, http, counter, repo = make_gecko(db, tokens_payload(("A", "PA", "A", "9")), daily_cap=2)
+    await gecko.top_pools(["A"])
+    await gecko.top_pools(["A"])
+    with pytest.raises(CapReached):
+        await gecko.top_pools(["A"])
+    assert len(http.calls) == 2
+    assert counter.used(NOW) == 2                                          # the monthly counter is recorded too
+    assert repo.counter_get("2026-10-11", "coingecko_day") == 2
+    daily = DailyCallCounter(repo, 2)
+    assert daily.used(NOW) == 2 and not daily.allow(NOW)
+    assert daily.allow(datetime(2026, 10, 12, tzinfo=UTC))                 # a new UTC day starts from zero
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_both_counters_must_allow_and_both_are_recorded_before_the_request(tmp_path):
+    db = Database.open(tmp_path / "m.db")
+    gecko, _, _, repo = make_gecko(db, OSError("down"), cap=100, daily_cap=100)
+    await gecko.check_pools(["P1"])                                        # the request failed, the calls still count
+    assert repo.counter_get("2026-10", "coingecko") == 1 and repo.counter_get("2026-10-11", "coingecko_day") == 1
+    full, http2, _, _ = make_gecko(db, {"data": []}, cap=1, daily_cap=100)
+    assert (await full.check_pools(["P1"]))["P1"].status is SecondaryStatus.UNAVAILABLE and http2.calls == []
     db.close()

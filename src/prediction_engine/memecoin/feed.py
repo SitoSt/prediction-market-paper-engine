@@ -17,6 +17,7 @@ from .http import RateLimitedError
 from .models import PoolSnapshot
 from .normalize import DEX_SOURCE, parse_dexscreener_pair
 from .pins import MAX_PER_CALL, pin_tokens
+from .secondary import SecondaryResult, SecondaryStatus
 from .storage import SnapshotRepository
 from .universe import evaluate_token, rule_description
 from .verification import Verifier, VerifyState
@@ -26,6 +27,8 @@ NETWORK = "solana"
 IDLE_SECONDS = 2.0
 ERROR_WAIT_SECONDS = 5.0
 UNIVERSE_RETRY_SECONDS = 300.0
+REQUEST_SOURCE = "dexscreener_request"
+VERIFICATION_SOURCE = "verification"
 
 
 def _utcnow() -> datetime:
@@ -315,25 +318,36 @@ class Feed:
         return 0.0
 
     async def _verify_due(self, now: datetime) -> None:
+        """At most ONE second-source call per step, for up to 30 due pools (oldest check first)."""
         reference = self._settings.reference_sol_pool
         tracked = {key for key in self._open_positions() | set(self._mint_of) if key[1] != reference}
-        for watch in self.scheduler.watches(sorted(tracked)):
-            if not self.verifier.secondary_due(watch, now):
-                continue
+        due = [watch for watch in self.scheduler.watches(sorted(tracked)) if self.verifier.secondary_due(watch, now)]
+        if not due:
+            return
+        due.sort(key=lambda watch: (watch.last_secondary is not None,
+                                    watch.last_secondary or datetime.min.replace(tzinfo=now.tzinfo), watch.pool_address))
+        chosen = due[:MAX_PER_CALL]
+        try:
+            results = await self._gecko.check_pools([watch.pool_address for watch in chosen])
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001 - a failing check must not block the feed
+            self.stats["verify_errors"] += 1
+            self._logger.warning("event=feed_verify_error error_type=%s", type(error).__name__)
+            return
+        recorded: dict[str, dict] = {}
+        for watch in chosen:
             key = (watch.network, watch.pool_address)
-            try:
-                result = await self._gecko.check_pool(watch.pool_address)
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:  # noqa: BLE001 - one failing check must not block the others
-                self.stats["verify_errors"] += 1
-                self._logger.warning("event=feed_verify_error error_type=%s", type(error).__name__)
-                continue
+            result = results.get(watch.pool_address) or SecondaryResult(SecondaryStatus.UNAVAILABLE)
             before = watch.state
             after = self.verifier.secondary(watch, result, now)
             self._store.save_watch(watch)
+            recorded[watch.pool_address] = {
+                "status": result.status.value, "liquidity_usd": result.liquidity_usd,
+                "price_usd": None if result.price_usd is None else str(result.price_usd), "state": after.value}
             if after is not before:
                 self._notify(key, after)
+        self._snapshots.append(NETWORK, "batch", VERIFICATION_SOURCE, now, {"results": recorded})
 
     def _emit(self, snapshot: PoolSnapshot) -> None:
         if self._on_snapshot is None:

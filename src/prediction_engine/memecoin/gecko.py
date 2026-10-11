@@ -32,24 +32,43 @@ class PoolChoice:
     base_is_token: bool
 
 
-class MonthlyCallCounter:
-    """Calls per UTC month, persisted. CoinGecko Demo allows 10,000 per month and has no usage endpoint."""
+class _CallCounter:
+    """Calls per period, persisted in `api_call_counter` (period key in the `month` column)."""
 
-    def __init__(self, repo: FeedRepository, cap: int, provider: str = "coingecko"):
+    _FORMAT = "%Y-%m"
+
+    def __init__(self, repo: FeedRepository, cap: int, provider: str):
         self._repo, self._cap, self._provider = repo, cap, provider
 
-    @staticmethod
-    def _month(now: datetime) -> str:
-        return now.astimezone(UTC).strftime("%Y-%m")
+    def _period(self, now: datetime) -> str:
+        return now.astimezone(UTC).strftime(self._FORMAT)
 
     def used(self, now: datetime) -> int:
-        return self._repo.counter_get(self._month(now), self._provider)
+        return self._repo.counter_get(self._period(now), self._provider)
 
     def allow(self, now: datetime) -> bool:
         return self.used(now) < self._cap
 
     def record(self, now: datetime) -> None:
-        self._repo.counter_add(self._month(now), self._provider)
+        self._repo.counter_add(self._period(now), self._provider)
+
+
+class MonthlyCallCounter(_CallCounter):
+    """Calls per UTC month. CoinGecko Demo allows 10,000 per month and has no usage endpoint."""
+
+    _FORMAT = "%Y-%m"
+
+    def __init__(self, repo: FeedRepository, cap: int, provider: str = "coingecko"):
+        super().__init__(repo, cap, provider)
+
+
+class DailyCallCounter(_CallCounter):
+    """Calls per UTC day: a sub-cap so one bad day cannot spend the month."""
+
+    _FORMAT = "%Y-%m-%d"
+
+    def __init__(self, repo: FeedRepository, cap: int, provider: str = "coingecko_day"):
+        super().__init__(repo, cap, provider)
 
 
 def _strip(identifier: object) -> str | None:
@@ -80,8 +99,9 @@ def _decimal(value: object) -> Decimal | None:
 
 class CoinGeckoClient:
     def __init__(self, http: AnyJsonHttp, api_key: SecretStr | None, counter: MonthlyCallCounter, *,
-                 dead_liquidity_usd: float, clock: Callable[[], datetime] | None = None):
-        self._http, self._key, self._counter = http, api_key, counter
+                 dead_liquidity_usd: float, clock: Callable[[], datetime] | None = None,
+                 daily_counter: DailyCallCounter | None = None):
+        self._http, self._key, self._counter, self._daily = http, api_key, counter, daily_counter
         self._dead = Decimal(str(dead_liquidity_usd))
         self._clock = clock or (lambda: datetime.now(UTC))
 
@@ -94,7 +114,11 @@ class CoinGeckoClient:
         now = self._clock()
         if not self._counter.allow(now):
             raise CapReached(self._counter.used(now))
+        if self._daily is not None and not self._daily.allow(now):
+            raise CapReached(self._daily.used(now))
         self._counter.record(now)                         # count BEFORE sending: a failed request may still be billed
+        if self._daily is not None:
+            self._daily.record(now)
         base, headers = self._request()
         return await self._http.get_any(f"{base}{path}", headers=headers)
 
@@ -126,24 +150,42 @@ class CoinGeckoClient:
             found[mint] = PoolChoice(mint, address, _decimal(attributes.get("reserve_in_usd")), base == mint)
         return found
 
-    async def check_pool(self, pool_address: str) -> SecondaryResult:
-        """Never raises: cap reached or any failure is UNAVAILABLE; an omitted or shallow pool is DEAD."""
+    async def check_pools(self, addresses: list[str]) -> dict[str, SecondaryResult]:
+        """One `pools/multi` request for 1..30 pools. Never raises except ValueError for a bad batch size.
+
+        Cap reached, any failure or a payload that is not an object: every pool is UNAVAILABLE. A pool missing from
+        a valid response, or with a reserve under the dead floor, is DEAD; an unknown reserve is UNAVAILABLE.
+        """
+        unique = list(dict.fromkeys(addresses))
+        if not 1 <= len(unique) <= MAX_MINTS:
+            raise ValueError("check_pools takes between 1 and 30 pool addresses per call")
+        unavailable = {address: SecondaryResult(SecondaryStatus.UNAVAILABLE) for address in unique}
         try:
-            payload = await self._get(f"/networks/{NETWORK}/pools/multi/{pool_address}")
+            payload = await self._get(f"/networks/{NETWORK}/pools/multi/{','.join(unique)}")
             if not isinstance(payload, dict):
-                return SecondaryResult(SecondaryStatus.UNAVAILABLE)
-            items = [item for item in _list(payload.get("data")) if isinstance(item, dict)]
-            item = next((i for i in items if _dict(i.get("attributes")).get("address") == pool_address), None)
-            if item is None:
-                return SecondaryResult(SecondaryStatus.DEAD)
-            attributes = _dict(item.get("attributes"))
-            liquidity = _decimal(attributes.get("reserve_in_usd"))
-            if liquidity is None:
-                return SecondaryResult(SecondaryStatus.UNAVAILABLE)
-            price = _decimal(attributes.get("base_token_price_usd"))
-            status = SecondaryStatus.DEAD if liquidity < self._dead else SecondaryStatus.ALIVE
-            return SecondaryResult(status, float(liquidity), price)
+                return unavailable
+            by_address: dict[str, dict] = {}
+            for item in _list(payload.get("data")):
+                address = _dict(_dict(item).get("attributes")).get("address")
+                if isinstance(address, str) and address not in by_address:
+                    by_address[address] = _dict(item)
+            return {address: self._classify(by_address.get(address)) for address in unique}
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - cap reached or a provider failure means "cannot tell", never "dead"
+            return unavailable
+
+    def _classify(self, item: dict | None) -> SecondaryResult:
+        if item is None:
+            return SecondaryResult(SecondaryStatus.DEAD)
+        attributes = _dict(item.get("attributes"))
+        liquidity = _decimal(attributes.get("reserve_in_usd"))
+        if liquidity is None:
             return SecondaryResult(SecondaryStatus.UNAVAILABLE)
+        price = _decimal(attributes.get("base_token_price_usd"))
+        status = SecondaryStatus.DEAD if liquidity < self._dead else SecondaryStatus.ALIVE
+        return SecondaryResult(status, float(liquidity), price)
+
+    async def check_pool(self, pool_address: str) -> SecondaryResult:
+        """Thin wrapper over `check_pools`. Never raises."""
+        return (await self.check_pools([pool_address]))[pool_address]

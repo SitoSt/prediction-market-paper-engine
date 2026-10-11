@@ -22,7 +22,7 @@ from .collector import Collector
 from .dexscreener import DexScreenerClient
 from .feed import Feed
 from .feed_storage import FeedRepository
-from .gecko import CoinGeckoClient, MonthlyCallCounter
+from .gecko import CoinGeckoClient, DailyCallCounter, MonthlyCallCounter
 from .http import HttpxJsonClient
 from .jupiter import JupiterClient
 from .replay import run_in_memory, run_replay, settings_fingerprint
@@ -167,12 +167,14 @@ def _build_feed(settings, database: Database) -> tuple[Feed, list, MonthlyCallCo
     budget = RateBudget(settings.dex_requests_per_minute, settings.rate_limit_cooldown_seconds)
     clients = [_make_dex_http(), _make_jupiter_http(), _make_gecko_http()]
     dex_http, jupiter_http, gecko_http = clients
-    counter = MonthlyCallCounter(FeedRepository(database), settings.secondary_monthly_call_cap)
+    repo = FeedRepository(database)
+    counter = MonthlyCallCounter(repo, settings.secondary_monthly_call_cap)
+    daily = DailyCallCounter(repo, settings.secondary_daily_call_cap)
     clock = _utcnow
     feed = Feed(
         settings, dex=DexScreenerClient(RateGate(dex_http, budget, clock)),
         gecko=CoinGeckoClient(gecko_http, settings.coingecko_demo_api_key, counter,
-                              dead_liquidity_usd=settings.dead_liquidity_usd),
+                              dead_liquidity_usd=settings.dead_liquidity_usd, daily_counter=daily),
         jupiter=JupiterClient(jupiter_http, settings.jupiter_api_key), database=database,
         open_positions=lambda: set(), on_snapshot=None, budget=budget,
     )
