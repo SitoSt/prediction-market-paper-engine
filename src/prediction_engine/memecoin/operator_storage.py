@@ -196,18 +196,26 @@ class OperatorStore:
              _ts(record.decided_at), payload, outcome, position_id))
         if cursor.rowcount == 0:
             row = connection.execute(
-                "SELECT record_json FROM operator_signals WHERE run_id = ? AND signal_id = ?",
-                (run_id, record.signal_id)).fetchone()
-            if row["record_json"] != payload:
+                """SELECT record_json, outcome, position_id, buy_trade_id FROM operator_signals
+                   WHERE run_id = ? AND signal_id = ?""", (run_id, record.signal_id)).fetchone()
+            # a queued signal may already carry its resolution (`resolve_signal` replaced `queued` with the result)
+            same_outcome = row["outcome"] == outcome or (outcome == "queued" and row["buy_trade_id"] is not None)
+            if row["record_json"] != payload or row["position_id"] != position_id or not same_outcome:
                 raise ReplayDivergence(f"signal {record.signal_id} differs from the recorded one")
 
     def resolve_signal(self, run_id: str, strategy: str, position_id: str, outcome: str, trade_id: str,
                        executed_at: datetime) -> None:
-        """The queued buy behind a signal was filled or rejected at execution."""
-        self.database.connection.execute(
-            """UPDATE operator_signals SET outcome = ?, buy_trade_id = ?, executed_at = ?
-               WHERE run_id = ? AND strategy = ? AND position_id = ?""",
-            (outcome, trade_id, _ts(executed_at), run_id, strategy, position_id))
+        """The queued buy behind a signal was filled or rejected at execution. A signal already resolved must be
+        resolved identically (a replay writes it again); a different result raises `ReplayDivergence`."""
+        connection = self.database.connection
+        where, keys = "WHERE run_id = ? AND strategy = ? AND position_id = ?", (run_id, strategy, position_id)
+        resolution = (outcome, trade_id, _ts(executed_at))
+        for row in connection.execute(
+                f"SELECT signal_id, outcome, buy_trade_id, executed_at FROM operator_signals {where}", keys):
+            if row["buy_trade_id"] is not None and tuple(row)[1:] != resolution:
+                raise ReplayDivergence(f"signal {row['signal_id']} was resolved differently")
+        connection.execute(f"UPDATE operator_signals SET outcome = ?, buy_trade_id = ?, executed_at = ? {where}",
+                           (*resolution, *keys))
 
     def signals(self, run_id: str) -> list[dict]:
         rows = self.database.connection.execute(

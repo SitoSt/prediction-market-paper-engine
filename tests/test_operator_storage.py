@@ -127,3 +127,28 @@ def test_a_v9_database_created_before_the_last_row_column_gains_it(tmp_path):
     columns = {row["name"] for row in reopened.connection.execute("PRAGMA table_info(operator_runs)")}
     assert "last_snapshot_id" in columns and reopened.schema_version == 9
     reopened.close()
+
+
+def test_a_rewritten_signal_must_keep_its_decision_and_position(store):
+    store.record_signal("op-1", signal(), "position_open", None)
+    with pytest.raises(ReplayDivergence):
+        store.record_signal("op-1", signal(), "queued", "p1")
+    store.record_signal("op-1", signal(signal_id="s2"), "queued", "p2")
+    with pytest.raises(ReplayDivergence):
+        store.record_signal("op-1", signal(signal_id="s2"), "queued", "p3")
+    store.resolve_signal("op-1", "breakout_24h", "p2", "filled", "t2", NOW)
+    store.record_signal("op-1", signal(signal_id="s2"), "queued", "p2")       # a replay before its resolution
+    with pytest.raises(ReplayDivergence):
+        store.record_signal("op-1", signal(signal_id="s2"), "buy_pending", "p2")
+
+
+def test_a_resolved_signal_is_never_resolved_differently(store):
+    store.record_signal("op-1", signal(), "queued", "p1")
+    store.resolve_signal("op-1", "breakout_24h", "p1", "filled", "t1", NOW)
+    store.resolve_signal("op-1", "breakout_24h", "p1", "filled", "t1", NOW)                   # the same: fine
+    for outcome, trade_id, when in (("no_snapshot_after_latency", "t1", NOW), ("filled", "t9", NOW),
+                                    ("filled", "t1", NOW + timedelta(seconds=1))):
+        with pytest.raises(ReplayDivergence):
+            store.resolve_signal("op-1", "breakout_24h", "p1", outcome, trade_id, when)
+    [row] = store.signals("op-1")
+    assert (row["outcome"], row["buy_trade_id"], row["executed_at"]) == ("filled", "t1", NOW.isoformat())
