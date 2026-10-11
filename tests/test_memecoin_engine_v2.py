@@ -1,0 +1,147 @@
+from decimal import Decimal
+
+import pytest
+from memecoin_helpers import make_snapshot
+
+from prediction_engine.config import MemecoinSettings
+from prediction_engine.memecoin.engine_v2 import MemeEngineV2
+from prediction_engine.memecoin.strategy import Enter, Exit
+
+RATE = Decimal(100)
+
+
+class Always:
+    """Asks to enter whenever it holds nothing in the pool; the engine decides everything else."""
+
+    name = "always"
+    version = "1"
+
+    def on_snapshot(self, snapshot, positions):
+        return [] if positions else [Enter(Decimal(0), "always")]
+
+
+def settings(**overrides):
+    fields = {
+        "dex_fee_rate": 0, "latency_seconds": 5, "operator_rug_rate": 0, "max_slippage": 0.5,
+        "network_fee_sol": 0, "account_deposit_sol": 0,
+    }
+    fields.update(overrides)
+    return MemecoinSettings(**fields)
+
+
+def make_engine(strategy=None, sol_usd=None, **overrides):
+    return MemeEngineV2(
+        settings(**overrides), strategy or Always(), run_id="r", sol_usd=sol_usd or (lambda _s: RATE),
+    )
+
+
+def snap(pool="pool-1", at=0, price="1.00", liquidity="100000"):
+    return make_snapshot(pool=pool, at=at, price=price, liquidity=liquidity)
+
+
+def run(engine, snapshots):
+    for snapshot in snapshots:
+        engine.process(snapshot)
+    engine.finish()
+    return engine.trades
+
+
+def only(trades, side, status=None):
+    found = [t for t in trades if t.side == side and (status is None or t.status == status)]
+    assert len(found) == 1, found
+    return found[0]
+
+
+def reasons(trades, side="buy", status="rejected"):
+    return [t.reason for t in trades if t.side == side and t.status == status]
+
+
+def test_buy_fills_on_the_next_snapshot_and_charges_sol():
+    engine = make_engine()
+    trades = run(engine, [snap(at=0), snap(at=3, price="9"), snap(at=5)])
+    buy = only(trades, "buy", "filled")
+    assert buy.executed_at == snap(at=5).received_timestamp
+    assert buy.usd_amount == Decimal("2.5")
+    assert engine.cash_sol == Decimal("0.175")
+    assert engine.sol_usd_by_trade[buy.trade_id] == RATE
+
+
+def test_the_plan_is_fixed_at_the_fill_price():
+    engine = make_engine()
+    trades = run(engine, [snap(at=0), snap(at=5)])
+    buy = only(trades, "buy", "filled")
+    plan = engine.plans[buy.position_id]
+    assert plan.entry_price_usd == buy.price_usd
+    assert plan.stop_price_usd == pytest.approx(buy.price_usd * Decimal("0.9"))
+
+
+def test_network_fee_and_account_deposit_leave_cash_but_the_deposit_is_locked():
+    engine = make_engine(network_fee_sol=0.0002, account_deposit_sol=0.00149)
+    run(engine, [snap(at=0), snap(at=5)])
+    assert engine.cash_sol == Decimal("0.2") - Decimal("0.025") - Decimal("0.0002") - Decimal("0.00149")
+    assert engine.locked_sol == Decimal("0.00149")
+
+
+def test_size_over_one_percent_of_liquidity_is_rejected():
+    engine = make_engine()
+    trades = run(engine, [snap(at=0, liquidity="100"), snap(at=5, liquidity="100")])
+    assert set(reasons(trades)) == {"size_over_liquidity_cap"}   # `Always` retries on every snapshot
+    assert engine.cash_sol == Decimal("0.2")
+
+
+def test_cash_reserve_limits_open_entries_to_four_with_default_capital():
+    engine = make_engine()
+    pools = [f"pool-{i}" for i in range(5)]
+    trades = run(engine, [snap(p, 0) for p in pools] + [snap(p, 5) for p in pools])
+    assert len([t for t in trades if t.side == "buy" and t.status == "filled"]) == 4
+    assert set(reasons(trades)) == {"insufficient_cash"}
+
+
+def test_open_risk_budget_counts_price_risk_per_entry():
+    engine = make_engine(max_open_risk_fraction=0.1)
+    trades = run(engine, [snap("a", 0), snap("b", 0), snap("a", 5), snap("b", 5)])
+    assert len([t for t in trades if t.side == "buy" and t.status == "filled"]) == 1
+    assert set(reasons(trades)) == {"risk_budget"}
+
+
+def test_price_deviation_between_decision_and_fill_rejects_the_entry():
+    engine = make_engine()
+    trades = run(engine, [snap(at=0, price="1.00"), snap(at=5, price="1.10")])
+    assert reasons(trades) == ["price_deviation", "session_ended_before_execution"]   # `Always` re-decides at 1.10
+    assert engine.cash_sol == Decimal("0.2")
+
+
+def test_a_non_positive_sol_rate_never_crashes_or_buys():
+    engine = make_engine(sol_usd=lambda _s: Decimal(0))
+    trades = run(engine, [snap(at=0), snap(at=5)])
+    assert set(reasons(trades)) == {"no_sol_price"}
+    assert engine.cash_sol == Decimal("0.2")
+
+
+def test_engine_uses_the_operator_rug_rate_not_the_v1_one():
+    engine = MemeEngineV2(MemecoinSettings(), Always(), run_id="r", sol_usd=lambda _s: RATE)
+    assert engine._sim.rug_rate == Decimal("0.02")
+    assert MemecoinSettings().rug_rate == 0.10
+
+
+def test_the_strategy_cannot_choose_the_size_or_exit():
+    class Loud:
+        name = "loud"
+        version = "1"
+
+        def on_snapshot(self, snapshot, positions):
+            if positions:
+                return [Exit(positions[0].position_id, "strategy_exit")]
+            return [Enter(Decimal("999"), "loud")]
+
+    engine = make_engine(Loud())
+    trades = run(engine, [snap(at=0), snap(at=5), snap(at=10)])
+    assert only(trades, "buy", "filled").usd_amount == Decimal("2.5")
+    assert [t for t in trades if t.side == "sell"] == []
+
+
+def test_pending_buys_without_a_later_snapshot_expire_and_release_cash():
+    engine = make_engine()
+    trades = run(engine, [snap("a", 0), snap("b", 5000)])
+    assert reasons(trades) == ["no_snapshot_after_latency", "session_ended_before_execution"]
+    assert engine.cash_sol == Decimal("0.2")
