@@ -97,6 +97,7 @@ halt_drawdown = 0.2
 network_fee_sol = 0.0002           # sensitivity 0.00046; measured on one quiet day
 account_deposit_sol = 0.00149      # token-account deposit, locked and returned on full close
 operator_rug_rate = 0.02           # ASSUMPTION (E6): share of v2 entries drawn unsellable; sensitivity 0.005 and 0.05
+# v2_null_seed = <set in the v2 preregistration commit>   # random_eligible_v2 refuses to build without it
 # operator v2 feed (plan B; Solana only; a-priori starting values, never swept)
 # API keys never go in this file: put JUPITER_API_KEY and COINGECKO_DEMO_API_KEY in `.env` (see .env.example).
 # universe_refresh_seconds = 21600                            # Seconds between Jupiter universe photos (a collapsed photo retries after 1 h)
