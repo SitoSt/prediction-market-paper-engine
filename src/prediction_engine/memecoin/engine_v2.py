@@ -7,6 +7,10 @@ Differences from `engine.MemeEngine` (untouched, kept for the V1 replay and its 
   the snapshot being executed (`sol_usd`); a non-positive rate falls back to the last valid one.
 - There is no slot cap: entries are limited by the risk budget, the cash reserve, the liquidity cap and the halt.
 - Fills are on the first snapshot of the same pool at or after `decided_at + latency`, like V1.
+- Every `Enter` leaves an `EntryDecision` (plan C): `queued` or a stable code, including the three silent drops
+  (`position_open`, `buy_pending`, `reentry_cooldown`) that write no trade row.
+- A pending sell never expires: it waits for the next observation of its pool (the operator polls open positions
+  every ~30 s). Only `mark_dead` and `close_unverified` (spec §8, unseen positions) end a position without one.
 """
 
 from __future__ import annotations
@@ -65,6 +69,17 @@ class _Pending:
     level_usd: Decimal | None = None  # sell: protective level the fill must not beat
 
 
+@dataclass(frozen=True)
+class EntryDecision:
+    """What the engine did with one `Enter`: `queued` (a buy order waits for its fill) or a rejection code."""
+
+    decided_at: datetime
+    pool_address: str
+    reason: str
+    outcome: str
+    position_id: str | None
+
+
 class MemeEngineV2:
     def __init__(
         self, settings: MemecoinSettings, strategy: MemeStrategy, *, run_id: str, sol_usd: SolUsdSource,
@@ -90,6 +105,7 @@ class MemeEngineV2:
         self.plans: dict[str, TradePlan] = {}
         self.sol_usd_by_trade: dict[str, Decimal] = {}
         self.trades: list[MemeTrade] = []
+        self.decisions: list[EntryDecision] = []
         self._reserved = ZERO
         self._positions: dict[str, _Position] = {}
         self._pending: list[_Pending] = []
@@ -117,6 +133,76 @@ class MemeEngineV2:
         if self._latency == timedelta(0):
             self._execute_due(snapshot, key)
 
+    def drain_decisions(self) -> list[EntryDecision]:
+        drained, self.decisions = self.decisions, []
+        return drained
+
+    @property
+    def positions(self) -> tuple[_Position, ...]:
+        """Open positions (stuck ones included). Read only: callers must not mutate them."""
+        return tuple(self._positions.values())
+
+    @property
+    def last_rate(self) -> Decimal | None:
+        return self._last_rate
+
+    def watched_keys(self) -> set[PoolKey]:
+        """Pools the feed must poll first: live positions and pending buys (a buy fills on the next observation)."""
+        keys = {p.key for p in self._positions.values() if not p.stuck}
+        return keys | {o.key for o in self._pending if o.kind == "buy"}
+
+    def mark_dead(self, key: PoolKey, at: datetime, reason: str = "dead_confirmed") -> int:
+        """Total loss for every live position in `key` (spec §8.3). Like a rug: no proceeds, the position stays as
+        `stuck` (valued at zero, its deposit still locked), its pending sell is cancelled. Returns how many."""
+        hit = [p for p in self._positions.values() if p.key == key and not p.stuck]
+        for position in hit:
+            self._cancel_sells(position)
+            position.stuck = True
+            self._last_exit[self._token_key.get(key, key)] = at
+            self._record(self._trade(
+                "sell", "rejected", key, position.position_id, quantity=position.quantity, usd_amount=ZERO,
+                reason=reason, decided_at=at, executed_at=at,
+            ), self._last_rate)
+        if hit:
+            self._check_halt(at)
+        return len(hit)
+
+    def close_unverified(self, key: PoolKey, at: datetime, surcharge: Decimal) -> int:
+        """Spec §8.4: a last simulated sale against the last known snapshot, at its price minus `surcharge`, never
+        above what that liquidity allows. The trade reason `unverified_close` marks it as not verified."""
+        snapshot, rate = self._last.get(key), self._last_rate
+        hit = [p for p in self._positions.values() if p.key == key and not p.stuck]
+        if snapshot is None or rate is None:
+            return 0
+        for position in hit:
+            self._cancel_sells(position)
+            if is_unsellable(key[0], key[1], self._sim):
+                position.stuck = True
+                self._record(self._trade(
+                    "sell", "rejected", key, position.position_id, quantity=position.quantity, usd_amount=ZERO,
+                    reason="unsellable", decided_at=at, executed_at=at,
+                ), rate)
+                continue
+            quote = quote_sell(snapshot, position.quantity, self._sim)
+            cap = position.quantity * snapshot.price_usd * (ONE - surcharge) * (ONE - self._sim.dex_fee_rate)
+            proceeds = min(quote.usd_amount, cap)
+            self.cash_sol += proceeds / rate - self._fee + position.deposit_sol
+            self.locked_sol -= position.deposit_sol
+            del self._positions[position.position_id]
+            self._last_exit[self._token_key.get(key, key)] = at
+            self._record(self._trade(
+                "sell", "filled", key, position.position_id, quantity=position.quantity, usd_amount=proceeds,
+                price_usd=proceeds / position.quantity, fee_usd=quote.fee_usd, network_fee_usd=self._fee * rate,
+                impact=quote.impact, reason="unverified_close", decided_at=at, executed_at=at,
+            ), rate)
+        if hit:
+            self._check_halt(at)
+        return len(hit)
+
+    def _cancel_sells(self, position: _Position) -> None:
+        self._pending = [o for o in self._pending if not (o.kind == "sell" and o.position_id == position.position_id)]
+        position.exit_pending = False
+
     def finish(self) -> None:
         for order in self._pending:
             if order.kind == "buy":
@@ -142,12 +228,9 @@ class MemeEngineV2:
 
     def _decide_enter(self, action: Enter, snapshot: PoolSnapshot, key: PoolKey) -> None:
         now = snapshot.received_timestamp
-        if any(p.key == key for p in self._positions.values()):
-            return
-        if any(o.key == key and o.kind == "buy" for o in self._pending):
-            return
-        last_exit = self._last_exit.get(self._token_key.get(key, key))
-        if last_exit is not None and now - last_exit < timedelta(seconds=self._settings.reentry_cooldown_seconds):
+        silent = self._silent_drop(key, now)
+        if silent is not None:
+            self.decisions.append(EntryDecision(now, key[1], action.reason, silent, None))
             return
         self._position_counter += 1
         rate = self._rate(snapshot)
@@ -156,11 +239,23 @@ class MemeEngineV2:
             usd=self._size * rate if rate else ZERO,
         )
         reason = self._entry_rejection(snapshot, rate)
+        self.decisions.append(EntryDecision(now, key[1], action.reason, reason or "queued", order.position_id))
         if reason is not None:
             self._record_rejected_buy(order, now, reason, rate)
             return
         self._reserved += self._need
         self._pending.append(order)
+
+    def _silent_drop(self, key: PoolKey, now: datetime) -> str | None:
+        """Drops that write no trade row (so ids and V1-style counts do not move) but still get a code."""
+        if any(p.key == key for p in self._positions.values()):
+            return "position_open"
+        if any(o.key == key and o.kind == "buy" for o in self._pending):
+            return "buy_pending"
+        last_exit = self._last_exit.get(self._token_key.get(key, key))
+        if last_exit is not None and now - last_exit < timedelta(seconds=self._settings.reentry_cooldown_seconds):
+            return "reentry_cooldown"
+        return None
 
     def _entry_rejection(self, snapshot: PoolSnapshot, rate: Decimal | None) -> str | None:
         if rate is None:
