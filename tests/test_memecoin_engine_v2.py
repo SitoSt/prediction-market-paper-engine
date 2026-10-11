@@ -132,7 +132,7 @@ def test_the_strategy_cannot_choose_the_size_or_exit():
         def on_snapshot(self, snapshot, positions):
             if positions:
                 return [Exit(positions[0].position_id, "strategy_exit")]
-            return [Enter(Decimal("999"), "loud")]
+            return [Enter(Decimal(999), "loud")]
 
     engine = make_engine(Loud())
     trades = run(engine, [snap(at=0), snap(at=5), snap(at=10)])
