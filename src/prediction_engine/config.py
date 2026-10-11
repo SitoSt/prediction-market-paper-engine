@@ -109,6 +109,27 @@ class MemecoinSettings(StrictModel):
     random_entry_probability: float = Field(default=0.02, gt=0, le=1)
     max_rug_risk: float = Field(default=0.35, ge=0, le=1)           # agent-gated: skip pools judged riskier than this
     min_enter_probability: float = Field(default=0.5, gt=0, le=1)   # agent-gated: minimum verdict.enter to buy
+    # operator v2 trade plan (Amendment 2, consolidated coins; starting values fixed a priori, never swept)
+    plan_stop_pct: float = Field(default=10, gt=0, lt=100)
+    plan_partial_at_pct: float = Field(default=15, gt=0)
+    plan_partial_fraction: float = Field(default=0.5, gt=0, lt=1)
+    plan_trailing_pct: float = Field(default=10, gt=0, lt=100)
+    plan_cap_pct: float = Field(default=50, gt=0)
+    plan_max_hold_seconds: int = Field(default=86400, gt=0)
+    plan_max_hold_after_partial_seconds: int = Field(default=172800, gt=0)
+    reentry_cooldown_seconds: int = Field(default=86400, ge=0)
+    entry_max_price_deviation: float = Field(default=0.05, ge=0, lt=1)
+    # operator v2 capital, in SOL
+    capital_sol: float = Field(default=0.2, gt=0)
+    entry_size_sol: float = Field(default=0.025, gt=0)
+    cash_reserve_sol: float = Field(default=0.08, ge=0)
+    max_open_risk_fraction: float = Field(default=0.5, gt=0, le=1)
+    price_gap_loss_fraction: float = Field(default=0.5, gt=0, le=1)
+    max_size_liquidity_fraction: float = Field(default=0.01, gt=0, le=1)
+    halt_drawdown: float = Field(default=0.2, gt=0, lt=1)
+    network_fee_sol: float = Field(default=0.0002, ge=0)
+    account_deposit_sol: float = Field(default=0.00149, ge=0)
+    operator_rug_rate: float = Field(default=0.02, ge=0, le=1)   # v2 only; ASSUMPTION (E6), V1 keeps rug_rate=0.10
 
     @field_validator("networks")
     @classmethod
@@ -128,6 +149,14 @@ class MemecoinSettings(StrictModel):
             raise ValueError("min_age_seconds must be below max_age_seconds")
         if self.min_price_change_m5_pct > self.max_price_change_m5_pct:
             raise ValueError("min_price_change_m5_pct must not exceed max_price_change_m5_pct")
+        if self.plan_cap_pct <= self.plan_partial_at_pct:
+            raise ValueError("plan_cap_pct must exceed plan_partial_at_pct")
+        if self.entry_size_sol > self.capital_sol:
+            raise ValueError("entry_size_sol must not exceed capital_sol")
+        if self.cash_reserve_sol >= self.capital_sol:
+            raise ValueError("cash_reserve_sol must be below capital_sol")
+        if self.plan_max_hold_after_partial_seconds < self.plan_max_hold_seconds:
+            raise ValueError("plan_max_hold_after_partial_seconds must not be below plan_max_hold_seconds")
         return self
 
 
