@@ -65,3 +65,20 @@ def test_the_real_sample_is_evaluated_without_errors():
     sample = json.loads(Path("tests/fixtures/jupiter_verified_sample.json").read_text())
     results = [evaluate_token(item, NOW, SETTINGS) for item in sample]
     assert len(results) == len(sample) and any(r.passed for r in results) and not all(r.passed for r in results)
+
+
+@pytest.mark.parametrize("tags", [5, "stable", {"a": 1}, None])
+def test_malformed_tags_never_raise_and_a_string_is_not_a_list(tags):
+    result = evaluate_token(token(tags=tags), NOW, SETTINGS)
+    assert result.tags == () and result.passed
+
+
+def test_nan_liquidity_fails_instead_of_passing():
+    result = evaluate_token(token(liquidity=float("nan")), NOW, SETTINGS)
+    assert not result.passed and R.NO_LIQUIDITY_DATA.value in result.reasons
+
+
+@pytest.mark.parametrize("value", [float("inf"), 10**400])
+def test_non_finite_or_huge_volume_never_raises(value):
+    result = evaluate_token(token(stats24h={"buyVolume": value, "sellVolume": 1}), NOW, SETTINGS)
+    assert not result.passed and R.NO_VOLUME_DATA.value in result.reasons

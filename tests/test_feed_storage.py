@@ -26,7 +26,9 @@ def test_v8_migration_is_idempotent_when_rerun(tmp_path):
     db = Database.open(tmp_path / "m.db")
     db.connection.execute("DELETE FROM schema_migrations WHERE version = 8")
     db.close()
-    assert Database.open(tmp_path / "m.db").schema_version == 8
+    reopened = Database.open(tmp_path / "m.db")
+    assert reopened.schema_version == 8
+    reopened.close()
 
 
 def test_a_photo_keeps_everyone_and_raw_only_for_those_who_pass(tmp_path):
@@ -45,4 +47,20 @@ def test_a_photo_keeps_everyone_and_raw_only_for_those_who_pass(tmp_path):
 def test_latest_photo_is_none_on_an_empty_database(tmp_path):
     db = Database.open(tmp_path / "m.db")
     assert FeedRepository(db).latest_photo() is None
+    db.close()
+
+
+def test_a_failing_save_leaves_no_partial_photo(tmp_path):
+    db = Database.open(tmp_path / "m.db")
+    repo = FeedRepository(db)
+    bad_raw = {"a": {"x": object()}}  # not JSON serialisable: fails after the header and evaluations are written
+    try:
+        repo.save_photo(T0, [ev("a", True)], bad_raw, {})
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("expected the save to fail")
+    assert repo.latest_photo() is None
+    for table in ("universe_photos", "universe_evaluations", "universe_raw"):
+        assert db.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
     db.close()

@@ -28,23 +28,29 @@ class FeedRepository:
 
     def save_photo(self, taken_at: datetime, evaluations: list[Evaluation], raw_by_mint: dict[str, dict], rule: dict) -> int:
         connection = self.database.connection
-        cursor = connection.execute(
-            "INSERT INTO universe_photos(taken_at, tokens_seen, tokens_passed, rule_json) VALUES (?, ?, ?, ?)",
-            (_ts(taken_at), len(evaluations), sum(e.passed for e in evaluations), json.dumps(rule, sort_keys=True)),
-        )
-        photo_id = int(cursor.lastrowid)
-        connection.executemany(
-            """INSERT OR REPLACE INTO universe_evaluations(photo_id, mint, symbol, passed, reasons_json, age_days,
-               liquidity_usd, volume_24h_usd, holder_count, mint_disabled, freeze_disabled, tags_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            [(photo_id, e.mint, e.symbol, int(e.passed), json.dumps(list(e.reasons)), e.age_days, e.liquidity_usd,
-              e.volume_24h_usd, e.holder_count, None if e.mint_disabled is None else int(e.mint_disabled),
-              None if e.freeze_disabled is None else int(e.freeze_disabled), json.dumps(list(e.tags))) for e in evaluations],
-        )
-        connection.executemany(
-            "INSERT OR REPLACE INTO universe_raw(photo_id, mint, raw_json) VALUES (?, ?, ?)",
-            [(photo_id, mint, json.dumps(raw, separators=(",", ":"), sort_keys=True)) for mint, raw in raw_by_mint.items()],
-        )
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = connection.execute(
+                "INSERT INTO universe_photos(taken_at, tokens_seen, tokens_passed, rule_json) VALUES (?, ?, ?, ?)",
+                (_ts(taken_at), len(evaluations), sum(e.passed for e in evaluations), json.dumps(rule, sort_keys=True)),
+            )
+            photo_id = int(cursor.lastrowid)
+            connection.executemany(
+                """INSERT OR REPLACE INTO universe_evaluations(photo_id, mint, symbol, passed, reasons_json, age_days,
+                   liquidity_usd, volume_24h_usd, holder_count, mint_disabled, freeze_disabled, tags_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [(photo_id, e.mint, e.symbol, int(e.passed), json.dumps(list(e.reasons)), e.age_days, e.liquidity_usd,
+                  e.volume_24h_usd, e.holder_count, None if e.mint_disabled is None else int(e.mint_disabled),
+                  None if e.freeze_disabled is None else int(e.freeze_disabled), json.dumps(list(e.tags))) for e in evaluations],
+            )
+            connection.executemany(
+                "INSERT OR REPLACE INTO universe_raw(photo_id, mint, raw_json) VALUES (?, ?, ?)",
+                [(photo_id, mint, json.dumps(raw, separators=(",", ":"), sort_keys=True)) for mint, raw in raw_by_mint.items()],
+            )
+            connection.execute("COMMIT")
+        except BaseException:
+            connection.execute("ROLLBACK")
+            raise
         return photo_id
 
     def latest_photo(self) -> PhotoRow | None:

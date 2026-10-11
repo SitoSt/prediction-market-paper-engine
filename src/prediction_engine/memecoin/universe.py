@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -40,7 +41,13 @@ class Evaluation:
 
 
 def _number(value: object) -> float | None:
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _flag(value: object) -> bool | None:
@@ -70,7 +77,8 @@ def evaluate_token(token: dict, now: datetime, settings: MemecoinSettings) -> Ev
     holders_raw = token.get("holderCount")
     holders = holders_raw if isinstance(holders_raw, int) and not isinstance(holders_raw, bool) else None
     mint_disabled, freeze_disabled = _flag(audit.get("mintAuthorityDisabled")), _flag(audit.get("freezeAuthorityDisabled"))
-    tags = tuple(tag for tag in (token.get("tags") or []) if isinstance(tag, str))
+    tags_raw = token.get("tags")
+    tags = tuple(tag for tag in tags_raw if isinstance(tag, str)) if isinstance(tags_raw, list) else ()
 
     reasons: list[UniverseReason] = []
     if mint in settings.universe_excluded_mints:
