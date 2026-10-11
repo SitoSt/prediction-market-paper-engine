@@ -80,6 +80,7 @@ class Feed:
         self._pending = []
         self._coverage_day = now.date()
         self._started = True
+        self._fill_coverage(now)
 
     def use_universe(self, pins: dict[str, str]) -> None:
         """mint -> pinned pool address. Replaces the sweep set; keeps watch state of pools that stay."""
@@ -147,6 +148,8 @@ class Feed:
                 evaluations[evaluation.mint] = evaluation
                 if evaluation.passed:
                     raw_by_mint[evaluation.mint] = token
+            if not evaluations:
+                raise ValueError("Jupiter list without usable tokens")      # an outage, never an empty photo
         except (asyncio.CancelledError, sqlite3.Error):
             raise
         except Exception as error:  # noqa: BLE001 - a bad Jupiter answer must not stop the feed
@@ -154,8 +157,16 @@ class Feed:
             self._next_refresh = now + timedelta(seconds=UNIVERSE_RETRY_SECONDS)
             self._logger.warning("event=feed_universe_error error_type=%s", type(error).__name__)
             return None
-        photo_id = self._store.save_photo(now, list(evaluations.values()), raw_by_mint,
-                                          rule_description(self._settings))      # stored even if pinning fails later
+        self._next_refresh = now + timedelta(seconds=UNIVERSE_RETRY_SECONDS)     # until the photo is safely stored
+        try:
+            photo_id = self._store.save_photo(now, list(evaluations.values()), raw_by_mint,
+                                              rule_description(self._settings))  # stored even if pinning fails later
+        except (asyncio.CancelledError, sqlite3.Error):
+            raise
+        except Exception as error:  # noqa: BLE001 - a token that cannot be stored must not stop the feed
+            self.stats["universe_errors"] += 1
+            self._logger.warning("event=feed_universe_error error_type=%s", type(error).__name__)
+            return None
         self._photo_id = photo_id
         self._passed = sorted(raw_by_mint)
         self._pending = [self._passed[i:i + MAX_PER_CALL] for i in range(0, len(self._passed), MAX_PER_CALL)]
@@ -204,16 +215,29 @@ class Feed:
         if self._coverage_day is None or today <= self._coverage_day:
             return
         self._coverage_day = today
-        day = today - timedelta(days=1)
-        if self._store.coverage_stored(day) or self._photo_id is None:
+        self._fill_coverage(now)
+
+    def _fill_coverage(self, now: datetime) -> None:
+        """A row for every missing UTC day up to yesterday (at most 31 days back); stored days are never rewritten."""
+        yesterday = now.date() - timedelta(days=1)
+        latest = self._store.latest_photo()
+        if latest is None:
             return
+        stored = self._store.latest_coverage_day()
+        first = stored + timedelta(days=1) if stored is not None else latest.taken_at.astimezone(UTC).date()
+        first = max(first, yesterday - timedelta(days=30))
         pins = self._store.pins()
         pools = sorted({pins[mint].pool_address for mint in self._passed if mint in pins})
-        start = datetime(day.year, day.month, day.day, tzinfo=UTC)
         slot, max_age = self._settings.coverage_slot_seconds, self._settings.coverage_max_age_seconds
-        times = self._store.snapshot_times(NETWORK, pools, start - timedelta(seconds=max_age), start + timedelta(days=1))
-        expected, covered = coverage_for_day(times, day, slot, max_age)
-        self._store.save_coverage(day, expected, covered, len(pools), now)
+        day = first
+        while day <= yesterday:
+            if not self._store.coverage_stored(day):
+                start = datetime(day.year, day.month, day.day, tzinfo=UTC)
+                times = self._store.snapshot_times(NETWORK, pools, start - timedelta(seconds=max_age),
+                                                   start + timedelta(days=1))
+                expected, covered = coverage_for_day(times, day, slot, max_age)
+                self._store.save_coverage(day, expected, covered, len(pools), now)
+            day += timedelta(days=1)
 
     async def _fetch(self, batch, now: datetime) -> float:
         reference = self._settings.reference_sol_pool
@@ -257,7 +281,7 @@ class Feed:
                 reference_usable = True
                 continue
             key = (NETWORK, address)
-            expected = self._mint_of.get(key)
+            expected = self._mint_of.get(key) or self.scheduler.watch(key).mint
             if expected is not None and snapshot.token_address != expected:
                 self.stats["orientation_mismatch"] += 1
                 continue

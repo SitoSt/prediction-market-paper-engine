@@ -136,6 +136,10 @@ class FeedRepository:
         row = self.database.connection.execute("SELECT 1 FROM feed_coverage WHERE day = ?", (day.isoformat(),)).fetchone()
         return row is not None
 
+    def latest_coverage_day(self) -> date | None:
+        row = self.database.connection.execute("SELECT MAX(day) AS day FROM feed_coverage").fetchone()
+        return date.fromisoformat(row["day"]) if row and row["day"] else None
+
     def save_coverage(self, day: date, expected: int, covered: int, pools: int, computed_at: datetime) -> None:
         """One row per UTC day, written once: a stored day is never overwritten."""
         self.database.connection.execute(

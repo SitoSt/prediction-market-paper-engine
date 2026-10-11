@@ -443,8 +443,9 @@ async def test_refresh_stores_the_photo_pins_new_tokens_and_updates_the_sweep(tm
 
 @pytest.mark.asyncio
 async def test_a_jupiter_failure_keeps_the_old_universe_and_retries_later(tmp_path):
-    jupiter = FakeJupiter([OSError("down"), []])
-    feed, _, _, clock = make_feed(tmp_path, jupiter=jupiter, dex_script=[[dex_item("poolA", base="mintA"), ref_item()]])
+    jupiter = FakeJupiter([OSError("down"), [jup("mintA")]])
+    feed, _, _, clock = make_feed(tmp_path, jupiter=jupiter, dex_script=[
+        [dex_item("poolA", base="mintA"), ref_item()], [dex_item("poolA", base="mintA")]])
     feed.start()
     await feed.step()
     assert feed.stats["universe_errors"] == 1 and feed.stats["errors"] == 0
@@ -498,11 +499,63 @@ async def test_a_restart_does_not_retake_the_photo_early_and_reloads_pins(tmp_pa
 
 @pytest.mark.asyncio
 async def test_a_restart_with_no_photo_refreshes_immediately(tmp_path):
-    jupiter = FakeJupiter([[]])
-    feed, db, _, _ = make_feed(tmp_path, universe=False, jupiter=jupiter, dex_script=[])
+    jupiter = FakeJupiter([[jup("mintA")]])
+    feed, db, _, _ = make_feed(tmp_path, universe=False, jupiter=jupiter, dex_script=[[dex_item("poolA", base="mintA")]],
+                               gecko=FakeGecko(pools={"mintA": "poolA"}))
     feed.start()
     await feed.step()
-    assert jupiter.calls == 1 and FeedRepository(db).latest_photo().tokens_seen == 0
+    assert jupiter.calls == 1 and FeedRepository(db).latest_photo().tokens_seen == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [[], [None, 5, "x"]], ids=["empty", "only_junk"])
+async def test_an_empty_or_junk_jupiter_list_is_an_outage_not_a_photo(tmp_path, answer):
+    db = Database.open(tmp_path / "m.db")
+    clock = Clock()
+    seed_photo(db, NOW - timedelta(hours=7), ["mintA"], {"mintA": "poolA"})       # refresh is due
+    jupiter = FakeJupiter([answer, [jup("mintA")]])
+    feed, _, _, _ = make_feed(tmp_path, universe=False, db=db, clock=clock, jupiter=jupiter,
+                              gecko=FakeGecko(pools={"mintA": "poolA"}),
+                              dex_script=[[dex_item("poolA", base="mintA"), ref_item()], [dex_item("poolA", base="mintA")]])
+    feed.start()
+    await feed.step()
+    assert feed.stats["universe_errors"] == 1 and jupiter.calls == 1
+    assert db.connection.execute("SELECT COUNT(*) FROM universe_photos").fetchone()[0] == 1     # nothing stored
+    assert feed._dex.requests == [["poolA", REF]]                  # the old universe is still swept
+    clock.advance(299)
+    await feed.step()
+    assert jupiter.calls == 1                                      # no tight loop
+    clock.advance(2)
+    await feed.step()
+    assert jupiter.calls == 2 and db.connection.execute("SELECT COUNT(*) FROM universe_photos").fetchone()[0] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_failure_after_the_fetch_while_saving_the_photo_is_counted_and_not_retaken_early(tmp_path, monkeypatch):
+    def broken(*args, **kwargs):
+        raise ValueError("weird token")
+
+    monkeypatch.setattr(FeedRepository, "save_photo", broken)
+    jupiter = FakeJupiter([[jup("mintA")], [jup("mintA")]])
+    feed, _, _, clock = make_feed(tmp_path, universe=False, jupiter=jupiter, dex_script=[])
+    feed.start()
+    await feed.step()
+    assert feed.stats["universe_errors"] == 1 and feed.stats["errors"] == 0
+    clock.advance(299)
+    await feed.step()
+    assert jupiter.calls == 1
+    clock.advance(2)
+    await feed.step()
+    assert jupiter.calls == 2 and feed.stats["universe_errors"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_departed_token_with_an_open_position_is_still_checked_for_orientation(tmp_path):
+    feed, _, snaps, _ = make_feed(tmp_path, open_pools=lambda: {POOL_A},
+                                  dex_script=[[dex_item("poolA", base=WSOL), ref_item()]])
+    feed.use_universe({"mintB": "poolB"})                          # mintA left the list; its watch keeps the mint
+    await feed.step()
+    assert feed.stats["orientation_mismatch"] == 1 and snaps == []
 
 
 @pytest.mark.asyncio
@@ -625,17 +678,39 @@ async def test_coverage_row_is_written_once_at_the_day_rollover(tmp_path):
     assert computed == row["computed_at"]
 
 
+def coverage_rows(db):
+    return {r["day"]: (r["expected"], r["covered"], r["pools"]) for r in db.connection.execute("SELECT * FROM feed_coverage")}
+
+
 @pytest.mark.asyncio
 async def test_a_restart_never_overwrites_a_day_that_is_already_stored(tmp_path):
     db = Database.open(tmp_path / "m.db")
     clock = Clock()
     clock.now = datetime(2026, 10, 10, 0, 0, 5, tzinfo=UTC)
-    seed_photo(db, clock.now, ["mintA"], {"mintA": "poolA"})
+    seed_photo(db, NOW, ["mintA"], {"mintA": "poolA"})
     FeedRepository(db).save_coverage(date(2026, 10, 9), 288, 7, 1, NOW)
     feed, _, _, _ = make_feed(tmp_path, universe=False, db=db, clock=clock, jupiter=FakeJupiter([]),
                               dex_script=[[dex_item("poolA", base="mintA"), ref_item()]])
     feed.start()
-    feed._coverage_day = date(2026, 10, 9)                         # as if the previous run had stopped yesterday
     await feed.step()
-    rows_ = [dict(r) for r in db.connection.execute("SELECT * FROM feed_coverage")]
-    assert [(r["day"], r["covered"]) for r in rows_] == [("2026-10-09", 7)]
+    assert coverage_rows(db) == {"2026-10-09": (288, 7, 1)}
+
+
+@pytest.mark.asyncio
+async def test_a_restart_days_later_fills_every_down_day_and_a_second_start_adds_nothing(tmp_path):
+    db = Database.open(tmp_path / "m.db")
+    clock = Clock()
+    seed_photo(db, datetime(2026, 10, 13, tzinfo=UTC), ["mintA"], {"mintA": "poolA"})
+    FeedRepository(db).save_coverage(date(2026, 10, 9), 288, 7, 1, NOW)
+    snapshots = SnapshotRepository(db)
+    day = datetime(2026, 10, 11, tzinfo=UTC)
+    for index in range(288):                                       # day 11 fully observed; 10 and 12 only touch it at their edges
+        snapshots.append("solana", "poolA", "dexscreener", day + timedelta(seconds=300 * index), {"i": index})
+    clock.now = datetime(2026, 10, 13, 0, 0, 5, tzinfo=UTC)
+    feed, _, _, _ = make_feed(tmp_path, universe=False, db=db, clock=clock, jupiter=FakeJupiter([]), dex_script=[])
+    feed.start()
+    assert coverage_rows(db) == {"2026-10-09": (288, 7, 1), "2026-10-10": (288, 1, 1),
+                                 "2026-10-11": (288, 288, 1), "2026-10-12": (288, 1, 1)}
+    again, _, _, _ = make_feed(tmp_path / "b", universe=False, db=db, clock=clock, jupiter=FakeJupiter([]), dex_script=[])
+    again.start()
+    assert len(coverage_rows(db)) == 4 and coverage_rows(db)["2026-10-10"] == (288, 1, 1)
