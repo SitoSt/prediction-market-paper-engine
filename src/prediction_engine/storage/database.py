@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 _V1_SCHEMA = """
@@ -219,6 +219,9 @@ class Database:
             current = 7
         if current == 7:
             self._migrate_v8()
+            current = 8
+        if current == 8:
+            self._migrate_v9()
 
     def _migrate_v2(self) -> None:
         """Give every historical raw event the same identity used by new appends."""
@@ -503,6 +506,50 @@ class Database:
             )
             self.connection.execute(
                 "INSERT INTO schema_migrations(version, applied_at) VALUES (8, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
+            )
+            self.connection.execute("COMMIT")
+        except BaseException:
+            self.connection.execute("ROLLBACK")
+            raise
+
+    def _migrate_v9(self) -> None:
+        """Operator-v2 tables (plan C): runs, trades with plan and SOL rate, signals, portfolios, positions. Re-runnable."""
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.connection.execute(
+                """CREATE TABLE IF NOT EXISTS operator_runs (
+                    run_id TEXT PRIMARY KEY, started_at TEXT NOT NULL, first_snapshot_id INTEGER NOT NULL,
+                    settings_fingerprint TEXT NOT NULL, strategies_json TEXT NOT NULL, status TEXT NOT NULL,
+                    heartbeat_at TEXT, last_event_at TEXT, stopped_at TEXT, stop_reason TEXT)"""
+            )
+            self.connection.execute(
+                """CREATE TABLE IF NOT EXISTS operator_trades (
+                    row_id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, strategy TEXT NOT NULL, trade_id TEXT NOT NULL,
+                    position_id TEXT NOT NULL, side TEXT NOT NULL, status TEXT NOT NULL, reason TEXT, sol_usd TEXT,
+                    plan_json TEXT, trade_json TEXT NOT NULL, UNIQUE (run_id, strategy, trade_id))"""
+            )
+            self.connection.execute(
+                """CREATE TABLE IF NOT EXISTS operator_signals (
+                    run_id TEXT NOT NULL, signal_id TEXT NOT NULL, strategy TEXT NOT NULL, mint TEXT NOT NULL,
+                    pool_address TEXT NOT NULL, slot INTEGER NOT NULL, decided_at TEXT NOT NULL, record_json TEXT NOT NULL,
+                    outcome TEXT NOT NULL, position_id TEXT, buy_trade_id TEXT, executed_at TEXT,
+                    PRIMARY KEY (run_id, signal_id))"""
+            )
+            self.connection.execute(
+                """CREATE TABLE IF NOT EXISTS operator_portfolios (
+                    run_id TEXT NOT NULL, strategy TEXT NOT NULL, capital_sol TEXT NOT NULL, cash_sol TEXT NOT NULL,
+                    locked_sol TEXT NOT NULL, equity_sol TEXT NOT NULL, halted INTEGER NOT NULL, halted_at TEXT,
+                    open_positions INTEGER NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (run_id, strategy))"""
+            )
+            self.connection.execute(
+                """CREATE TABLE IF NOT EXISTS operator_positions (
+                    run_id TEXT NOT NULL, strategy TEXT NOT NULL, position_id TEXT NOT NULL, network TEXT NOT NULL,
+                    pool_address TEXT NOT NULL, opened_at TEXT NOT NULL, quantity TEXT NOT NULL,
+                    entry_price_usd TEXT NOT NULL, exit_pending INTEGER NOT NULL, stuck INTEGER NOT NULL,
+                    verify_state TEXT NOT NULL, verify_since TEXT, PRIMARY KEY (run_id, strategy, position_id))"""
+            )
+            self.connection.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (9, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
             )
             self.connection.execute("COMMIT")
         except BaseException:

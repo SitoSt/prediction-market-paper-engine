@@ -16,7 +16,7 @@ def ev(mint, passed, reasons=()):
 
 def test_schema_is_v8_with_every_feed_table(tmp_path):
     db = Database.open(tmp_path / "m.db")
-    assert SCHEMA_VERSION == 8 and db.schema_version == 8
+    assert SCHEMA_VERSION == 9 and db.schema_version == 9
     assert {"universe_photos", "universe_evaluations", "universe_raw", "universe_pins", "universe_pin_events",
             "feed_watch_state", "feed_coverage", "api_call_counter"} <= db.table_names()
     db.close()
@@ -27,7 +27,7 @@ def test_v8_migration_is_idempotent_when_rerun(tmp_path):
     db.connection.execute("DELETE FROM schema_migrations WHERE version = 8")
     db.close()
     reopened = Database.open(tmp_path / "m.db")
-    assert reopened.schema_version == 8
+    assert reopened.schema_version == 9
     reopened.close()
 
 
