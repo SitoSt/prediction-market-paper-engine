@@ -286,11 +286,13 @@ class MemeEngineV2:
         A position that `is_unsellable` (the rug draw) is valued at zero from its fill, so the halt sees rugs.
         """
         total = self.cash_sol + self.locked_sol
+        rate = self._last_rate  # one global SOL/USD rate; reading it must not mutate state
+        if rate is None:
+            return total
         for position in self._positions.values():
             if position.stuck or is_unsellable(position.key[0], position.key[1], self._sim):
                 continue
             snapshot = self._last[position.key]
-            rate = self._rate(snapshot)
             total += quote_sell(snapshot, position.quantity, self._sim).usd_amount / rate - self._fee
         return total
 

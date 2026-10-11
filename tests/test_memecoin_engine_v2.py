@@ -262,3 +262,15 @@ def test_unsellable_positions_are_marked_at_zero_at_the_end():
     trades = run(engine, [snap(at=0), snap(at=5)])
     mark = only(trades, "mark")
     assert (mark.reason, mark.usd_amount) == ("unsellable_at_end", Decimal(0))
+
+
+def test_equity_values_all_positions_at_one_current_rate_without_side_effects():
+    cut = snap(at=10).received_timestamp
+    engine = make_engine(sol_usd=lambda s: Decimal(100) if s.received_timestamp < cut else Decimal(200))
+    for s in [snap("a", 0), snap("a", 5), snap("b", 10)]:
+        engine.process(s)
+    assert engine._last_rate == Decimal(200)
+    engine._last_rate = Decimal(200)
+    expected = engine.cash_sol + engine.locked_sol + Decimal("2.5") / Decimal(200)
+    assert engine.equity_sol() == pytest.approx(expected, abs=Decimal("0.0001"))
+    assert engine._last_rate == Decimal(200)
