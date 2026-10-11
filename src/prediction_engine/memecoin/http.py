@@ -9,11 +9,17 @@ from typing import Protocol
 
 import httpx
 
+USER_AGENT = "prediction-engine-research/0.1"
+
 
 class RateLimitedError(Exception):
     def __init__(self, retry_after: float):
         super().__init__(f"rate limited; retry after {retry_after}s")
         self.retry_after = retry_after
+
+
+class AnyJsonHttp(Protocol):
+    async def get_any(self, url: str, *, headers: dict[str, str] | None = None) -> object: ...
 
 
 class JsonHttp(Protocol):
@@ -35,13 +41,14 @@ class HttpxJsonClient:
         self._next_allowed = 0.0
         self._lock = asyncio.Lock()
 
-    async def get_json(self, url: str) -> dict:
+    async def get_any(self, url: str, *, headers: dict[str, str] | None = None) -> object:
         async with self._lock:
             wait = self._next_allowed - self._monotonic()
             if wait > 0:
                 await self._sleep(wait)
             try:
-                response = await self._client.get(url, headers={"accept": "application/json"})
+                request_headers = {"accept": "application/json", "user-agent": USER_AGENT, **(headers or {})}
+                response = await self._client.get(url, headers=request_headers)
             finally:
                 self._next_allowed = self._monotonic() + self._interval
         if response.status_code == 429:
@@ -51,7 +58,10 @@ class HttpxJsonClient:
                 retry_after = 30.0
             raise RateLimitedError(retry_after)
         response.raise_for_status()
-        payload = response.json()
+        return response.json()
+
+    async def get_json(self, url: str) -> dict:
+        payload = await self.get_any(url)
         if not isinstance(payload, dict):
             raise ValueError("unexpected payload: expected a JSON object")  # noqa: TRY004
         return payload
