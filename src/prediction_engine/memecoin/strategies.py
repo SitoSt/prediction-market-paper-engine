@@ -8,7 +8,7 @@ from decimal import Decimal
 
 from prediction_engine.config import MemecoinSettings
 
-from .agents import JudgmentProvider, ProviderError
+from .agents import JudgmentProvider, ProviderError, RulesProvider
 from .models import PoolSnapshot, usd
 from .strategy import (
     Action,
@@ -108,6 +108,7 @@ _FACTORIES = {
     NewPoolMomentum.name: NewPoolMomentum,
     RandomEligible.name: RandomEligible,
     NoTrade.name: NoTrade,
+    "agent_gated_rules": lambda settings: AgentGated(settings, RulesProvider(settings)),
 }
 STRATEGY_NAMES = tuple(_FACTORIES)
 

@@ -5,7 +5,12 @@ from memecoin_helpers import NOW, make_snapshot
 
 from prediction_engine.config import MemecoinSettings
 from prediction_engine.memecoin.agents import ProviderError, RulesProvider, Verdict
-from prediction_engine.memecoin.strategies import AgentGated, NewPoolMomentum
+from prediction_engine.memecoin.strategies import (
+    STRATEGY_NAMES,
+    AgentGated,
+    NewPoolMomentum,
+    build_strategy,
+)
 from prediction_engine.memecoin.strategy import (
     Enter,
     Exit,
@@ -131,3 +136,9 @@ def test_rules_gate_blocks_a_risky_pool_that_plain_momentum_would_buy():
     assert AgentGated(S, RulesProvider(S)).on_snapshot(risky, []) == []
     clean = make_snapshot(buys=9, sells=3, change="10")
     assert AgentGated(S, RulesProvider(S)).on_snapshot(clean, []) == [Enter(Decimal(10), "agent_gated")]
+
+
+def test_agent_gated_rules_is_registered_and_round_trips_by_name():
+    assert "agent_gated_rules" in STRATEGY_NAMES
+    strategy = build_strategy("agent_gated_rules", S)
+    assert strategy.name == "agent_gated_rules" and strategy.version == "1+1"

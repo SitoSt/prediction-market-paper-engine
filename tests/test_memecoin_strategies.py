@@ -109,7 +109,7 @@ def test_no_trade_never_acts():
 
 
 def test_registry():
-    assert set(STRATEGY_NAMES) == {"new_pool_momentum", "random_eligible", "no_trade"}
+    assert set(STRATEGY_NAMES) == {"new_pool_momentum", "random_eligible", "no_trade", "agent_gated_rules"}
     for name in STRATEGY_NAMES:
         strategy = build_strategy(name, S)
         assert strategy.name == name and strategy.version
