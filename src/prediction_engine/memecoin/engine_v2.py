@@ -111,6 +111,7 @@ class MemeEngineV2:
         for action in self._strategy.on_snapshot(snapshot, held):
             if isinstance(action, Enter):
                 self._decide_enter(action, snapshot, key)
+        self._check_halt(snapshot.received_timestamp)
         if self._latency == timedelta(0):
             self._execute_due(snapshot, key)
 
@@ -278,6 +279,34 @@ class MemeEngineV2:
         ), rate)
 
     # ------------------------------------------------------------------ marking
+
+    def equity_sol(self) -> Decimal:
+        """Cash plus locked deposits plus open positions valued by selling them on their last snapshot.
+
+        A position that `is_unsellable` (the rug draw) is valued at zero from its fill, so the halt sees rugs.
+        """
+        total = self.cash_sol + self.locked_sol
+        for position in self._positions.values():
+            if position.stuck or is_unsellable(position.key[0], position.key[1], self._sim):
+                continue
+            snapshot = self._last[position.key]
+            rate = self._rate(snapshot)
+            total += quote_sell(snapshot, position.quantity, self._sim).usd_amount / rate - self._fee
+        return total
+
+    def _check_halt(self, now: datetime) -> None:
+        if not self.halted and self.equity_sol() <= self._capital * (ONE - usd(self._settings.halt_drawdown)):
+            self.halted = True
+            self.halted_at = now
+        if not self.halted:
+            return
+        for position in self._positions.values():
+            if position.exit_pending or position.stuck:
+                continue
+            position.exit_pending = True
+            self._pending.append(_Pending(
+                "sell", position.key, position.position_id, now, now + self._latency, "halt_liquidation", ZERO,
+            ))
 
     def _mark(self, position: _Position) -> None:
         snapshot = self._last[position.key]

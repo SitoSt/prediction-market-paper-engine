@@ -229,3 +229,36 @@ def test_cash_effects_in_sol_reconcile_after_a_full_close_with_fees_and_deposit(
     assert engine.locked_sol == 0
     effect = sum(t.cash_effect for t in trades) / RATE
     assert engine.cash_sol - Decimal("0.2") == pytest.approx(effect, abs=Decimal("1e-12"))
+
+
+def test_equity_counts_cash_deposit_and_marked_positions():
+    engine = make_engine(account_deposit_sol=0.00149)
+    run_until = [snap(at=0), snap(at=5), snap(at=10, price="1.05")]
+    for s in run_until:
+        engine.process(s)
+    assert engine.equity_sol() == pytest.approx(
+        Decimal("0.2") - Decimal("0.025") + Decimal("0.025") * Decimal("1.05"), abs=Decimal("0.0001"),
+    )
+
+
+def test_two_rugs_halt_the_engine_and_block_later_entries():
+    engine = make_engine(operator_rug_rate=1)
+    trades = run(engine, [snap(p, 0) for p in "abc"] + [snap(p, 5) for p in "abc"])
+    assert len([t for t in trades if t.side == "buy" and t.status == "filled"]) == 2
+    assert set(reasons(trades)) == {"halted"}
+    assert engine.halted
+    assert engine.halted_at == snap("b", 5).received_timestamp
+
+
+def test_after_the_halt_sellable_positions_are_liquidated():
+    engine = make_engine(halt_drawdown=0.01, plan_stop_pct=90)
+    trades = run(engine, [snap(at=0), snap(at=5), snap(at=10, price="0.80"), snap(at=20, price="0.80")])
+    assert engine.halted
+    assert only(trades, "sell", "filled").reason == "halt_liquidation"
+
+
+def test_unsellable_positions_are_marked_at_zero_at_the_end():
+    engine = make_engine(operator_rug_rate=1, halt_drawdown=0.9)
+    trades = run(engine, [snap(at=0), snap(at=5)])
+    mark = only(trades, "mark")
+    assert (mark.reason, mark.usd_amount) == ("unsellable_at_end", Decimal(0))
