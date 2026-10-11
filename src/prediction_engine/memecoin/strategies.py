@@ -16,6 +16,7 @@ from .strategy import (
     OpenPosition,
     exit_actions,
     is_eligible,
+    momentum_entry_ok,
 )
 
 
@@ -33,11 +34,7 @@ class NewPoolMomentum:
             return list(exit_actions(positions, snapshot, self._settings))
         if not is_eligible(snapshot, self._settings):
             return []
-        window = snapshot.windows["m5"]
-        ratio = Decimal(window.buys) / Decimal(max(window.sells, 1))
-        low = usd(self._settings.min_price_change_m5_pct)
-        high = usd(self._settings.max_price_change_m5_pct)
-        if ratio >= usd(self._settings.min_buy_sell_ratio) and low <= window.price_change_pct <= high:
+        if momentum_entry_ok(snapshot, self._settings):
             return [Enter(usd(self._settings.order_usd), "momentum")]
         return []
 

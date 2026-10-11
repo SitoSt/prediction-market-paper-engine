@@ -77,3 +77,12 @@ def exit_actions(positions: Sequence[OpenPosition], snapshot: PoolSnapshot, sett
         if reason is not None:
             actions.append(Exit(position.position_id, reason))
     return actions
+
+
+def momentum_entry_ok(snapshot: PoolSnapshot, settings: MemecoinSettings) -> bool:
+    """Buy pressure plus a moderate 5-minute rise: the entry condition shared by momentum and the rules provider."""
+    window = snapshot.windows["m5"]
+    ratio = Decimal(window.buys) / Decimal(max(window.sells, 1))
+    low = usd(settings.min_price_change_m5_pct)
+    high = usd(settings.max_price_change_m5_pct)
+    return ratio >= usd(settings.min_buy_sell_ratio) and low <= window.price_change_pct <= high
