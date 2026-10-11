@@ -105,3 +105,20 @@ def test_the_tracker_answers_for_an_instant():
     tracker.update(make_snapshot(pool=REF, price="150", token=WSOL))
     assert tracker.at(NOW + timedelta(seconds=10)) == Decimal(150)
     assert tracker.at(NOW + timedelta(seconds=901)) == 0 and tracker.at(NOW - timedelta(seconds=1)) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_batch_end_follows_the_emitted_pools_and_precedes_their_state_changes(tmp_path):
+    calls = []
+    feed = Feed(MemecoinSettings(), dex=_Dex([[dex_item("poolA", base="mintA"), ref_item()], [ref_item()]]),
+                gecko=FakeGecko(), jupiter=None, database=Database.open(tmp_path / "m.db"), clock=Clock(),
+                on_snapshot=lambda s: calls.append(("snap", s.pool_address)),
+                on_verification=lambda key, state, at: calls.append(("state", key[1])),
+                on_batch_end=lambda at: calls.append(("batch", at)))
+    feed.use_universe({"mintA": "poolA"})
+    await feed.step()
+    assert calls[:2] == [("snap", "poolA"), ("batch", NOW)]
+    calls.clear()
+    feed._clock.advance(400)
+    await feed.step()                                            # nothing emitted: no batch end
+    assert ("batch", NOW + timedelta(seconds=400)) not in calls

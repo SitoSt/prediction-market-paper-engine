@@ -8,7 +8,8 @@ every clock it reads is an event time, so the live run, a replay of its rows and
 - Unseen positions (spec §8): `dead_confirmed` is a total loss; `missing`, `verifying` and `indeterminate` cost
   nothing; a position still unseen `unverified_close_seconds` after verification began is sold at its last snapshot
   minus `unverified_surcharge` (reason `unverified_close`) if that pool was healthy, written off otherwise, and only
-  while the SOL reference is fresh (a whole-feed outage never closes anything).
+  while the SOL reference is fresh (a whole-feed outage never closes anything). Deadlines are checked at the end of a
+  batch and on a state change, never between two pools of the same batch.
 - `no_trade` must stay at exactly `capital_sol`: any change is an accounting fault and stops the operator.
 """
 
@@ -75,10 +76,16 @@ class Operator:
         with self._store.transaction():
             self._verify.pop(key, None)                  # seen again: verification is over for this pool
             self._liquidity[key] = snapshot.liquidity_usd
-            self._deadlines(at)
             for name, engine in self.engines.items():
                 engine.process(snapshot)
                 self._record_signals(name, engine)
+            self._after(at, write_state)
+
+    def on_batch_end(self, at: datetime, *, write_state: bool = True) -> None:
+        """Every pool of the batch has been processed: only now can a deadline tell a pool that is gone from one that
+        simply comes later in the batch (after an outage the reference, first in the batch, is fresh again)."""
+        with self._store.transaction():
+            self._deadlines(at)
             self._after(at, write_state)
 
     def on_verification(self, key: PoolKey, state: VerifyState, at: datetime, *, write_state: bool = True) -> None:
@@ -103,7 +110,7 @@ class Operator:
             keys |= engine.watched_keys()
         return keys
 
-    def feed_callbacks(self) -> tuple[Callable, Callable]:
+    def feed_callbacks(self) -> tuple[Callable, Callable, Callable]:
         """Callbacks for `Feed`: any operator error stops the feed (`CallbackFatal`) instead of being skipped, so the
         live run can never silently drift away from its replay."""
         def on_snapshot(snapshot: PoolSnapshot) -> None:
@@ -112,7 +119,10 @@ class Operator:
         def on_verification(key: PoolKey, state: VerifyState, at: datetime) -> None:
             self._guard(self.on_verification, key, state, at)
 
-        return on_snapshot, on_verification
+        def on_batch_end(at: datetime) -> None:
+            self._guard(self.on_batch_end, at)
+
+        return on_snapshot, on_verification, on_batch_end
 
     @staticmethod
     def _guard(function, *args) -> None:
@@ -126,18 +136,20 @@ class Operator:
     # --------------------------------------------------------------- internals
 
     def _deadlines(self, at: datetime) -> None:
-        """Spec §8.4, driven by event time only. Closes nothing while the SOL reference is stale (feed outage)."""
+        """Spec §8.4, driven by event time only (at a batch end or a state change, never in the middle of a batch).
+        Closes nothing while the SOL reference is stale (feed outage); a sale converts at the rate in force at `at`."""
         limit = self._settings.unverified_close_seconds
         due = [key for key, (state, since) in self._verify.items()
                if state not in QUIET and since is not None and (at - since).total_seconds() >= limit]
-        if not due or self.sol_usd.at(at) <= 0:
+        rate = self.sol_usd.at(at)
+        if not due or rate <= 0:
             return
         for key in sorted(due):
             del self._verify[key]
             healthy = self._liquidity.get(key, Decimal(0)) >= self._dead_liquidity
             for engine in self.engines.values():
                 if healthy:
-                    engine.close_unverified(key, at, self._surcharge)
+                    engine.close_unverified(key, at, self._surcharge, rate)
                 else:
                     engine.mark_dead(key, at, "unverified_unhealthy")
 

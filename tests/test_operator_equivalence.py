@@ -76,10 +76,10 @@ def recording(path):
 
 
 def live_feed(database, operator, clock):
-    on_snapshot, on_verification = operator.feed_callbacks()
+    on_snapshot, on_verification, on_batch_end = operator.feed_callbacks()
     feed = Feed(op_settings(), dex=Market(clock), gecko=Gecko(), jupiter=None, database=database,
                 open_positions=operator.open_positions, on_snapshot=on_snapshot, on_verification=on_verification,
-                clock=clock)
+                on_batch_end=on_batch_end, clock=clock)
     feed.sol_usd = operator.sol_usd                     # ONE tracker: replayed history continues live
     feed.use_universe(PINS)
     return feed

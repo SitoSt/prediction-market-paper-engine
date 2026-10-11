@@ -4,12 +4,13 @@ from decimal import Decimal
 
 import pytest
 from memecoin_helpers import make_snapshot
-from operator_helpers import Cheap, at, make_strategies, op_settings, tracker
+from operator_helpers import REF, Cheap, at, make_strategies, op_settings, tracker
 
 from prediction_engine.memecoin.feed import CallbackFatal
 from prediction_engine.memecoin.operator import Operator, OperatorFault
 from prediction_engine.memecoin.operator_storage import OperatorStore
 from prediction_engine.memecoin.verification import VerifyState
+from prediction_engine.memecoin.watch import WSOL
 from prediction_engine.storage import Database
 
 KEY = ("solana", "pool-1")
@@ -95,8 +96,11 @@ def test_an_indeterminate_position_is_closed_unverified_after_the_deadline(store
     operator.on_verification(KEY, VerifyState.VERIFYING, at(500))
     operator.on_verification(KEY, VerifyState.INDETERMINATE, at(1100))
     operator.on_snapshot(snap(4000, "1.00", pool="pool-2", mint="MintB"))     # 3500 s after: not yet
+    operator.on_batch_end(at(4000))
     assert not any(t.reason == "unverified_close" for t in store.trades("op"))
     operator.on_snapshot(snap(4100, "1.00", pool="pool-2", mint="MintB"))     # 3600 s after the start: close
+    assert not any(t.reason == "unverified_close" for t in store.trades("op"))  # ... once its batch is complete
+    operator.on_batch_end(at(4100))
     [sale] = [t for t in store.trades("op", "cheap") if t.reason == "unverified_close"]
     assert sale.executed_at == at(4100) and sale.usd_amount > 0
     assert KEY not in operator.open_positions()
@@ -137,7 +141,7 @@ def test_a_moving_no_trade_portfolio_stops_the_operator(store):
 
 def test_feed_callbacks_turn_operator_errors_into_a_fatal_stop(store):
     operator = make(store)
-    on_snapshot, on_verification = operator.feed_callbacks()
+    on_snapshot, on_verification, _ = operator.feed_callbacks()
     operator.on_snapshot = lambda *_a, **_k: (_ for _ in ()).throw(KeyError("bug"))
     with pytest.raises(CallbackFatal, match="KeyError"):
         on_snapshot(snap(0))
@@ -155,3 +159,32 @@ def test_every_portfolio_starts_with_its_own_capital(store):
     operator = make(store)
     assert {name: engine.cash_sol for name, engine in operator.engines.items()} == {
         "cheap": Decimal("0.2"), "no_trade": Decimal("0.2")}
+
+
+def held_then_indeterminate(store, rates):
+    operator = make(store, rates=rates)
+    for seconds, price in ((0, "1.00"), (300, "0.94"), (330, "0.94")):
+        operator.on_snapshot(snap(seconds, price))
+    operator.on_verification(KEY, VerifyState.INDETERMINATE, at(500))
+    return operator
+
+
+def test_a_pool_seen_later_in_the_batch_that_ends_an_outage_is_not_closed(store):
+    rates = tracker(0, 300)                                                    # the whole feed dies after 300 s
+    rates.update(make_snapshot(pool=REF, at=9000, price="200", token=WSOL))    # back: the batch's reference first
+    operator = held_then_indeterminate(store, rates)
+    operator.on_snapshot(snap(9000, "1.00", pool="pool-2", mint="MintB"))     # batch [Y, X]
+    operator.on_snapshot(snap(9000, "0.99"))
+    assert not any(t.reason == "unverified_close" for t in store.trades("op"))
+    operator.on_batch_end(at(9000))
+    assert not any(t.reason == "unverified_close" for t in store.trades("op")) and KEY in operator.open_positions()
+
+
+def test_the_unverified_close_converts_with_the_fresh_sol_rate(store):
+    rates = tracker(0, 300)
+    rates.update(make_snapshot(pool=REF, at=9000, price="200", token=WSOL))
+    operator = held_then_indeterminate(store, rates)
+    operator.on_verification(("solana", "other"), VerifyState.MISSING, at(9000))
+    [row] = store.database.connection.execute(
+        "SELECT sol_usd FROM operator_trades WHERE reason = 'unverified_close'").fetchall()
+    assert row["sol_usd"] == "200"

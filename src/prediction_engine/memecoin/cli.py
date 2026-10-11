@@ -191,7 +191,7 @@ def _make_gecko_http() -> HttpxJsonClient:
 
 
 def _build_feed(settings, database: Database, *, open_positions=lambda: set(), on_snapshot=None,
-                on_verification=None) -> tuple[Feed, list, MonthlyCallCounter]:
+                on_verification=None, on_batch_end=None) -> tuple[Feed, list, MonthlyCallCounter]:
     """The real clients and the Feed. The DexScreener gate and the feed share ONE budget (see RateGate / Feed._fetch)."""
     budget = RateBudget(settings.dex_requests_per_minute, settings.rate_limit_cooldown_seconds)
     clients = [_make_dex_http(), _make_jupiter_http(), _make_gecko_http()]
@@ -205,7 +205,8 @@ def _build_feed(settings, database: Database, *, open_positions=lambda: set(), o
         gecko=CoinGeckoClient(gecko_http, settings.coingecko_demo_api_key, counter,
                               dead_liquidity_usd=settings.dead_liquidity_usd, daily_counter=daily),
         jupiter=JupiterClient(jupiter_http, settings.jupiter_api_key), database=database,
-        open_positions=open_positions, on_snapshot=on_snapshot, on_verification=on_verification, budget=budget,
+        open_positions=open_positions, on_snapshot=on_snapshot, on_verification=on_verification,
+        on_batch_end=on_batch_end, budget=budget,
     )
     return feed, clients, counter
 
@@ -274,9 +275,10 @@ def _operate(parser, settings, data_dir: Path, args) -> None:
     except ValueError as exc:
         database.close()
         parser.error(str(exc))
-    on_snapshot, on_verification = operator.feed_callbacks()
+    on_snapshot, on_verification, on_batch_end = operator.feed_callbacks()
     feed, clients, _ = _build_feed(settings, database, open_positions=operator.open_positions,
-                                   on_snapshot=on_snapshot, on_verification=on_verification)
+                                   on_snapshot=on_snapshot, on_verification=on_verification,
+                                   on_batch_end=on_batch_end)
     feed.sol_usd = operator.sol_usd                         # one tracker: the replayed history continues live
     logger.info("event=memecoin_operate_start run_id=%s resumed=%s", operator.run_id, bool(args.resume))
     outcome = {"status": "stopped", "reason": "signal"}

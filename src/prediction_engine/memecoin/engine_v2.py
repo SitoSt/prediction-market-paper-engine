@@ -167,9 +167,12 @@ class MemeEngineV2:
             self._check_halt(at)
         return len(hit)
 
-    def close_unverified(self, key: PoolKey, at: datetime, surcharge: Decimal) -> int:
+    def close_unverified(self, key: PoolKey, at: datetime, surcharge: Decimal, rate: Decimal | None = None) -> int:
         """Spec §8.4: a last simulated sale against the last known snapshot, at its price minus `surcharge`, never
-        above what that liquidity allows. The trade reason `unverified_close` marks it as not verified."""
+        above what that liquidity allows. The trade reason `unverified_close` marks it as not verified. `rate` is the
+        SOL/USD rate in force at `at` (the operator's fresh reference); without one, the last valid rate is used."""
+        if rate is not None and rate > 0:
+            self._last_rate = rate
         snapshot, rate = self._last.get(key), self._last_rate
         hit = [p for p in self._positions.values() if p.key == key and not p.stuck]
         if snapshot is None or rate is None:

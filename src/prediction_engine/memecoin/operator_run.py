@@ -18,7 +18,13 @@ from datetime import datetime
 from prediction_engine.config import MemecoinSettings
 from prediction_engine.storage import Database
 
-from .feed_replay import FeedEvent, FeedEventReader, SnapshotEvent, UniverseHistory
+from .feed_replay import (
+    BatchEndEvent,
+    FeedEvent,
+    FeedEventReader,
+    SnapshotEvent,
+    UniverseHistory,
+)
 from .operator import Operator
 from .operator_storage import OperatorRun, OperatorStore
 from .replay import settings_fingerprint
@@ -55,6 +61,8 @@ def _drive(operator: Operator, events) -> int:
     for event in events:
         if isinstance(event, SnapshotEvent):
             operator.on_snapshot(event.snapshot, write_state=False)
+        elif isinstance(event, BatchEndEvent):
+            operator.on_batch_end(event.at, write_state=False)
         else:
             operator.on_verification(event.key, event.state, event.at, write_state=False)
         count += 1

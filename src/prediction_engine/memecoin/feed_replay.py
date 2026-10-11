@@ -7,6 +7,8 @@ Live and replay must see the same observations in the same order, so this module
   never emitted them in this range); inside a batch only requested addresses count, the first item per
   address wins, the SOL/USDC reference updates the rate BEFORE the batch's pools are emitted, unusable items and the
   reference itself are never emitted, and a pool whose base token is not its pinned mint is dropped;
+- a batch that emitted at least one pool ends with a `BatchEndEvent` at its receipt time (live: `on_batch_end`),
+  after its pools and before its state changes;
 - a `watch_state` row (written by `Feed._notify` before its callback) is a verification-state change.
 The universe at an instant comes from the stored photos in both modes (`UniverseHistory`).
 """
@@ -46,7 +48,14 @@ class StateEvent:
     at: datetime
 
 
-FeedEvent = SnapshotEvent | StateEvent
+@dataclass(frozen=True)
+class BatchEndEvent:
+    """Every emitted pool of one DexScreener batch has been handed over (live: `Feed(on_batch_end=...)`)."""
+    snapshot_id: int
+    at: datetime
+
+
+FeedEvent = SnapshotEvent | StateEvent | BatchEndEvent
 
 
 def _ts(value: datetime) -> str:
@@ -96,7 +105,7 @@ class FeedEventReader:
                                  datetime.fromisoformat(row["received_timestamp"]))
         yield from self._flush(batch)
 
-    def _flush(self, batch: list) -> Iterator[SnapshotEvent]:
+    def _flush(self, batch: list) -> Iterator[SnapshotEvent | BatchEndEvent]:
         first: dict[str, tuple[int, PoolSnapshot | None]] = {}
         for row in batch:
             address = row["pool_address"]
@@ -107,13 +116,17 @@ class FeedEventReader:
         reference = first.get(self._reference)
         if reference is not None and reference[1] is not None:
             self.sol_usd.update(reference[1])             # the reference first: same-batch pools use this rate
+        last: SnapshotEvent | None = None
         for address, (snapshot_id, snapshot) in first.items():
             if snapshot is None or address == self._reference:
                 continue
             expected = self._mint_of.get((snapshot.network, address))
             if expected is not None and snapshot.token_address != expected:
                 continue
-            yield SnapshotEvent(snapshot_id, snapshot)
+            last = SnapshotEvent(snapshot_id, snapshot)
+            yield last
+        if last is not None:                              # like the live feed: only after at least one emitted pool
+            yield BatchEndEvent(last.snapshot_id, last.snapshot.received_timestamp)
 
 
 class UniverseHistory:

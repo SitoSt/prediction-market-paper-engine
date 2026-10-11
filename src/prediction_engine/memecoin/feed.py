@@ -54,6 +54,7 @@ class Feed:
                  open_positions: Callable[[], set[PoolKey]] = lambda: set(),
                  on_snapshot: Callable[[PoolSnapshot], None] | None = None,
                  on_verification: Callable[[PoolKey, VerifyState, datetime], None] | None = None,
+                 on_batch_end: Callable[[datetime], None] | None = None,
                  clock=_utcnow, budget: RateBudget | None = None, logger=None):
         self._settings, self._clock = settings, clock
         self.budget = budget or RateBudget(settings.dex_requests_per_minute, settings.rate_limit_cooldown_seconds)
@@ -61,6 +62,7 @@ class Feed:
         self._snapshots = SnapshotRepository(database)
         self._store = FeedRepository(database)
         self._open_positions, self._on_snapshot, self._on_verification = open_positions, on_snapshot, on_verification
+        self._on_batch_end = on_batch_end
         self._logger = logger or logging.getLogger("prediction_engine.memecoin")
         self.scheduler = WatchScheduler(settings)
         self.verifier = Verifier(settings)
@@ -348,6 +350,8 @@ class Feed:
                 continue
             seen.add(key)
             self._emit(snapshot)
+        if seen:                                             # every pool of the batch is in: the replay marks it too
+            self._call(self._on_batch_end, received)
         self.scheduler.mark_attempt(batch.pools, received)
         pools = [key for key in batch.pools if key[1] != reference]
         if not reference_usable and any(key not in seen for key in pools):
@@ -420,10 +424,13 @@ class Feed:
             self._notify(key, after, now)
 
     def _emit(self, snapshot: PoolSnapshot) -> None:
-        if self._on_snapshot is None:
+        self._call(self._on_snapshot, snapshot)
+
+    def _call(self, callback, *args) -> None:
+        if callback is None:
             return
         try:
-            self._on_snapshot(snapshot)
+            callback(*args)
         except (sqlite3.Error, CallbackFatal):
             raise                                            # storage faults and operator faults stop the feed
         except Exception as error:  # noqa: BLE001 - the feed must outlive provider and callback faults
