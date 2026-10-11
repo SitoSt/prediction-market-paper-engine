@@ -19,7 +19,7 @@ from decimal import Decimal
 from prediction_engine.config import MemecoinSettings
 
 from .models import ZERO, MemeTrade, PoolSnapshot, usd
-from .plan import PlanState, TradePlan, build_plan
+from .plan import PlanState, TradePlan, build_plan, evaluate_plan
 from .simulator import SimConfig, is_unsellable, quote_buy, quote_sell
 from .storage import TradeRepository
 from .strategy import Enter, MemeStrategy, OpenPosition
@@ -106,6 +106,7 @@ class MemeEngineV2:
         self._expire_stale_buys(snapshot.received_timestamp)
         self._execute_due(snapshot, key)
         self._last[key] = snapshot
+        self._observe_positions(snapshot, key)
         held = [position.view() for position in self._positions.values() if position.key == key]
         for action in self._strategy.on_snapshot(snapshot, held):
             if isinstance(action, Enter):
@@ -191,6 +192,8 @@ class MemeEngineV2:
             self._pending.remove(order)
             if order.kind == "buy":
                 self._execute_buy(order, snapshot)
+            else:
+                self._execute_sell(order, snapshot)
 
     def _execute_buy(self, order: _Pending, snapshot: PoolSnapshot) -> None:
         self._reserved -= self._need
@@ -223,6 +226,54 @@ class MemeEngineV2:
         self._record(self._trade(
             "buy", "filled", order.key, order.position_id, quantity=quote.quantity, usd_amount=quote.usd_amount,
             price_usd=quote.price_usd, fee_usd=quote.fee_usd, network_fee_usd=self._fee * rate,
+            impact=quote.impact, reason=order.reason, decided_at=order.decided_at, executed_at=now,
+        ), rate)
+
+    def _observe_positions(self, snapshot: PoolSnapshot, key: PoolKey) -> None:
+        """Update each held position's peak and queue the exit its plan calls for (filled on the next observation)."""
+        now = snapshot.received_timestamp
+        for position in self._positions.values():
+            if position.key != key or position.exit_pending or position.stuck:
+                continue
+            position.state.observe(snapshot.price_usd)
+            decision = evaluate_plan(position.plan, position.state, snapshot.price_usd, now)
+            if decision is None:
+                continue
+            position.exit_pending = True
+            self._pending.append(_Pending(
+                "sell", key, position.position_id, now, now + self._latency, decision.kind, snapshot.price_usd,
+                fraction=decision.fraction, level_usd=decision.level_usd,
+            ))
+
+    def _execute_sell(self, order: _Pending, snapshot: PoolSnapshot) -> None:
+        position = self._positions[order.position_id]
+        now = snapshot.received_timestamp
+        rate = self._rate(snapshot)
+        if is_unsellable(order.key[0], order.key[1], self._sim):
+            position.stuck = True
+            self._record(self._trade(
+                "sell", "rejected", order.key, order.position_id, quantity=position.quantity, usd_amount=ZERO,
+                reason="unsellable", decided_at=order.decided_at, executed_at=now,
+            ), rate)
+            return
+        quantity = position.quantity * order.fraction
+        quote = quote_sell(snapshot, quantity, self._sim)
+        proceeds_usd = quote.usd_amount
+        if order.level_usd is not None:
+            proceeds_usd = min(proceeds_usd, quantity * order.level_usd * (ONE - self._sim.dex_fee_rate))
+        self.cash_sol += proceeds_usd / rate - self._fee
+        position.quantity -= quantity
+        if order.fraction == ONE:
+            self.cash_sol += position.deposit_sol
+            self.locked_sol -= position.deposit_sol
+            del self._positions[order.position_id]
+            self._last_exit[order.key] = now
+        else:
+            position.state.partial_done = True
+            position.exit_pending = False
+        self._record(self._trade(
+            "sell", "filled", order.key, order.position_id, quantity=quantity, usd_amount=proceeds_usd,
+            price_usd=proceeds_usd / quantity, fee_usd=quote.fee_usd, network_fee_usd=self._fee * rate,
             impact=quote.impact, reason=order.reason, decided_at=order.decided_at, executed_at=now,
         ), rate)
 

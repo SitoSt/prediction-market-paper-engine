@@ -145,3 +145,87 @@ def test_pending_buys_without_a_later_snapshot_expire_and_release_cash():
     trades = run(engine, [snap("a", 0), snap("b", 5000)])
     assert reasons(trades) == ["no_snapshot_after_latency", "session_ended_before_execution"]
     assert engine.cash_sol == Decimal("0.2")
+
+
+def sells(trades):
+    return [t for t in trades if t.side == "sell" and t.status == "filled"]
+
+
+def test_stop_loss_gap_down_fills_at_the_observed_worse_price():
+    engine = make_engine()
+    trades = run(engine, [snap(at=0), snap(at=5), snap(at=10, price="0.85"), snap(at=20, price="0.60")])
+    sell = only(trades, "sell", "filled")
+    assert sell.reason == "stop_loss"
+    assert sell.price_usd == pytest.approx(Decimal("0.60"), rel=Decimal("0.001"))
+
+
+def test_protective_sell_never_fills_better_than_its_level():
+    engine = make_engine()
+    trades = run(engine, [snap(at=0), snap(at=5), snap(at=10, price="0.89"), snap(at=20, price="0.97")])
+    sell = only(trades, "sell", "filled")
+    plan = engine.plans[sell.position_id]
+    assert sell.usd_amount == pytest.approx(sell.quantity * plan.stop_price_usd)
+    assert sell.usd_amount < sell.quantity * Decimal("0.97")
+
+
+def test_protective_ceiling_counts_the_dex_fee():
+    engine = make_engine(dex_fee_rate=0.005)
+    trades = run(engine, [snap(at=0), snap(at=5), snap(at=10, price="0.89"), snap(at=20, price="0.97")])
+    sell = only(trades, "sell", "filled")
+    stop = engine.plans[sell.position_id].stop_price_usd
+    assert sell.usd_amount == pytest.approx(sell.quantity * stop * Decimal("0.995"))
+
+
+def test_partial_then_trailing_stop_close_the_position_in_two_steps():
+    engine = make_engine()
+    trades = run(engine, [
+        snap(at=0), snap(at=5), snap(at=10, price="1.16"), snap(at=20, price="1.20"),
+        snap(at=30, price="1.30"), snap(at=40, price="1.15"), snap(at=50, price="1.14"),
+    ])
+    first, second = sells(trades)
+    assert [first.reason, second.reason] == ["partial", "trailing_stop"]
+    assert second.quantity == pytest.approx(first.quantity)
+    assert [t for t in trades if t.side == "mark"] == []
+    assert engine.cash_sol > Decimal("0.2")
+
+
+def test_break_even_stop_after_the_partial():
+    engine = make_engine()
+    trades = run(engine, [
+        snap(at=0), snap(at=5), snap(at=10, price="1.16"), snap(at=20, price="1.17"),
+        snap(at=30, price="0.99"), snap(at=40, price="0.98"),
+    ])
+    assert [t.reason for t in sells(trades)] == ["partial", "break_even_stop"]
+
+
+def test_cap_sells_everything_without_a_floor():
+    engine = make_engine()
+    trades = run(engine, [snap(at=0), snap(at=5), snap(at=10, price="1.60"), snap(at=20, price="1.55")])
+    sell = only(trades, "sell", "filled")
+    assert sell.reason == "cap"
+    assert sell.price_usd == pytest.approx(Decimal("1.55"), rel=Decimal("0.001"))
+
+
+def test_max_hold_exits_after_24_hours():
+    engine = make_engine()
+    trades = run(engine, [snap(at=0), snap(at=5), snap(at=86405), snap(at=86410)])
+    assert only(trades, "sell", "filled").reason == "max_hold"
+
+
+def test_reentry_in_the_same_pool_waits_for_the_cooldown():
+    engine = make_engine()
+    trades = run(engine, [
+        snap(at=0), snap(at=5), snap(at=10, price="0.85"), snap(at=20, price="0.84"),
+        snap(at=30, price="0.84"), snap(at=86430), snap(at=86440),
+    ])
+    buys = [t for t in trades if t.side == "buy"]
+    assert [t.status for t in buys] == ["filled", "filled"]
+    assert buys[1].executed_at == snap(at=86440).received_timestamp
+
+
+def test_cash_effects_in_sol_reconcile_after_a_full_close_with_fees_and_deposit():
+    engine = make_engine(dex_fee_rate=0.005, network_fee_sol=0.0002, account_deposit_sol=0.00149)
+    trades = run(engine, [snap(at=0), snap(at=5), snap(at=10, price="0.85"), snap(at=20, price="0.84")])
+    assert engine.locked_sol == 0
+    effect = sum(t.cash_effect for t in trades) / RATE
+    assert engine.cash_sol - Decimal("0.2") == pytest.approx(effect, abs=Decimal("1e-12"))
