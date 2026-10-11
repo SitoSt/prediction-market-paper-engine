@@ -17,6 +17,13 @@ def _ts(value: datetime) -> str:
     return value.astimezone(UTC).isoformat()
 
 
+def is_collapse(passed: int, previous_passed: int | None) -> bool:
+    """A photo that passed nobody, or fewer than half of a previous photo that had at least ten passers."""
+    if passed == 0:
+        return True
+    return previous_passed is not None and previous_passed >= 10 and passed * 2 < previous_passed
+
+
 class PhotoRow(NamedTuple):
     photo_id: int
     taken_at: datetime
@@ -69,6 +76,17 @@ class FeedRepository:
         if row is None:
             return None
         return PhotoRow(row["photo_id"], datetime.fromisoformat(row["taken_at"]), row["tokens_seen"], row["tokens_passed"])
+
+    def last_good_photo(self) -> PhotoRow | None:
+        """The newest photo that is not a collapse relative to the photo applied before it (oldest first walk)."""
+        good: PhotoRow | None = None
+        rows = self.database.connection.execute("SELECT * FROM universe_photos ORDER BY taken_at, photo_id")
+        for row in rows:
+            photo = PhotoRow(row["photo_id"], datetime.fromisoformat(row["taken_at"]), row["tokens_seen"],
+                             row["tokens_passed"])
+            if not is_collapse(photo.tokens_passed, good.tokens_passed if good else None):
+                good = photo
+        return good
 
     def passed_mints(self, photo_id: int) -> list[str]:
         rows = self.database.connection.execute(

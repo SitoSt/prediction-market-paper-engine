@@ -13,7 +13,7 @@ from prediction_engine.storage import Database
 
 from . import addresses as _addresses
 from .coverage import coverage_for_day
-from .feed_storage import FeedRepository
+from .feed_storage import FeedRepository, is_collapse
 from .http import RateLimitedError
 from .models import PoolSnapshot
 from .normalize import DEX_SOURCE, parse_dexscreener_pair
@@ -22,12 +22,13 @@ from .secondary import SecondaryResult, SecondaryStatus
 from .storage import SnapshotRepository
 from .universe import evaluate_token, rule_description
 from .verification import Verifier, VerifyState
-from .watch import PoolKey, RateBudget, SolUsdTracker, WatchScheduler
+from .watch import Batch, PoolKey, RateBudget, SolUsdTracker, WatchScheduler
 
 NETWORK = "solana"
 IDLE_SECONDS = 2.0
 ERROR_WAIT_SECONDS = 5.0
 UNIVERSE_RETRY_SECONDS = 300.0
+COLLAPSE_RETRY_SECONDS = 3600.0
 REQUEST_SOURCE = "dexscreener_request"
 VERIFICATION_SOURCE = "verification"
 
@@ -62,12 +63,14 @@ class Feed:
         self.stats: Counter[str] = Counter()
         self._mint_of: dict[PoolKey, str] = {}
         self._invalid_seen: set[PoolKey] = set()
+        self._last_reference_at: datetime | None = None
         self.scheduler.restore(self._store.load_watches())
         self._started = False
         self._next_refresh: datetime | None = None
         self._passed: list[str] = []
         self._pending: list[list[str]] = []
         self._photo_id: int | None = None
+        self._good_passed: int | None = None            # passers of the photo the universe came from
         self._coverage_day: date | None = None
 
     def start(self) -> None:
@@ -78,10 +81,14 @@ class Feed:
         if latest is None:
             self._next_refresh = now                        # no photo yet: take one immediately
         else:
-            self._photo_id = latest.photo_id
-            self._passed = self._store.passed_mints(latest.photo_id)
-            self._apply_universe()
-            self._next_refresh = latest.taken_at + timedelta(seconds=self._settings.universe_refresh_seconds)
+            good = self._store.last_good_photo()            # a collapsed photo (schema drift) is evidence, not a universe
+            if good is not None:
+                self._photo_id, self._good_passed = good.photo_id, good.tokens_passed
+                self._passed = self._store.passed_mints(good.photo_id)
+                self._apply_universe()
+            refresh = COLLAPSE_RETRY_SECONDS if good is None or good.photo_id != latest.photo_id \
+                else self._settings.universe_refresh_seconds
+            self._next_refresh = latest.taken_at + timedelta(seconds=refresh)
         self._pending = []
         self._coverage_day = now.date()
         self._started = True
@@ -118,6 +125,8 @@ class Feed:
             if self._pending:
                 return await self._pin_step(now)
             if batch is None:
+                if self._reference_due(now):
+                    return await self._fetch(Batch((), False), now)      # the SOL/USD rate must not go stale
                 return IDLE_SECONDS
             return await self._fetch(batch, now)
         except (asyncio.CancelledError, sqlite3.Error):
@@ -136,6 +145,10 @@ class Feed:
                 self._invalid_seen.add(key)
                 self.stats["invalid_address"] += 1
         return valid
+
+    def _reference_due(self, now: datetime) -> bool:
+        last = self._last_reference_at
+        return last is None or now - last >= timedelta(seconds=self._settings.sweep_interval_seconds)
 
     async def run(self, stop_event: asyncio.Event, wait=_real_wait) -> None:
         while not stop_event.is_set():
@@ -189,7 +202,13 @@ class Feed:
             self.stats["universe_errors"] += 1
             self._logger.warning("event=feed_universe_error error_type=%s", type(error).__name__)
             return None
-        self._photo_id = photo_id
+        if is_collapse(len(raw_by_mint), self._good_passed):
+            self.stats["universe_collapse"] += 1            # keep the previous universe and pins; the photo stays as evidence
+            self._next_refresh = now + timedelta(seconds=COLLAPSE_RETRY_SECONDS)
+            self._logger.warning("event=feed_universe_collapse passed=%d previous=%d", len(raw_by_mint),
+                                 self._good_passed or 0)
+            return photo_id
+        self._photo_id, self._good_passed = photo_id, len(raw_by_mint)
         self._passed = sorted(raw_by_mint)
         self._pending = [self._passed[i:i + MAX_PER_CALL] for i in range(0, len(self._passed), MAX_PER_CALL)]
         self._next_refresh = now + timedelta(seconds=self._settings.universe_refresh_seconds)
@@ -303,6 +322,7 @@ class Feed:
             if address == reference:
                 self.sol_usd.update(snapshot)
                 reference_usable = True
+                self._last_reference_at = received
                 continue
             key = (NETWORK, address)
             expected = self._mint_of.get(key) or self.scheduler.watch(key).mint

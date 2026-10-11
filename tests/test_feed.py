@@ -255,9 +255,9 @@ async def test_watch_state_is_persisted_after_each_batch(tmp_path):
     stored = FeedRepository(db).load_watches()[POOL_A]
     assert stored.last_attempt == NOW and stored.last_seen == NOW and stored.mint == "mintA"
     clock.advance(10)
-    second, _, _, _ = make_feed(tmp_path, dex_script=[], db=db, clock=clock)
+    second, _, _, _ = make_feed(tmp_path, dex_script=[[ref_item()]], db=db, clock=clock)
     assert second.scheduler.watch(POOL_A).last_seen == NOW
-    assert await second.step() == 2.0 and second._dex.requests == []
+    assert await second.step() == 0.0 and second._dex.requests == [[REF]]      # poolA is not due: only the reference
 
 
 @pytest.mark.asyncio
@@ -464,10 +464,10 @@ async def test_a_jupiter_failure_keeps_the_old_universe_and_retries_later(tmp_pa
 @pytest.mark.asyncio
 async def test_a_malformed_jupiter_payload_is_counted_and_retried_in_five_minutes(tmp_path):
     jupiter = FakeJupiter([ValueError("unexpected Jupiter payload"), [jup("mintA")]])
-    feed, db, _, clock = make_feed(tmp_path, universe=False, jupiter=jupiter, dex_script=[],
+    feed, db, _, clock = make_feed(tmp_path, universe=False, jupiter=jupiter, dex_script=[[ref_item()]],
                                    gecko=FakeGecko(pools={"mintA": "poolA"}))
     feed.start()
-    assert await feed.step() == 2.0                                # nothing to sweep, loop keeps going
+    assert await feed.step() == 0.0                                # nothing to sweep but the reference; loop keeps going
     assert feed.stats["universe_errors"] == 1 and feed.stats["errors"] == 0
     assert db.connection.execute("SELECT COUNT(*) FROM universe_photos").fetchone()[0] == 0
     clock.advance(301)
@@ -540,7 +540,7 @@ async def test_a_failure_after_the_fetch_while_saving_the_photo_is_counted_and_n
 
     monkeypatch.setattr(FeedRepository, "save_photo", broken)
     jupiter = FakeJupiter([[jup("mintA")], [jup("mintA")]])
-    feed, _, _, clock = make_feed(tmp_path, universe=False, jupiter=jupiter, dex_script=[])
+    feed, _, _, clock = make_feed(tmp_path, universe=False, jupiter=jupiter, dex_script=[[ref_item()]] * 3)
     feed.start()
     await feed.step()
     assert feed.stats["universe_errors"] == 1 and feed.stats["errors"] == 0
@@ -912,3 +912,113 @@ async def test_invalid_addresses_never_reach_a_dexscreener_url(tmp_path):
     await feed.step()
     assert feed._dex.requests == [[pool, good]]
     assert feed.stats["invalid_address"] == 2
+
+
+# ---- Jupiter schema drift must not empty the universe (final review, group 3) ----
+
+def seed_mixed_photo(database, taken_at, passing, failing, pins=None):
+    """A stored photo: `passing` tokens pass the rule, `failing` tokens fail it (liquidity far too low)."""
+    settings = MemecoinSettings()
+    repo = FeedRepository(database)
+    tokens = {m: jup(m) for m in passing} | {m: jup(m, liquidity=10) for m in failing}
+    photo_id = repo.save_photo(taken_at, [evaluate_token(t, taken_at, settings) for t in tokens.values()],
+                               {m: tokens[m] for m in passing}, rule_description(settings))
+    for mint, pool in (pins or {}).items():
+        repo.pin(mint, "solana", pool, photo_id, taken_at)
+    return photo_id
+
+
+def ten_mints():
+    return [f"mint{i}" for i in range(10)]
+
+
+def ten_pins():
+    return {m: "p" + m[1:] for m in ten_mints()}
+
+
+def photo_count(db):
+    return db.connection.execute("SELECT COUNT(*) FROM universe_photos").fetchone()[0]
+
+
+@pytest.mark.asyncio
+async def test_a_photo_where_every_token_fails_is_stored_but_keeps_the_old_sweep(tmp_path, caplog):
+    import logging
+
+    db, clock = Database.open(tmp_path / "m.db"), Clock()
+    seed_mixed_photo(db, NOW - timedelta(hours=7), ten_mints(), [], ten_pins())
+    drifted = [jup(f"x{i}", liquidity=10) for i in range(70)]                  # a renamed field: all 70 fail by one reason
+    jupiter = FakeJupiter([drifted, drifted, [jup(m) for m in ten_mints()]])
+    feed, _, _, _ = make_feed(tmp_path, universe=False, db=db, clock=clock, jupiter=jupiter, gecko=FakeGecko(),
+                              dex_script=[[ref_item()]] * 5)
+    feed.start()
+    feed._logger = logging.getLogger("pe_test_collapse")          # the project logger may be non-propagating
+    with caplog.at_level(logging.WARNING, logger="pe_test_collapse"):
+        await feed.step()
+    assert photo_count(db) == 2 and feed.stats["universe_collapse"] == 1       # the evidence is stored
+    assert "event=feed_universe_collapse passed=0 previous=10" in caplog.text
+    assert len(feed._mint_of) == 10 and not feed.pins_pending                  # the old universe stays, no pins queued
+    assert set(ten_pins().values()) <= set(feed._dex.requests[0])             # the old pools are still swept
+    clock.advance(3598)
+    await feed.step()
+    assert jupiter.calls == 1                                                  # the retry is in one hour, not six
+    clock.advance(3)
+    await feed.step()
+    assert jupiter.calls == 2 and feed.stats["universe_collapse"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("passing, collapsed", [(4, True), (5, False), (6, False)])
+async def test_a_photo_with_less_than_half_of_the_previous_passers_is_a_collapse(tmp_path, passing, collapsed):
+    db, clock = Database.open(tmp_path / "m.db"), Clock()
+    seed_mixed_photo(db, NOW - timedelta(hours=7), ten_mints(), [], ten_pins())
+    tokens = [jup(m) for m in ten_mints()[:passing]] + [jup(m, liquidity=10) for m in ten_mints()[passing:]]
+    feed, _, _, _ = make_feed(tmp_path, universe=False, db=db, clock=clock, jupiter=FakeJupiter([tokens]),
+                              gecko=FakeGecko(), dex_script=[[ref_item()]] * 3)
+    feed.start()
+    assert await feed.refresh_universe() is not None and photo_count(db) == 2
+    assert (feed.stats["universe_collapse"] == 1) is collapsed
+    assert feed.pins_pending is (not collapsed)
+
+
+@pytest.mark.asyncio
+async def test_start_after_a_collapsed_photo_uses_the_earlier_photo(tmp_path):
+    db, clock = Database.open(tmp_path / "m.db"), Clock()
+    seed_mixed_photo(db, NOW - timedelta(hours=3), ten_mints(), [], ten_pins())
+    seed_mixed_photo(db, NOW - timedelta(hours=2), [], [f"x{i}" for i in range(30)])           # 0 passers
+    seed_mixed_photo(db, NOW - timedelta(minutes=30), ten_mints()[:3], ten_mints()[3:])      # 3 of 10: below half
+    jupiter = FakeJupiter([[jup(m) for m in ten_mints()]])
+    feed, _, _, _ = make_feed(tmp_path, universe=False, db=db, clock=clock, jupiter=jupiter, gecko=FakeGecko(),
+                              dex_script=[[ref_item()]])
+    feed.start()
+    assert len(feed._mint_of) == 10                                           # the 10-passer photo, with its pins
+    await feed.step()
+    assert jupiter.calls == 0                                                 # latest photo + 1 h is not yet due
+    clock.advance(1799)
+    await feed.step()
+    assert jupiter.calls == 0
+    clock.advance(1)
+    await feed.step()
+    assert jupiter.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_start_with_only_collapsed_photos_has_an_empty_universe(tmp_path):
+    db = Database.open(tmp_path / "m.db")
+    seed_mixed_photo(db, NOW - timedelta(hours=1), [], ["a", "b"])
+    feed, _, _, _ = make_feed(tmp_path, universe=False, db=db, jupiter=FakeJupiter([]), dex_script=[])
+    feed.start()
+    assert feed._mint_of == {}
+
+
+@pytest.mark.asyncio
+async def test_the_reference_is_still_polled_every_sweep_interval_with_nothing_else_to_watch(tmp_path):
+    feed, _, snaps, clock = make_feed(tmp_path, universe=False, dex_script=[[ref_item("100")], [ref_item("110")]])
+    assert await feed.step() == 0.0 and feed._dex.requests == [[REF]]
+    assert feed.sol_usd(make_snapshot(at=0)) == Decimal(100)
+    clock.advance(200)
+    assert await feed.step() == 2.0 and len(feed._dex.requests) == 1          # not yet a sweep interval later
+    clock.advance(101)
+    await feed.step()
+    assert feed._dex.requests == [[REF], [REF]] and snaps == []
+    assert feed.sol_usd(make_snapshot(at=301)) == Decimal(110)
+    assert feed.scheduler.watches([("solana", REF)]) == []                    # no watch, no miss for anyone
