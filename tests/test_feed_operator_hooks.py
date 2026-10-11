@@ -122,3 +122,49 @@ async def test_a_batch_end_follows_the_emitted_pools_and_precedes_their_state_ch
     feed._clock.advance(400)
     await feed.step()                                            # nothing emitted: no batch end
     assert ("batch", NOW + timedelta(seconds=400)) not in calls
+
+
+def _fail_watch_state_rows(feed, monkeypatch, state=None):
+    original = feed._snapshots.append
+
+    def append(network, pool, source, received, raw):
+        if source == "watch_state" and (state is None or raw["state"] == state):
+            raise sqlite3.OperationalError("disk full")
+        return original(network, pool, source, received, raw)
+
+    monkeypatch.setattr(feed._snapshots, "append", append)
+
+
+def _stored_state(database, key):
+    from prediction_engine.memecoin.feed_storage import FeedRepository
+
+    watch = FeedRepository(database).load_watches().get(key)
+    return None if watch is None else watch.state
+
+
+@pytest.mark.asyncio
+async def test_a_second_source_state_change_is_never_saved_without_its_watch_state_row(tmp_path, monkeypatch):
+    feed, db, _, clock = make_feed(tmp_path, dex_script=[[ref_item()]] * 4, universe=False,
+                                   open_pools=lambda: {HELD}, gecko=FakeGecko([DEAD, DEAD]))
+    for _ in range(3):
+        await feed.step()
+        clock.advance(31)
+    clock.advance(1800)
+    _fail_watch_state_rows(feed, monkeypatch, "dead_confirmed")
+    with pytest.raises(sqlite3.OperationalError):
+        await feed.step()
+    assert _stored_state(db, HELD) is not VerifyState.DEAD_CONFIRMED
+
+
+@pytest.mark.asyncio
+async def test_a_lone_failure_miss_is_never_saved_without_its_watch_state_row(tmp_path, monkeypatch):
+    from prediction_engine.memecoin.watch import Batch
+
+    feed, db, _, _ = make_feed(tmp_path, dex_script=[], universe=False, open_pools=lambda: {HELD})
+    feed.scheduler.mark_failure([HELD], NOW)
+    feed._last_reference_at = NOW + timedelta(seconds=30)      # the reference answered after that failure
+    before = feed.scheduler.watch(HELD).state
+    _fail_watch_state_rows(feed, monkeypatch)
+    with pytest.raises(sqlite3.OperationalError):
+        feed._lone_failure_miss(Batch((HELD,), True), NOW + timedelta(seconds=60))
+    assert _stored_state(db, HELD) in (None, before)

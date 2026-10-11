@@ -21,7 +21,7 @@ from .pins import MAX_PER_CALL, pin_tokens
 from .secondary import SecondaryResult, SecondaryStatus
 from .storage import SnapshotRepository
 from .universe import evaluate_token, rule_description
-from .verification import Verifier, VerifyState
+from .verification import PoolWatch, Verifier, VerifyState
 from .watch import WSOL, Batch, PoolKey, RateBudget, SolUsdTracker, WatchScheduler
 
 NETWORK = "solana"
@@ -398,12 +398,13 @@ class Feed:
             result = results.get(watch.pool_address) or SecondaryResult(SecondaryStatus.UNAVAILABLE)
             before = watch.state
             after = self.verifier.secondary(watch, result, now)
-            self._store.save_watch(watch)
             recorded[watch.pool_address] = {
                 "status": result.status.value, "liquidity_usd": result.liquidity_usd,
                 "price_usd": None if result.price_usd is None else str(result.price_usd), "state": after.value}
             if after is not before:
-                self._notify(key, after, now)
+                self._notify(key, after, now, save=watch)
+            else:
+                self._store.save_watch(watch)
         self._snapshots.append(NETWORK, "batch", VERIFICATION_SOURCE, now, {"results": recorded})
 
     def _lone_failure_miss(self, batch, now: datetime) -> None:
@@ -419,9 +420,10 @@ class Feed:
         watch = self.scheduler.watch(key)
         before = watch.state
         after = self.verifier.primary(watch, False, now)
-        self._store.save_watch(watch)
         if after is not before:
-            self._notify(key, after, now)
+            self._notify(key, after, now, save=watch)
+        else:
+            self._store.save_watch(watch)
 
     def _emit(self, snapshot: PoolSnapshot) -> None:
         self._call(self._on_snapshot, snapshot)
@@ -437,9 +439,12 @@ class Feed:
             self.stats["callback_errors"] += 1
             self._logger.warning("event=feed_callback_error error_type=%s", type(error).__name__)
 
-    def _notify(self, key: PoolKey, state: VerifyState, at: datetime) -> None:
-        """Raw first: the state change is recorded (replay reads it) before any callback sees it."""
+    def _notify(self, key: PoolKey, state: VerifyState, at: datetime, *, save: PoolWatch | None = None) -> None:
+        """Raw first: the state change is recorded (replay reads it) before the watch carrying it is saved (`save`)
+        and before any callback sees it, so a failed write never leaves a saved state without its row."""
         self._snapshots.append(key[0], key[1], WATCH_STATE_SOURCE, at, {"state": state.value})
+        if save is not None:
+            self._store.save_watch(save)
         if self._on_verification is None:
             return
         try:
