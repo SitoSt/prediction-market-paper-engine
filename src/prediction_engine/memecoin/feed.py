@@ -22,7 +22,7 @@ from .secondary import SecondaryResult, SecondaryStatus
 from .storage import SnapshotRepository
 from .universe import evaluate_token, rule_description
 from .verification import Verifier, VerifyState
-from .watch import Batch, PoolKey, RateBudget, SolUsdTracker, WatchScheduler
+from .watch import WSOL, Batch, PoolKey, RateBudget, SolUsdTracker, WatchScheduler
 
 NETWORK = "solana"
 IDLE_SECONDS = 2.0
@@ -64,6 +64,7 @@ class Feed:
         self._mint_of: dict[PoolKey, str] = {}
         self._invalid_seen: set[PoolKey] = set()
         self._last_reference_at: datetime | None = None
+        self._last_reference_try: datetime | None = None
         self.scheduler.restore(self._store.load_watches())
         self._started = False
         self._next_refresh: datetime | None = None
@@ -126,6 +127,7 @@ class Feed:
                 return await self._pin_step(now)
             if batch is None:
                 if self._reference_due(now):
+                    self._last_reference_try = now           # an unusable answer must not turn into a request per second
                     return await self._fetch(Batch((), False), now)      # the SOL/USD rate must not go stale
                 return IDLE_SECONDS
             return await self._fetch(batch, now)
@@ -147,7 +149,7 @@ class Feed:
         return valid
 
     def _reference_due(self, now: datetime) -> bool:
-        last = self._last_reference_at
+        last = max((t for t in (self._last_reference_at, self._last_reference_try) if t is not None), default=None)
         return last is None or now - last >= timedelta(seconds=self._settings.sweep_interval_seconds)
 
     async def run(self, stop_event: asyncio.Event, wait=_real_wait) -> None:
@@ -286,6 +288,7 @@ class Feed:
         addresses = list(dict.fromkeys([pool for _, pool in batch.pools] + [reference]))
         requested = set(addresses)
         self.budget.record(now)
+        self._snapshots.append(NETWORK, "batch", REQUEST_SOURCE, now, {"addresses": addresses})     # before the request
         try:
             items = await self._dex.pairs(addresses)
         except RateLimitedError:
@@ -303,26 +306,29 @@ class Feed:
         received = self._clock()
         seen: set[PoolKey] = set()
         reference_usable = False
-        processed: set[str] = set()
+        first: dict[str, dict] = {}
         for item in items if isinstance(items, list) else []:
             if not isinstance(item, dict):
                 continue
             address = item.get("pairAddress")
             if not isinstance(address, str) or address not in requested:
                 continue
-            self._snapshots.append(NETWORK, address, DEX_SOURCE, received, item)     # raw first
+            self._snapshots.append(NETWORK, address, DEX_SOURCE, received, item)     # raw first: every returned item
             self.stats["snapshots"] += 1
-            if address in processed:
-                continue                                     # duplicate: recorded above, processed once (first wins)
-            processed.add(address)
-            snapshot = parse_dexscreener_pair(item, received)
+            first.setdefault(address, item)                  # duplicate: recorded above, processed once (first wins)
+        parsed = {address: parse_dexscreener_pair(item, received) for address, item in first.items()}
+        reference_snapshot = parsed.get(reference)
+        if reference_snapshot is not None:                   # the reference goes first: same-batch pools use this rate
+            if not self.sol_usd.plausible(reference_snapshot.price_usd) and reference_snapshot.token_address == WSOL:
+                self.stats["reference_implausible"] += 1
+            elif self.sol_usd.update(reference_snapshot):
+                reference_usable = True
+                self._last_reference_at = received
+        for address, snapshot in parsed.items():
             if snapshot is None:
                 self.stats["unusable_item"] += 1
                 continue
             if address == reference:
-                self.sol_usd.update(snapshot)
-                reference_usable = True
-                self._last_reference_at = received
                 continue
             key = (NETWORK, address)
             expected = self._mint_of.get(key) or self.scheduler.watch(key).mint

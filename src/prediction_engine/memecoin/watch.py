@@ -17,6 +17,7 @@ from .verification import PoolWatch
 PoolKey = tuple[str, str]
 BATCH_CAPACITY = 29                      # 30 pairs per DexScreener call, one slot is the SOL/USDC reference pair
 WSOL = "So11111111111111111111111111111111111111112"
+SOL_PRICE_BAND = (Decimal(1), Decimal(100000))      # USD; outside this a "SOL price" is a provider fault, not a rate
 
 
 class RateBudget:
@@ -139,15 +140,23 @@ class SolUsdTracker:
         self._times: list[datetime] = []
         self._prices: list[Decimal] = []
 
-    def update(self, snapshot: PoolSnapshot) -> None:
+    @staticmethod
+    def plausible(price: Decimal) -> bool:
+        return SOL_PRICE_BAND[0] <= price <= SOL_PRICE_BAND[1]
+
+    def update(self, snapshot: PoolSnapshot) -> bool:
+        """True when the price was recorded; False when it was ignored (foreign pair, straggler or implausible)."""
         if snapshot.token_address != WSOL:
-            return                                              # an inverted or foreign pair must never set the rate
+            return False                                        # an inverted or foreign pair must never set the rate
+        if not self.plausible(snapshot.price_usd):
+            return False
         if self._times and snapshot.received_timestamp < self._times[-1]:
-            return                                              # references arrive in order; ignore stragglers
+            return False                                        # references arrive in order; ignore stragglers
         self._times.append(snapshot.received_timestamp)
         self._prices.append(snapshot.price_usd)
         if len(self._times) > self._keep:
             del self._times[:-self._keep], self._prices[:-self._keep]
+        return True
 
     def __call__(self, snapshot: PoolSnapshot) -> Decimal:
         index = bisect_right(self._times, snapshot.received_timestamp) - 1

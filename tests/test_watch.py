@@ -179,3 +179,11 @@ def test_a_success_clears_the_failure_so_the_pool_rejoins_normal_batches():
     scheduler.mark_attempt([key("a")], at(5))
     scheduler.mark_attempt([key("b")], at(5))
     assert len(scheduler.next_batch(at(400), set()).pools) == 2
+
+
+@pytest.mark.parametrize("price, kept", [("1", True), ("100000", True), ("0.99", False), ("100001", False),
+                                          ("0.0001", False), ("1000000000", False)])
+def test_the_tracker_keeps_only_a_plausible_sol_price(price, kept):
+    tracker = SolUsdTracker(timedelta(seconds=900))
+    assert tracker.update(ref(price, 0)) is kept
+    assert tracker(make_snapshot(at=1)) == (Decimal(price) if kept else Decimal(0))

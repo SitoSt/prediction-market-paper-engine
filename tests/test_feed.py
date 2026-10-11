@@ -823,7 +823,7 @@ async def test_three_pools_alive_in_gecko_but_never_seen_cost_one_call_per_round
     absent = {"p0", "p1", "p2"}
 
     def answer(addresses):
-        return [dex_item(a, base=WSOL if a == REF else "m" + a[1:]) for a in addresses if a not in absent]
+        return [ref_item() if a == REF else dex_item(a, base="m" + a[1:]) for a in addresses if a not in absent]
 
     feed = Feed(settings, dex=FnDex(answer), gecko=gecko, jupiter=None, database=db, clock=clock)
     feed.use_universe({f"m{i}": f"p{i}" for i in range(66)})
@@ -840,7 +840,7 @@ async def test_a_partial_outage_of_66_pools_stays_inside_the_daily_cap_with_one_
     clock, db = Clock(), Database.open(tmp_path / "m.db")
     settings = MemecoinSettings()
     gecko, http = real_gecko(db, clock, settings)
-    feed = Feed(settings, dex=FnDex(lambda a: [dex_item(REF, base=WSOL)]), gecko=gecko, jupiter=None, database=db,
+    feed = Feed(settings, dex=FnDex(lambda a: [ref_item()]), gecko=gecko, jupiter=None, database=db,
                 clock=clock)
     feed.use_universe({f"m{i}": f"p{i}" for i in range(66)})
     worst = await simulate(feed, clock, 24, http)
@@ -859,7 +859,7 @@ async def test_a_poison_pool_cannot_starve_the_other_pools(tmp_path):
     def answer(addresses):
         if "bad" in addresses:
             raise ValueError("400 Bad Request")
-        return [dex_item(a, base=WSOL if a == REF else "m" + a[1:]) for a in addresses]
+        return [ref_item() if a == REF else dex_item(a, base="m" + a[1:]) for a in addresses]
 
     dex = FnDex(answer)
     stamps = []
@@ -887,7 +887,7 @@ async def test_an_open_pool_whose_batch_failed_is_polled_again_without_the_pool_
     def answer(addresses):
         if "bad" in addresses:
             raise ValueError("400")
-        return [dex_item(a, base=WSOL if a == REF else "mheld") for a in addresses]
+        return [ref_item() if a == REF else dex_item(a, base="mheld") for a in addresses]
 
     clock, db = Clock(), Database.open(tmp_path / "m.db")
     dex = FnDex(answer)
@@ -1022,3 +1022,80 @@ async def test_the_reference_is_still_polled_every_sweep_interval_with_nothing_e
     assert feed._dex.requests == [[REF], [REF]] and snaps == []
     assert feed.sol_usd(make_snapshot(at=301)) == Decimal(110)
     assert feed.scheduler.watches([("solana", REF)]) == []                    # no watch, no miss for anyone
+
+
+# ---- raw-first completeness and ordering (final review, group 4) ----
+
+@pytest.mark.asyncio
+async def test_the_request_is_recorded_before_it_is_sent_and_survives_a_failure(tmp_path):
+    seen = {}
+
+    class Spy(FnDex):
+        async def pairs(self, addresses):
+            seen["rows_at_call"] = rows(db, "dexscreener_request")
+            raise OSError("down")
+
+    clock, db = Clock(), Database.open(tmp_path / "m.db")
+    feed = Feed(MemecoinSettings(), dex=Spy(lambda a: []), gecko=FakeGecko(), jupiter=None, database=db, clock=clock)
+    feed.use_universe({"mintA": "poolA"})
+    await feed.step()
+    assert seen["rows_at_call"] == [("batch", "dexscreener_request", {"addresses": ["poolA", REF]})]
+    assert rows(db, "dexscreener_request") == seen["rows_at_call"]            # the failed request is still on record
+
+
+@pytest.mark.asyncio
+async def test_a_request_row_precedes_its_item_rows_and_never_counts_as_coverage(tmp_path):
+    feed, db, _, _ = make_feed(tmp_path, dex_script=[[dex_item("poolA", base="mintA"), ref_item()]])
+    await feed.step()
+    order = [(r["pool_address"], r["source"]) for r in db.connection.execute(
+        "SELECT * FROM meme_snapshots ORDER BY snapshot_id")]
+    assert order == [("batch", "dexscreener_request"), ("poolA", "dexscreener"), (REF, "dexscreener")]
+    start, end = NOW - timedelta(hours=1), NOW + timedelta(hours=1)
+    times = FeedRepository(db).snapshot_times("solana", ["batch", "poolA"], start, end)
+    assert times[("solana", "batch")] == [] and len(times[("solana", "poolA")]) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_new_sources_are_invisible_to_the_parsers_and_the_v1_replay(tmp_path):
+    from prediction_engine.memecoin.normalize import parse_snapshot
+    from prediction_engine.memecoin.replay import load_snapshots
+
+    gecko = FakeGecko([SecondaryResult(SecondaryStatus.ALIVE, 5000.0, Decimal(1))])
+    feed, db, _, clock = make_feed(tmp_path, dex_script=[[ref_item()]] * 3, universe=False, open_pools=lambda: {HELD},
+                                   gecko=gecko)
+    for _ in range(3):
+        await feed.step()
+        clock.advance(31)
+    assert rows(db, "dexscreener_request") and rows(db, "verification")
+    for source in ("dexscreener_request", "verification"):
+        assert parse_snapshot(source, rows(db, source)[0][2], "solana", NOW) is None
+    assert list(load_snapshots(db, NOW - timedelta(days=1), NOW + timedelta(days=1))) == []
+
+
+@pytest.mark.asyncio
+async def test_the_reference_is_processed_before_any_pool_of_the_same_response(tmp_path):
+    seen = []
+    feed, db, _, _ = make_feed(tmp_path, dex_script=[[dex_item("poolA", base="mintA"), ref_item("123")]])
+    feed._on_snapshot = lambda snapshot: seen.append(feed.sol_usd(snapshot))
+    await feed.step()
+    assert seen == [Decimal(123)]                                              # the pool came first in the response
+    assert [p for p, _, _ in rows(db)] == ["poolA", REF]                       # raw order is still the response order
+
+
+@pytest.mark.asyncio
+async def test_all_raw_rows_are_written_before_the_first_callback_runs(tmp_path):
+    seen = []
+    feed, db, _, _ = make_feed(tmp_path, dex_script=[[dex_item("poolA", base="mintA"), ref_item()]])
+    feed._on_snapshot = lambda snapshot: seen.append(len(rows(db)))
+    await feed.step()
+    assert seen == [2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("price", ["0.0001", "1e9", "0", "100001", "0.99"])
+async def test_an_implausible_sol_price_never_becomes_the_rate_and_is_counted(tmp_path, price):
+    feed, _, snaps, _ = make_feed(tmp_path, dex_script=[[dex_item("poolA", base="mintA"), ref_item(price)]])
+    await feed.step()
+    assert feed.sol_usd(make_snapshot(at=0)) == Decimal(0)
+    assert feed.stats["reference_implausible"] == (0 if price == "0" else 1)    # a zero price is simply unusable
+    assert len(snaps) == 1                                                     # the pool itself is still recorded and emitted

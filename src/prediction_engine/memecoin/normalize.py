@@ -99,6 +99,11 @@ def _number(value: object) -> float | None:
         return None
 
 
+def _sane(value: Decimal) -> bool:
+    """Provider numbers are untrusted: reject absurd magnitudes (same bound as the CoinGecko parser)."""
+    return value.is_finite() and (value == 0 or abs(value.adjusted()) <= 30)
+
+
 def _count(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
@@ -145,6 +150,9 @@ def parse_dexscreener_pair(item: object, received: datetime) -> PoolSnapshot | N
         return None
     if price is None or price <= 0 or liquidity is None or liquidity < 0:
         return None
+    fdv = _number(item.get("fdv"))
+    if not _sane(price) or not _sane(Decimal(str(liquidity))) or (fdv is not None and not _sane(Decimal(str(fdv)))):
+        return None
     if isinstance(created_ms, bool) or not isinstance(created_ms, int) or created_ms <= 0:
         return None
     windows: dict[str, PoolWindow] = {}
@@ -158,7 +166,6 @@ def parse_dexscreener_pair(item: object, received: datetime) -> PoolSnapshot | N
         if window is not None:
             windows[key] = window
     quote = item.get("quoteToken") if isinstance(item.get("quoteToken"), dict) else {}
-    fdv = _number(item.get("fdv"))
     try:
         return PoolSnapshot(
             network="solana", pool_address=address, token_address=token,

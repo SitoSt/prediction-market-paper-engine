@@ -132,3 +132,19 @@ def test_missing_symbols_fall_back_to_addresses_in_the_name():
     item["baseToken"].pop("symbol")
     item["quoteToken"].pop("symbol")
     assert parse_dexscreener_pair(item, NOW).name == "MintA/So11111111111111111111111111111111111111112"
+
+
+@pytest.mark.parametrize("change", [
+    {"priceUsd": "1e999999"}, {"priceUsd": "1e-999999"}, {"priceUsd": "1e31"}, {"priceUsd": "1e-31"},
+    {"liquidity": {"usd": 1e308}}, {"liquidity": {"usd": 1e31}}, {"fdv": 1e308}, {"fdv": 1e31},
+])
+def test_numbers_outside_the_sane_range_make_the_pair_unusable_and_never_raise(change):
+    item = dex_item()
+    item.update(change)
+    assert parse_dexscreener_pair(item, NOW) is None
+
+
+def test_numbers_at_the_edge_of_the_range_are_accepted():
+    item = dex_item(price="1e-30", liquidity=0.0)
+    item["fdv"] = 1e30
+    assert parse_dexscreener_pair(item, NOW) is not None
