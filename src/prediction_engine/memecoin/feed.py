@@ -7,21 +7,25 @@ import logging
 import sqlite3
 from collections import Counter
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from prediction_engine.storage import Database
 
+from .coverage import coverage_for_day
 from .feed_storage import FeedRepository
 from .http import RateLimitedError
 from .models import PoolSnapshot
 from .normalize import DEX_SOURCE, parse_dexscreener_pair
+from .pins import MAX_PER_CALL, pin_tokens
 from .storage import SnapshotRepository
+from .universe import evaluate_token, rule_description
 from .verification import Verifier, VerifyState
 from .watch import PoolKey, RateBudget, SolUsdTracker, WatchScheduler
 
 NETWORK = "solana"
 IDLE_SECONDS = 2.0
 ERROR_WAIT_SECONDS = 5.0
+UNIVERSE_RETRY_SECONDS = 300.0
 
 
 def _utcnow() -> datetime:
@@ -54,6 +58,28 @@ class Feed:
         self.stats: Counter[str] = Counter()
         self._mint_of: dict[PoolKey, str] = {}
         self.scheduler.restore(self._store.load_watches())
+        self._started = False
+        self._next_refresh: datetime | None = None
+        self._passed: list[str] = []
+        self._pending: list[list[str]] = []
+        self._photo_id: int | None = None
+        self._coverage_day: date | None = None
+
+    def start(self) -> None:
+        """Resume from storage and schedule: universe refresh, pins, watch state, coverage day. No network."""
+        now = self._clock()
+        self.scheduler.restore(self._store.load_watches())
+        latest = self._store.latest_photo()
+        if latest is None:
+            self._next_refresh = now                        # no photo yet: take one immediately
+        else:
+            self._photo_id = latest.photo_id
+            self._passed = self._store.passed_mints(latest.photo_id)
+            self._apply_universe()
+            self._next_refresh = latest.taken_at + timedelta(seconds=self._settings.universe_refresh_seconds)
+        self._pending = []
+        self._coverage_day = now.date()
+        self._started = True
 
     def use_universe(self, pins: dict[str, str]) -> None:
         """mint -> pinned pool address. Replaces the sweep set; keeps watch state of pools that stay."""
@@ -66,10 +92,18 @@ class Feed:
         """One scheduling decision, at most one DexScreener call. Only cancellation escapes."""
         try:
             now = self._clock()
+            if self._started:
+                self._roll_coverage(now)
+                if self._next_refresh is not None and now >= self._next_refresh:
+                    await self.refresh_universe()           # Jupiter is not on the DexScreener budget
             wait = self.budget.wait_seconds(now)
             if wait > 0:
                 return min(wait, 60.0)
             batch = self.scheduler.next_batch(now, self._open_positions())
+            if batch is not None and batch.has_open:
+                return await self._fetch(batch, now)        # open positions beat everything
+            if self._pending:
+                return await self._pin_step(now)
             if batch is None:
                 return IDLE_SECONDS
             return await self._fetch(batch, now)
@@ -97,6 +131,89 @@ class Feed:
                 await wait(stop_event, delay)
             else:
                 await asyncio.sleep(0)
+
+    async def refresh_universe(self) -> int | None:
+        """Take a photo of the Jupiter list and queue its passers for pinning. Returns the photo id, None on failure."""
+        now = self._clock()
+        try:
+            tokens = await self._jupiter.verified_tokens()
+            evaluations, raw_by_mint = {}, {}
+            for token in tokens:
+                if not isinstance(token, dict):
+                    continue
+                evaluation = evaluate_token(token, now, self._settings)
+                if not evaluation.mint or evaluation.mint in evaluations:
+                    continue                                 # no id, or a repeated id: the first record wins
+                evaluations[evaluation.mint] = evaluation
+                if evaluation.passed:
+                    raw_by_mint[evaluation.mint] = token
+        except (asyncio.CancelledError, sqlite3.Error):
+            raise
+        except Exception as error:  # noqa: BLE001 - a bad Jupiter answer must not stop the feed
+            self.stats["universe_errors"] += 1
+            self._next_refresh = now + timedelta(seconds=UNIVERSE_RETRY_SECONDS)
+            self._logger.warning("event=feed_universe_error error_type=%s", type(error).__name__)
+            return None
+        photo_id = self._store.save_photo(now, list(evaluations.values()), raw_by_mint,
+                                          rule_description(self._settings))      # stored even if pinning fails later
+        self._photo_id = photo_id
+        self._passed = sorted(raw_by_mint)
+        self._pending = [self._passed[i:i + MAX_PER_CALL] for i in range(0, len(self._passed), MAX_PER_CALL)]
+        self._next_refresh = now + timedelta(seconds=self._settings.universe_refresh_seconds)
+        self.stats["photos"] += 1
+        if not self._pending:
+            self._apply_universe()
+        return photo_id
+
+    def _apply_universe(self) -> None:
+        pins = self._store.pins()
+        self.use_universe({mint: pins[mint].pool_address for mint in self._passed if mint in pins})
+
+    async def _pin_step(self, now: datetime) -> float:
+        """One chunk: one CoinGecko call plus at most one DexScreener call, charged to the DexScreener budget."""
+        chunk = self._pending.pop(0)
+        self.budget.record(now)
+        try:
+            report = await pin_tokens(self._gecko, self._dex, self._store, chunk, photo_id=self._photo_id, now=now,
+                                      min_liquidity_usd=self._settings.universe_min_liquidity_usd,
+                                      received=self._clock())
+        except (asyncio.CancelledError, sqlite3.Error):
+            raise
+        except Exception as error:  # noqa: BLE001 - the chunk is dropped and retried at the next photo
+            self.stats["pin_errors"] += 1
+            if isinstance(error, RateLimitedError):
+                self.budget.penalize(now)
+            self._logger.warning("event=feed_pin_error error_type=%s", type(error).__name__)
+            self._finish_pins()
+            return ERROR_WAIT_SECONDS
+        if report.skipped_cap:
+            self.stats["pin_skipped_cap"] += 1
+            self._pending = []                               # the monthly cap is spent: retry at the next photo
+        self.stats["pinned"] += len(report.pinned)
+        self.stats["unpinnable"] += len(report.unpinnable)
+        self.stats["pin_changed"] += len(report.changed)
+        self._finish_pins()
+        return 0.0
+
+    def _finish_pins(self) -> None:
+        if not self._pending:
+            self._apply_universe()
+
+    def _roll_coverage(self, now: datetime) -> None:
+        today = now.date()
+        if self._coverage_day is None or today <= self._coverage_day:
+            return
+        self._coverage_day = today
+        day = today - timedelta(days=1)
+        if self._store.coverage_stored(day) or self._photo_id is None:
+            return
+        pins = self._store.pins()
+        pools = sorted({pins[mint].pool_address for mint in self._passed if mint in pins})
+        start = datetime(day.year, day.month, day.day, tzinfo=UTC)
+        slot, max_age = self._settings.coverage_slot_seconds, self._settings.coverage_max_age_seconds
+        times = self._store.snapshot_times(NETWORK, pools, start - timedelta(seconds=max_age), start + timedelta(days=1))
+        expected, covered = coverage_for_day(times, day, slot, max_age)
+        self._store.save_coverage(day, expected, covered, len(pools), now)
 
     async def _fetch(self, batch, now: datetime) -> float:
         reference = self._settings.reference_sol_pool

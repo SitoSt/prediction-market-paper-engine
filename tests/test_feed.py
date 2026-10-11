@@ -1,5 +1,5 @@
 import json
-from datetime import timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -8,8 +8,11 @@ from memecoin_helpers import NOW, dex_item, make_snapshot
 from prediction_engine.config import MemecoinSettings
 from prediction_engine.memecoin.feed import Feed
 from prediction_engine.memecoin.feed_storage import FeedRepository
+from prediction_engine.memecoin.gecko import CapReached, PoolChoice
 from prediction_engine.memecoin.http import RateLimitedError
 from prediction_engine.memecoin.secondary import SecondaryResult, SecondaryStatus
+from prediction_engine.memecoin.storage import SnapshotRepository
+from prediction_engine.memecoin.universe import evaluate_token, rule_description
 from prediction_engine.memecoin.verification import VerifyState
 from prediction_engine.memecoin.watch import WSOL
 from prediction_engine.storage import Database
@@ -45,9 +48,23 @@ class FakeDex:
 
 
 class FakeGecko:
-    def __init__(self, results=()):
+    def __init__(self, results=(), pools=None, top_error=None):
         self.results = list(results)
         self.calls = []
+        self.pools = pools                      # mint -> pool address; None means "p" + mint tail
+        self.top_error = top_error
+        self.pool_calls = []
+
+    async def top_pools(self, mints):
+        self.pool_calls.append(list(mints))
+        if self.top_error is not None:
+            raise self.top_error
+        found = {}
+        for mint in mints:
+            pool = self.pools.get(mint) if self.pools is not None else "p" + mint[1:]
+            if pool is not None:
+                found[mint] = PoolChoice(mint, pool, Decimal(100000), True)
+        return found
 
     async def check_pool(self, pool):
         self.calls.append(pool)
@@ -58,11 +75,25 @@ def ref_item(price="100"):
     return dex_item(REF, base=WSOL, price=price)
 
 
-def make_feed(tmp_path, *, dex_script, open_pools=lambda: set(), gecko=None, universe=True, db=None, clock=None):
+class FakeJupiter:
+    def __init__(self, script):
+        self.script = list(script)
+        self.calls = 0
+
+    async def verified_tokens(self):
+        self.calls += 1
+        response = self.script.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+def make_feed(tmp_path, *, dex_script, open_pools=lambda: set(), gecko=None, universe=True, db=None, clock=None,
+              jupiter=None):
     database = db or Database.open(tmp_path / "m.db")
     clock = clock or Clock()
     snaps, verifications = [], []
-    feed = Feed(MemecoinSettings(), dex=FakeDex(dex_script), gecko=gecko or FakeGecko(), jupiter=None, database=database,
+    feed = Feed(MemecoinSettings(), dex=FakeDex(dex_script), gecko=gecko or FakeGecko(), jupiter=jupiter, database=database,
                 open_positions=open_pools, on_snapshot=snaps.append,
                 on_verification=lambda key, state: verifications.append((key, state)), clock=clock)
     if universe:
@@ -354,3 +385,257 @@ async def test_a_non_sqlite_error_inside_the_step_is_still_swallowed(tmp_path):
     feed._on_snapshot = bad
     feed._dex.script = [[dex_item("poolA", base="mintA"), ref_item()]]
     assert await feed.step() == 0.0 and feed.stats["callback_errors"] == 1
+
+
+# ---- universe refresh, pinning, restart and coverage (Task 10) ----
+
+OLD = "2026-01-01T00:00:00Z"
+
+
+def jup(mint, liquidity=500000, volume=400000, created=OLD):
+    return {"id": mint, "symbol": mint.upper(), "liquidity": liquidity, "firstPool": {"createdAt": created},
+            "stats24h": {"buyVolume": volume / 2, "sellVolume": volume / 2},
+            "audit": {"mintAuthorityDisabled": True, "freezeAuthorityDisabled": True}, "tags": []}
+
+
+def pin_rows(database):
+    return {r["mint"]: r["pool_address"] for r in database.connection.execute("SELECT * FROM universe_pins")}
+
+
+def seed_photo(database, taken_at, mints, pins):
+    """A stored photo whose tokens all pass, plus pins mint -> pool."""
+    settings = MemecoinSettings()
+    repo = FeedRepository(database)
+    photo_id = repo.save_photo(taken_at, [evaluate_token(jup(m), taken_at, settings) for m in mints],
+                               {m: jup(m) for m in mints}, rule_description(settings))
+    for mint, pool in pins.items():
+        repo.pin(mint, "solana", pool, photo_id, taken_at)
+    return photo_id
+
+
+async def settle(feed, clock, steps):
+    """Run steps, moving the clock past the one-second dex budget between them."""
+    for _ in range(steps):
+        await feed.step()
+        clock.advance(1)
+
+
+@pytest.mark.asyncio
+async def test_refresh_stores_the_photo_pins_new_tokens_and_updates_the_sweep(tmp_path):
+    bad = jup("mintC", liquidity=10)
+    jupiter = FakeJupiter([[None, "junk", jup("mintA"), jup("mintB"), bad]])
+    gecko = FakeGecko(pools={"mintA": "poolA", "mintB": "poolB"})
+    pin_items = [dex_item("poolA", base="mintA"), dex_item("poolB", base="mintB")]
+    feed, db, _, clock = make_feed(tmp_path, universe=False, jupiter=jupiter, gecko=gecko,
+                                   dex_script=[pin_items, [*pin_items, ref_item()]])
+    feed.start()
+    await settle(feed, clock, 2)
+    photo = db.connection.execute("SELECT * FROM universe_photos").fetchall()
+    assert len(photo) == 1 and (photo[0]["tokens_seen"], photo[0]["tokens_passed"]) == (3, 2)
+    assert json.loads(photo[0]["rule_json"]) == rule_description(MemecoinSettings())
+    assert db.connection.execute("SELECT COUNT(*) FROM universe_evaluations").fetchone()[0] == 3
+    assert db.connection.execute("SELECT COUNT(*) FROM universe_raw").fetchone()[0] == 2
+    assert pin_rows(db) == {"mintA": "poolA", "mintB": "poolB"}
+    assert gecko.pool_calls == [["mintA", "mintB"]] and jupiter.calls == 1
+    assert feed._dex.requests == [["poolA", "poolB"], ["poolA", "poolB", REF]]
+    assert feed.scheduler.watch(POOL_A).mint == "mintA"
+
+
+@pytest.mark.asyncio
+async def test_a_jupiter_failure_keeps_the_old_universe_and_retries_later(tmp_path):
+    jupiter = FakeJupiter([OSError("down"), []])
+    feed, _, _, clock = make_feed(tmp_path, jupiter=jupiter, dex_script=[[dex_item("poolA", base="mintA"), ref_item()]])
+    feed.start()
+    await feed.step()
+    assert feed.stats["universe_errors"] == 1 and feed.stats["errors"] == 0
+    assert feed._dex.requests == [["poolA", REF]]                  # the old universe is still swept
+    clock.advance(299)
+    await feed.step()
+    assert jupiter.calls == 1                                      # not before five minutes
+    clock.advance(2)
+    await feed.step()
+    assert jupiter.calls == 2 and feed.stats["universe_errors"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_jupiter_payload_is_counted_and_retried_in_five_minutes(tmp_path):
+    jupiter = FakeJupiter([ValueError("unexpected Jupiter payload"), [jup("mintA")]])
+    feed, db, _, clock = make_feed(tmp_path, universe=False, jupiter=jupiter, dex_script=[],
+                                   gecko=FakeGecko(pools={"mintA": "poolA"}))
+    feed.start()
+    assert await feed.step() == 2.0                                # nothing to sweep, loop keeps going
+    assert feed.stats["universe_errors"] == 1 and feed.stats["errors"] == 0
+    assert db.connection.execute("SELECT COUNT(*) FROM universe_photos").fetchone()[0] == 0
+    clock.advance(301)
+    feed._dex.script = [[dex_item("poolA", base="mintA")]]
+    await feed.step()
+    assert jupiter.calls == 2
+    assert db.connection.execute("SELECT COUNT(*) FROM universe_photos").fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_restart_does_not_retake_the_photo_early_and_reloads_pins(tmp_path):
+    items = [dex_item("poolA", base="mintA"), dex_item("poolB", base="mintB")]
+    first, db, _, clock = make_feed(tmp_path, universe=False, jupiter=FakeJupiter([[jup("mintA"), jup("mintB")]]),
+                                    gecko=FakeGecko(pools={"mintA": "poolA", "mintB": "poolB"}),
+                                    dex_script=[items, [*items, ref_item()]])
+    first.start()
+    await settle(first, clock, 2)
+    clock.advance(3600)
+    jupiter = FakeJupiter([])
+    second, _, _, _ = make_feed(tmp_path, universe=False, jupiter=jupiter, db=db, clock=clock,
+                                dex_script=[[*items, ref_item()]])
+    second.start()
+    await second.step()
+    assert jupiter.calls == 0 and second.stats["universe_errors"] == 0
+    assert second._dex.requests == [["poolA", "poolB", REF]]
+    assert second.scheduler.watch(POOL_A).mint == "mintA"
+    clock.advance(21600 - 3600 - 2)                                # now the photo is exactly one refresh period old
+    second._jupiter = FakeJupiter([[jup("mintA")]])
+    await second.step()
+    assert second._jupiter.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_restart_with_no_photo_refreshes_immediately(tmp_path):
+    jupiter = FakeJupiter([[]])
+    feed, db, _, _ = make_feed(tmp_path, universe=False, jupiter=jupiter, dex_script=[])
+    feed.start()
+    await feed.step()
+    assert jupiter.calls == 1 and FeedRepository(db).latest_photo().tokens_seen == 0
+
+
+@pytest.mark.asyncio
+async def test_a_token_that_leaves_the_list_stays_watched_while_a_position_is_open(tmp_path):
+    held = {"keys": set()}
+    items = [dex_item("poolA", base="mintA"), dex_item("poolB", base="mintB")]
+    gecko = FakeGecko(pools={"mintA": "poolA", "mintB": "poolB"})
+    jupiter = FakeJupiter([[jup("mintA"), jup("mintB")], [jup("mintB")]])
+    feed, db, _, clock = make_feed(
+        tmp_path, universe=False, jupiter=jupiter, gecko=gecko, open_pools=lambda: set(held["keys"]),
+        dex_script=[items, [*items, ref_item()], [*items, ref_item()], [dex_item("poolA", base="mintA"), ref_item()],
+                    [dex_item("poolB", base="mintB"), ref_item()]])
+    feed.start()
+    await settle(feed, clock, 2)                                   # photo 1, pins, first sweep
+    clock.advance(21600)
+    held["keys"] = {POOL_A}
+    await feed.step()                                              # photo 2 taken; the open position goes first
+    assert jupiter.calls == 2 and feed._dex.requests[-1] == ["poolA", "poolB", REF]
+    assert len(gecko.pool_calls) == 1                              # tier 0 beat the pending pin chunk
+    clock.advance(1)
+    await feed.step()                                              # now the pin chunk (mintB only) is resolved
+    assert gecko.pool_calls[-1] == ["mintB"]
+    assert pin_rows(db)["mintA"] == "poolA"                        # the pin outlives the photo
+    clock.advance(30)
+    await feed.step()
+    assert feed._dex.requests[-1] == ["poolA", REF]                # open position stays tier 0, poolB not yet due
+    held["keys"] = set()
+    clock.advance(301)
+    await feed.step()
+    assert feed._dex.requests[-1] == ["poolB", REF]                # the departed token left the sweep
+
+
+@pytest.mark.asyncio
+async def test_unpinnable_tokens_are_left_out_of_the_sweep_and_recorded(tmp_path):
+    jupiter = FakeJupiter([[jup("mintA"), jup("mintB")]])
+    gecko = FakeGecko(pools={"mintA": "poolA", "mintB": None})
+    feed, db, _, clock = make_feed(tmp_path, universe=False, jupiter=jupiter, gecko=gecko,
+                                   dex_script=[[dex_item("poolA", base="mintA")], [dex_item("poolA", base="mintA"), ref_item()]])
+    feed.start()
+    await settle(feed, clock, 2)
+    assert pin_rows(db) == {"mintA": "poolA"}
+    events = [(r["mint"], r["event"], json.loads(r["detail_json"])) for r in
+              db.connection.execute("SELECT * FROM universe_pin_events")]
+    assert events == [("mintB", "unpinnable", {"reason": "no_top_pool"})]
+    assert feed._dex.requests[-1] == ["poolA", REF]
+    assert feed.stats["unpinnable"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_reached_monthly_cap_leaves_pins_for_the_next_photo(tmp_path):
+    db = Database.open(tmp_path / "m.db")
+    clock = Clock()
+    seed_photo(db, NOW - timedelta(hours=7), ["mintA"], {"mintA": "poolA"})
+    gecko = FakeGecko(top_error=CapReached("cap"))
+    feed, _, _, _ = make_feed(tmp_path, universe=False, db=db, clock=clock, gecko=gecko,
+                              jupiter=FakeJupiter([[jup("mintA"), jup("mintB")]]),
+                              dex_script=[[dex_item("poolA", base="mintA"), ref_item()]])
+    feed.start()
+    await settle(feed, clock, 3)
+    assert feed.stats["pin_skipped_cap"] == 1 and feed.stats["pin_errors"] == 0
+    assert gecko.pool_calls == [["mintA", "mintB"]]
+    assert pin_rows(db) == {"mintA": "poolA"}
+    assert feed._dex.requests == [["poolA", REF]]                  # the pinned pool keeps being swept, no pin dex call
+
+
+@pytest.mark.asyncio
+async def test_a_pin_chunk_that_fails_is_dropped_and_the_other_chunks_continue(tmp_path):
+    mints = [f"m{i:02d}" for i in range(31)]
+    gecko = FakeGecko()
+    feed, db, _, clock = make_feed(
+        tmp_path, universe=False, jupiter=FakeJupiter([[jup(m) for m in mints]]), gecko=gecko,
+        dex_script=[OSError("down"), [dex_item("p30", base="m30")]])
+    feed.start()
+    assert await feed.step() == 5.0                                # refresh + the failing first chunk
+    assert feed.stats["pin_errors"] == 1 and feed.stats["errors"] == 0
+    clock.advance(5)
+    await feed.step()                                              # the second chunk still resolves
+    assert [len(c) for c in gecko.pool_calls] == [30, 1]
+    assert pin_rows(db) == {"m30": "p30"}
+    assert len(feed._dex.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_storage_error_during_the_refresh_propagates(tmp_path, monkeypatch):
+    import sqlite3
+
+    def broken(*args, **kwargs):
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(FeedRepository, "save_photo", broken)
+    feed, _, _, _ = make_feed(tmp_path, universe=False, jupiter=FakeJupiter([[jup("mintA")]]), dex_script=[])
+    feed.start()
+    with pytest.raises(sqlite3.OperationalError):
+        await feed.step()
+
+
+@pytest.mark.asyncio
+async def test_coverage_row_is_written_once_at_the_day_rollover(tmp_path):
+    db = Database.open(tmp_path / "m.db")
+    clock = Clock()
+    seed_photo(db, NOW, ["mintA"], {"mintA": "poolA"})
+    snapshots = SnapshotRepository(db)
+    day_start = datetime(2026, 10, 9, tzinfo=UTC)
+    for index in range(144, 289):                                  # 12:00 until midnight, every five minutes
+        snapshots.append("solana", "poolA", "dexscreener", day_start + timedelta(seconds=300 * index), {"i": index})
+    snapshots.append("solana", "elsewhere", "dexscreener", day_start + timedelta(hours=13), {"x": 1})
+    feed, _, _, _ = make_feed(tmp_path, universe=False, db=db, clock=clock, jupiter=FakeJupiter([]),
+                              dex_script=[[dex_item("poolA", base="mintA"), ref_item()]] * 4)
+    feed.start()
+    await feed.step()
+    assert db.connection.execute("SELECT COUNT(*) FROM feed_coverage").fetchone()[0] == 0
+    clock.now = datetime(2026, 10, 10, 0, 0, 5, tzinfo=UTC)
+    await feed.step()
+    row = dict(db.connection.execute("SELECT * FROM feed_coverage").fetchone())
+    assert (row["day"], row["expected"], row["covered"], row["pools"]) == ("2026-10-09", 288, 145, 1)
+    computed = row["computed_at"]
+    clock.advance(600)
+    await feed.step()
+    assert [dict(r) for r in db.connection.execute("SELECT * FROM feed_coverage")] == [row]
+    assert computed == row["computed_at"]
+
+
+@pytest.mark.asyncio
+async def test_a_restart_never_overwrites_a_day_that_is_already_stored(tmp_path):
+    db = Database.open(tmp_path / "m.db")
+    clock = Clock()
+    clock.now = datetime(2026, 10, 10, 0, 0, 5, tzinfo=UTC)
+    seed_photo(db, clock.now, ["mintA"], {"mintA": "poolA"})
+    FeedRepository(db).save_coverage(date(2026, 10, 9), 288, 7, 1, NOW)
+    feed, _, _, _ = make_feed(tmp_path, universe=False, db=db, clock=clock, jupiter=FakeJupiter([]),
+                              dex_script=[[dex_item("poolA", base="mintA"), ref_item()]])
+    feed.start()
+    feed._coverage_day = date(2026, 10, 9)                         # as if the previous run had stopped yesterday
+    await feed.step()
+    rows_ = [dict(r) for r in db.connection.execute("SELECT * FROM feed_coverage")]
+    assert [(r["day"], r["covered"]) for r in rows_] == [("2026-10-09", 7)]

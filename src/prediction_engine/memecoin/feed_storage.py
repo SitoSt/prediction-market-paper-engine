@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import NamedTuple
 
 from prediction_engine.storage import Database
@@ -131,3 +131,30 @@ class FeedRepository:
                 last_secondary_status=None if status is None else SecondaryStatus(status),
                 secondary_checks=row["secondary_checks"])
         return watches
+
+    def coverage_stored(self, day: date) -> bool:
+        row = self.database.connection.execute("SELECT 1 FROM feed_coverage WHERE day = ?", (day.isoformat(),)).fetchone()
+        return row is not None
+
+    def save_coverage(self, day: date, expected: int, covered: int, pools: int, computed_at: datetime) -> None:
+        """One row per UTC day, written once: a stored day is never overwritten."""
+        self.database.connection.execute(
+            "INSERT OR IGNORE INTO feed_coverage(day, expected, covered, pools, computed_at) VALUES (?, ?, ?, ?, ?)",
+            (day.isoformat(), expected, covered, pools, _ts(computed_at)))
+
+    def snapshot_times(self, network: str, pools: list[str], start: datetime, end: datetime,
+                       source: str = "dexscreener") -> dict[tuple[str, str], list[datetime]]:
+        """Raw-row receive times per pool in [start, end], ascending. Every requested pool has an entry."""
+        times: dict[tuple[str, str], list[datetime]] = {(network, pool): [] for pool in pools}
+        unique = sorted(set(pools))
+        for offset in range(0, len(unique), 500):
+            chunk = unique[offset:offset + 500]
+            marks = ",".join("?" for _ in chunk)
+            rows = self.database.connection.execute(
+                f"""SELECT pool_address, received_timestamp FROM meme_snapshots
+                    WHERE network = ? AND source = ? AND received_timestamp >= ? AND received_timestamp <= ?
+                    AND pool_address IN ({marks}) ORDER BY received_timestamp, snapshot_id""",
+                (network, source, _ts(start), _ts(end), *chunk))
+            for row in rows:
+                times[(network, row["pool_address"])].append(datetime.fromisoformat(row["received_timestamp"]))
+        return times
