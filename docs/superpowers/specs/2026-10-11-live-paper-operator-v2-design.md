@@ -47,7 +47,16 @@ fuentes de datos (GeckoTerminal; DexScreener solo para verificar)
 - **Nivel 0, posiciones abiertas** (unión de todas las carteras): consulta directa cada ~30 s, antes que cualquier otra cosa. Cabe en una petición `pools/multi` (hasta 30 pools) por ciclo.
 - **Nivel 1, candidatos** (pools que pasan elegibilidad o tienen señal): muestreo denso hasta que caduque su ventana de uso (tiempo máximo del plan).
 - **Nivel 2, resto descubierto:** muestreo ralo. **Sin expulsión por tope**: se elimina la regla actual (`max_tracked_pools = 300`, que se llenaba en la primera hora).
-- **Presupuesto de peticiones:** gestor de ritmo compartido por nivel (el nivel 0 nunca se queda sin cupo), con enfriamiento tras 429. Límite real de GeckoTerminal **sin verificar** (medido ≈4,7 peticiones válidas/min); se mide y se fija en el plan.
+- **Presupuesto de peticiones:** gestor de ritmo compartido por nivel (el nivel 0 nunca se queda sin cupo), con enfriamiento tras 429. Los niveles 0 y 1 comparten endpoint (`pools/multi`, hasta 30 pools por petición y por red), así que se agrupan en las mismas peticiones. Cuentas a la cadencia prevista:
+
+  | Concepto | Peticiones/min |
+  |---|---|
+  | Descubrimiento (`new_pools`, 1/min por red) | 2 (1 si solo Solana) |
+  | Posiciones abiertas, cada 30 s (≤30 pools por red) | 2 por red con posiciones |
+  | Candidatos en denso, cada 60 s | 1 por cada 30 candidatos y red |
+  | **Total típico** | **≈4–6** |
+
+  El único ritmo medido es **≈4,7 válidas/min**, pero se midió desde un Mac que se dormía y con 429 constantes; el límite real puede ser mayor y **no está verificado**. Regla escrita de antemano: el plan B **mide el límite real en el servidor antes del corte**. Si niveles 0 y 1 no caben, el recurso se elige entonces y no después de ver datos: (1) descubrimiento solo en Solana (coherente con la cartera de 1 SOL), (2) intervalo de candidatos de 120 s, (3) ventana de candidatos más estrecha. Coste de (1): menos entradas en el registro de ventaja entre redes.
 - **Estado persistido:** la vigilancia sobrevive a un reinicio (hoy se pierde en memoria).
 - **Métrica de cobertura diaria:** porcentaje de minutos-pool de candidatos con una observación en los últimos N minutos. Un día bajo el umbral se marca o excluye de la evaluación (umbral y N a fijar en el preregistro).
 - **Fuente secundaria (DexScreener):** solo para verificar monedas no vistas. Su límite de peticiones **no está verificado**; se lee su documentación oficial antes de usarla.
@@ -76,7 +85,7 @@ Stop −20 % sobre el precio de entrada real. Venta del 50 % al +50 %; el resto 
 
 ## 7. Capital (valores de partida)
 
-Tamaño = **10 % del capital inicial** (0,1 SOL con 1 SOL), que cumple `tamaño ≥ 200 × comisión de red` (la comisión de red de 0,05 USD es una suposición prudente). Riesgo abierto total ≤ 50 % del capital inicial, contando cada rug como pérdida total (hasta ~5 posiciones, normalmente 2–4; puede ser 0). Reserva de caja 40 %. Tamaño ≤ 1 % de la liquidez del pool. **Parada automática** si el equity cae un 20 %: no más entradas, se liquida lo vendible, informe; no se resetea a mitad de ejecución. No se promete no perder: un rug es un salto y puede saltarse la parada; se declara en el informe. Los parámetros viven en config; se elimina `max_open_positions`.
+Tamaño = **10 % del capital inicial** (0,1 SOL con 1 SOL), que cumple `tamaño ≥ 200 × comisión de red`. La comisión de red se expresa **en SOL** (≈0,00046 SOL, equivalente hoy a la suposición prudente de 0,05 USD) para que el tamaño mínimo (≈0,09 SOL) no cambie con el precio de SOL. Riesgo abierto total ≤ 50 % del capital inicial, contando cada rug como pérdida total (hasta ~5 posiciones, normalmente 2–4; puede ser 0). Reserva de caja 40 %. Tamaño ≤ 1 % de la liquidez del pool. **Parada automática** si el equity cae un 20 %: no más entradas, se liquida lo vendible, informe; no se resetea a mitad de ejecución. No se promete no perder: un rug es un salto y puede saltarse la parada; se declara en el informe. Los parámetros viven en config; se elimina `max_open_positions`.
 
 ## 8. Posiciones no vistas (procedimiento)
 
@@ -89,7 +98,9 @@ Tamaño = **10 % del capital inicial** (0,1 SOL con 1 SOL), que cumple `tamaño 
 
 ## 9. Universo (decisión abierta)
 
-El motor y el operador no dependen del universo: una fuente de universo enchufable (hoy `new_pools` más elegibilidad por liquidez y edad). El 10-oct el usuario decidió evitar monedas recién nacidas e ir a medianas o grandes, con 0,2 SOL por sesión; el 11-oct habla de 1 SOL. Un primer backtest exploratorio con 15 pools consolidados no mostró ventaja sobre el azar (`memecoin-data-sources-spike-2026-10-10.md`, exploratorio, no evidencia). **Propuesta:** v2 arranca con el universo actual (nuevos pools elegibles), porque ahí están los preregistros y el recolector; un universo de pools consolidados es un experimento posterior con su propio preregistro. **El usuario decide** si prefiere invertir el orden y cuál es el capital de referencia (1 SOL o 0,2 SOL; es configuración).
+El motor y el operador no dependen del universo: una fuente de universo enchufable (hoy `new_pools` más elegibilidad por liquidez y edad). El 10-oct el usuario decidió evitar monedas recién nacidas e ir a medianas o grandes, con 0,2 SOL por sesión; el 11-oct habla de 1 SOL. Un primer backtest exploratorio con 15 pools consolidados no mostró ventaja sobre el azar (`memecoin-data-sources-spike-2026-10-10.md`, exploratorio, no evidencia). **Propuesta:** v2 arranca con el universo actual (nuevos pools elegibles), porque ahí están los preregistros y el recolector; un universo de pools consolidados es un experimento posterior con su propio preregistro. **El usuario decide** si prefiere invertir el orden y cuál es el capital de referencia.
+
+**El capital no es "solo configuración":** con las reglas de la sección 7, **0,2 SOL no funciona como cartera repartida**. El tamaño mínimo viable (≈0,09 SOL por la comisión de red) sería ≈45 % del capital; el tope de riesgo del 50 % permitiría **una sola posición a la vez**, y un solo rug (pérdida total de ≈45 %) activaría la parada del 20 %. En palabras llanas: con 1 SOL caben varias apuestas pequeñas; con 0,2 SOL hay una apuesta a la vez y una moneda mala lo para todo. Con 0,2 SOL habría que bajar el mínimo (aceptando que las comisiones se coman más de cada operación) o tratarlo solo como presupuesto de sesión, no como cartera. La propuesta de este spec es **1 SOL**.
 
 ## 10. Evaluación y preregistro
 
@@ -113,7 +124,7 @@ Servicio con reinicio automático (Docker, ya existe un `Dockerfile` sin verific
 - **C. Operador** (bucle, carteras por estrategia, registro de ventaja, persistencia v8, comando `memecoin operate`, latido).
 - **D. Evaluación** (bootstrap, informe v2, enmienda de preregistro).
 - **E. Despliegue** en Ubuntu.
-Después: prueba funcional corta en el Mac, commit del preregistro, arranque en el servidor y nuevo corte. Orden recomendado: A y D pueden avanzar en paralelo; C depende de A y B; E al final.
+Después: prueba funcional corta en el Mac, commit del preregistro, arranque en el servidor y nuevo corte. Orden recomendado: A y D son independientes, pero se ejecutan **uno tras otro** (un solo entorno de desarrollo, sin implementadores en paralelo); C depende de A y B; E al final. Al planificar se decide si se para el recolector del Mac antes de empezar a implementar: sus datos ya solo valen como prueba de humo, así que pararlo no cuesta nada y evita que el proceso en marcha cargue código a medias de la misma carpeta.
 
 ## 14. Riesgos y lo que no se sabe
 
