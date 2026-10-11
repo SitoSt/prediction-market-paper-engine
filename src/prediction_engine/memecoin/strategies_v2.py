@@ -11,11 +11,13 @@ Thresholds are single values fixed a priori, never swept: changing one means a n
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Iterable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from typing import Protocol
 
 from .models import ZERO, PoolSnapshot
 from .slots import LAG_SLOTS, Coverage, SlotGrid, SlotObs
@@ -24,6 +26,9 @@ from .strategy import Action, Enter, OpenPosition
 REVERSION_MAX_RETURN = Decimal("-0.10")  # R_s <= -10 % over LAG_SLOTS (12 slots, 60 min)
 REVERSION_LIQUIDITY_FLOOR = Decimal("0.5")   # liquidity_s >= 0.5 * liquidity_{s-12}; below is a liquidity pull
 BREAKOUT_FACTOR = Decimal("1.02")        # P_s >= 1.02 * M_s; the 2 % comes from costs, not from data
+NULL_ODDS = 2016                         # u < 1/2016: about one draw per mint per week (2016 slots)
+NULL_TAG = "random_eligible-v2"
+TWO_64 = 2**64
 
 UniverseSource = Callable[[datetime], AbstractSet[str]]
 SolUsdSource = Callable[[PoolSnapshot], Decimal]
@@ -97,6 +102,16 @@ def reversion_facts(grid: SlotGrid, mint: str, slot: int) -> Facts | None:
     if obs.liquidity_usd < REVERSION_LIQUIDITY_FLOOR * lag.liquidity_usd:
         return None
     return Facts(obs, coverage)
+
+
+def null_draw(seed: int, mint: str, slot: int) -> int:
+    """u * 2^64: the first 8 BYTES of sha256(f"{seed}|random_eligible-v2|{mint}|{slot}"), big-endian."""
+    digest = hashlib.sha256(f"{seed}|{NULL_TAG}|{mint}|{slot}".encode()).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+def null_selected(draw: int) -> bool:
+    return draw * NULL_ODDS < TWO_64             # exact integer form of u < 1/2016
 
 
 class SlotStrategy:
@@ -180,3 +195,56 @@ class DipReversion(SlotStrategy):
 
     def _facts(self, mint: str, slot: int) -> Facts | None:
         return reversion_facts(self.grid, mint, slot)
+
+
+class RandomEligibleV2(SlotStrategy):
+    """3b null with a portfolio (0.2 SOL only; it does not decide the go/no-go): a fixed draw per (mint, slot)
+    among warm universe mints, independent of the polling cadence. No crossing: each slot is its own draw."""
+
+    name = "random_eligible_v2"
+    version = "1"
+    crossing = False
+
+    def __init__(self, *, seed: int, universe: UniverseSource, sol_usd: SolUsdSource | None = None):
+        super().__init__(universe=universe, sol_usd=sol_usd)
+        self._seed = seed
+
+    def _facts(self, mint: str, slot: int) -> Facts | None:
+        obs = self.grid.get(mint, slot)
+        if obs is None:
+            return None
+        coverage = self.grid.coverage(mint, slot)
+        if not coverage.warm:
+            return None
+        draw = null_draw(self._seed, mint, slot)
+        return Facts(obs, coverage, draw=draw) if null_selected(draw) else None
+
+
+class NoTradeV2:
+    """Never enters. Its portfolio must stay at exactly `capital_sol`; any change is an accounting fault."""
+
+    name = "no_trade"
+    version = "2"
+
+    def __init__(self, *, universe: UniverseSource | None = None, sol_usd: SolUsdSource | None = None):
+        pass
+
+    def on_snapshot(self, snapshot: PoolSnapshot, positions: Sequence[OpenPosition]) -> list[Action]:
+        return []
+
+    def prime(self, snapshots: Iterable[PoolSnapshot]) -> None:
+        pass
+
+    def drain_signals(self) -> list[SignalRecord]:
+        return []
+
+
+class V2Strategy(Protocol):
+    name: str
+    version: str
+
+    def on_snapshot(self, snapshot: PoolSnapshot, positions: Sequence[OpenPosition]) -> list[Action]: ...
+
+    def prime(self, snapshots: Iterable[PoolSnapshot]) -> None: ...
+
+    def drain_signals(self) -> list[SignalRecord]: ...
