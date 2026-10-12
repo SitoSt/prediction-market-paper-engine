@@ -69,8 +69,7 @@ def code_values() -> dict:
                  "operator_rug_rate", "universe_min_liquidity_usd", "reference_max_age_seconds",
                  "coverage_max_age_seconds"):
         expected[name] = getattr(SETTINGS, name)
-    pairs = getattr(stats, "build_pair_diffs", None)           # task 11 defines it; the row is only checked when it exists
-    expected["min_sombras_validas"] = default(pairs, "min_shadows") if pairs is not None else DOC_ONLY
+    expected["min_sombras_validas"] = default(stats.build_pair_diffs, "min_shadows")   # a missing function fails, never skips
     return expected
 
 
@@ -120,3 +119,17 @@ def test_the_document_states_what_it_must_before_the_cut():
     text = DOCUMENT.read_text(encoding="utf-8")
     for needle in ("commit fechado", "v3", "No concluyente", "Bonferroni", "una sola vez", "no se toc"):
         assert needle.lower() in text.lower(), needle
+
+
+def test_the_pair_rules_in_the_code_are_the_documented_values():
+    from prediction_engine.memecoin.edge import coverage
+
+    values = frozen_values()
+    in_code = {
+        "min_sombras_validas": stats.MIN_VALID_SHADOWS,
+        "desvio_exclusion_max": stats.BIAS_LIMIT,
+        "censura_horas": stats.CENSOR_WINDOW.total_seconds() / 3600,
+        "bloqueo_horas": stats.LOCK_AFTER_EXIT.total_seconds() / 3600,
+        "cobertura_diaria_minima": Decimal(coverage.MIN_COVERAGE_PERCENT) / 100,
+    }
+    assert {key: same(values[key], code) for key, code in in_code.items()} == dict.fromkeys(in_code, True)

@@ -1,6 +1,9 @@
-"""Day-block bootstrap and minimum detectable effect of the offline evaluation (plan D).
+"""Pairs, day-block bootstrap and minimum detectable effect of the offline evaluation (plan D).
 
-Contract: the block is the UTC day of the signal slot; the statistic is `sum(diff) / n_entries` over the resampled
+Pairs: the signal arm is locked per mint (no overlap, and 24 h after the exit); a pair is valid with at least
+`min_shadows` valid shadows (never replaced); entries without 48 h of data after them are censored in both arms.
+A pair gets exactly one state, tested in this order: locked, thin_universe, signal_no_entry, censored,
+too_few_shadows, valid. Bootstrap: the block is the UTC day of the signal slot; the statistic is `sum(diff) / n_entries` over the resampled
 days (weighted by entries). Days are picked with sha256, never with a PRNG, so the result is bit-for-bit
 reproducible and independent of input order. Decimal precision 50, ROUND_HALF_EVEN. No clock, no I/O.
 """
@@ -8,10 +11,19 @@ reproducible and independent of input order. Decimal precision 50, ROUND_HALF_EV
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Context, Decimal
+from typing import TYPE_CHECKING, Literal
+
+from .position import position_return
+from .shadows import ShadowPick
+from .types import PositionResult, PositionStatus
+
+if TYPE_CHECKING:
+    from .collect import SignalEntry
 
 CTX = Context(prec=50, rounding=ROUND_HALF_EVEN)
 BOOTSTRAP_TAG = "bootstrap-v2"
@@ -19,6 +31,12 @@ MDE_PICK_TAG = "mde-v2"
 MDE_LABEL = "mde"                                  # plays the role of the strategy in the resampling hash
 INCONCLUSIVE_MDE = Decimal("0.03")
 CENSOR_WINDOW = timedelta(hours=48)               # an entry needs 48 h of data after it (council section 5)
+LOCK_AFTER_EXIT = timedelta(hours=24)             # the engine's re-entry cooldown, per coin (council section 3)
+MIN_VALID_SHADOWS = 10                            # a pair needs at least 10 of its 20 shadows (council section 4)
+BIAS_LIMIT = Decimal("0.10")                      # exclusion rates further apart than this mark the verdict biased
+PAIR_STATES = ("valid", "locked", "thin_universe", "signal_no_entry", "too_few_shadows", "censored")
+FOREVER = datetime.max.replace(tzinfo=UTC)
+State = Literal["valid", "locked", "thin_universe", "signal_no_entry", "too_few_shadows", "censored"]
 
 
 @dataclass(frozen=True)
@@ -134,3 +152,160 @@ def is_inconclusive(mde: Decimal, limit: Decimal = INCONCLUSIVE_MDE) -> bool:
 def is_censored(entry_at: datetime, end_at: datetime) -> bool:
     """Right censoring: only entries with `entry_at <= end_at - 48 h` count, the same in both arms."""
     return entry_at > end_at - CENSOR_WINDOW
+
+
+# ------------------------------------------------------------------------------------------------------------- pairs
+
+@dataclass(frozen=True)
+class ShadowResult:
+    pick: ShadowPick
+    result: PositionResult
+    rugged_at: Mapping[Decimal, bool]            # rate -> the nested entry draw rugs at that rate
+    censored: bool = False                       # set by `classify_pairs`: entered less than 48 h before the end
+    dropped: bool = False                        # set by a sensitivity that leaves this shadow out (e.g. unseen ones)
+
+    @property
+    def valid(self) -> bool:
+        """Entered, has a return, not censored and not dropped. A shadow that is not valid leaves the mean and is
+        never replaced."""
+        return self.result.ret is not None and not self.censored and not self.dropped
+
+
+@dataclass(frozen=True)
+class PairInput:
+    """What pass B produced for one signal, before the pair rules (lock, validity, censoring) are applied."""
+    entry: SignalEntry
+    signal: PositionResult
+    signal_rugged: Mapping[Decimal, bool]
+    shadows: tuple[ShadowResult, ...]
+
+
+@dataclass(frozen=True)
+class SignalPair:
+    entry: SignalEntry
+    signal: PositionResult
+    signal_rugged: Mapping[Decimal, bool]
+    shadows: tuple[ShadowResult, ...]
+    state: State
+    exclusion_reason: str | None                 # reject code of the signal arm, or the state's name; None when valid
+    n_valid_shadows: int
+
+
+def _entered(result: PositionResult) -> bool:
+    return result.status is not PositionStatus.REJECTED
+
+
+def classify_pairs(
+    inputs: Sequence[PairInput], *, end_at: datetime, min_shadows: int = MIN_VALID_SHADOWS, lock: bool = True,
+) -> list[SignalPair]:
+    """Apply the pair rules to every signal, in (decided_at, signal_id) order. `end_at` is the requested `--to`.
+
+    The lock belongs to the signal arm: a signal that entered holds its coin until its exit + 24 h whatever happens to
+    its pair later (thin universe, censoring, few shadows), and a locked signal never extends the lock. Shadows are
+    never locked. `lock=False` gives the informative "no lock" sensitivity."""
+    ordered = sorted(inputs, key=lambda item: (item.entry.record.decided_at, item.entry.record.signal_id))
+    locked_until: dict[str, datetime] = {}
+    pairs: list[SignalPair] = []
+    for item in ordered:
+        record, signal = item.entry.record, item.signal
+        shadows = tuple(replace(s, censored=s.result.entry_at is not None and is_censored(s.result.entry_at, end_at))
+                        for s in item.shadows)
+        n_valid = sum(1 for s in shadows if s.valid)
+        if lock and record.decided_at < locked_until.get(record.mint, record.decided_at):
+            state: State = "locked"
+            reason: str | None = "locked"
+        else:
+            if _entered(signal):
+                locked_until[record.mint] = FOREVER if signal.exit_at is None else signal.exit_at + LOCK_AFTER_EXIT
+            if item.entry.status == "thin_universe":
+                state, reason = "thin_universe", "thin_universe"
+            elif not _entered(signal):
+                state, reason = "signal_no_entry", signal.reject_reason
+            elif signal.entry_at is not None and is_censored(signal.entry_at, end_at):
+                state, reason = "censored", "censored"
+            elif n_valid < min_shadows:
+                state, reason = "too_few_shadows", "too_few_shadows"
+            else:
+                state, reason = "valid", None
+        pairs.append(SignalPair(item.entry, signal, item.signal_rugged, shadows, state, reason, n_valid))
+    return pairs
+
+
+def state_counts(pairs: Sequence[SignalPair]) -> dict[str, int]:
+    """Pairs per state, every state present (zero included), in a fixed order."""
+    found = Counter(pair.state for pair in pairs)
+    return {state: found.get(state, 0) for state in PAIR_STATES}
+
+
+@dataclass(frozen=True)
+class ExclusionStats:
+    """Exclusion rates of both arms over the same signals: those not locked, not thin and not censored.
+
+    signal rate = signals without entry / (without entry + entered); shadow rate = shadows without entry / (without
+    entry + entered and not censored). Censored shadows are counted aside, in neither side of the rate."""
+    signal_rejected: int
+    signal_entered: int
+    shadow_rejected: int
+    shadow_entered: int
+    shadow_censored: int
+    signal_rate: Decimal | None
+    shadow_rate: Decimal | None
+    gap: Decimal | None                          # |signal_rate - shadow_rate|
+    biased: bool                                 # gap > 10 percentage points
+
+
+def _rate(rejected: int, entered: int) -> Decimal | None:
+    total = rejected + entered
+    return None if total == 0 else CTX.divide(Decimal(rejected), Decimal(total))
+
+
+def exclusion_stats(pairs: Sequence[SignalPair]) -> ExclusionStats:
+    judged = [p for p in pairs if p.state in ("signal_no_entry", "too_few_shadows", "valid")]
+    signal_rejected = sum(1 for p in judged if p.state == "signal_no_entry")
+    shadow_rejected = shadow_entered = shadow_censored = 0
+    for pair in judged:
+        for shadow in pair.shadows:
+            if shadow.censored:
+                shadow_censored += 1
+            elif shadow.result.ret is None:
+                shadow_rejected += 1
+            else:
+                shadow_entered += 1
+    signal_entered = len(judged) - signal_rejected
+    signal_rate, shadow_rate = _rate(signal_rejected, signal_entered), _rate(shadow_rejected, shadow_entered)
+    gap = None if signal_rate is None or shadow_rate is None else abs(CTX.subtract(signal_rate, shadow_rate))
+    return ExclusionStats(signal_rejected, signal_entered, shadow_rejected, shadow_entered, shadow_censored,
+                          signal_rate, shadow_rate, gap, gap is not None and gap > BIAS_LIMIT)
+
+
+def _return(result: PositionResult, rugged_at: Mapping[Decimal, bool], rate: Decimal, multiplier: Decimal) -> Decimal:
+    if rate not in rugged_at:
+        raise ValueError(f"rug rate {rate} was not drawn: the pairs carry {sorted(rugged_at)}")
+    value = position_return(result, rugged=rugged_at[rate], cost_multiplier=multiplier)
+    if value is None:
+        raise ValueError("a valid pair arm has no return")
+    return value
+
+
+def build_pair_diffs(
+    pairs: Sequence[SignalPair], *, rug_rate: Decimal, cost_multiplier: Decimal = Decimal(1),
+    min_shadows: int = MIN_VALID_SHADOWS,
+) -> list[PairDiff]:
+    """One `PairDiff` per valid pair with at least `min_shadows` valid shadows: the signal's return minus the mean of
+    its valid shadows, the rug composed at `rug_rate` and the legs' costs scaled by `cost_multiplier` in BOTH arms."""
+    diffs: list[PairDiff] = []
+    for pair in pairs:
+        if pair.state != "valid" or pair.n_valid_shadows < min_shadows:
+            continue
+        ret_signal = _return(pair.signal, pair.signal_rugged, rug_rate, cost_multiplier)
+        shadow_rets = [_return(s.result, s.rugged_at, rug_rate, cost_multiplier) for s in pair.shadows if s.valid]
+        mean = CTX.divide(_total(shadow_rets), Decimal(len(shadow_rets)))
+        record = pair.entry.record
+        diffs.append(PairDiff(
+            signal_id=record.signal_id, strategy=record.strategy, day=pair.entry.day, mint=record.mint,
+            ret_signal=ret_signal, ret_shadow_mean=mean, diff=CTX.subtract(ret_signal, mean),
+            n_valid_shadows=len(shadow_rets),
+            components={"fee": pair.signal.cost_fee_sol, "red": pair.signal.cost_network_sol,
+                        "impact": pair.signal.cost_impact_sol},
+        ))
+    return diffs
