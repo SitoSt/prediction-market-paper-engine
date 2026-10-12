@@ -190,8 +190,6 @@ def walk_position(
     rows = _rows(series, pool_address, signal_slot, params)
     entry = None
     for row in rows:
-        if row.sol_usd > 0:
-            rate = row.sol_usd
         if row.received_at >= due:
             entry = row
             break
@@ -200,7 +198,9 @@ def walk_position(
     grace = timedelta(seconds=2 * max(settings.dense_sample_seconds, settings.sparse_sample_seconds))
     if due + grace < entry.received_at:
         return _rejected(params, "no_snapshot_after_latency", frozenset(flags))
-    if entry.sol_usd <= 0:
+    if entry.sol_usd > 0:
+        rate = entry.sol_usd          # only the entry row's own rate; skipped rows never update it (engine parity)
+    else:
         flags.add("rate_fallback")
     if entry.price_usd > decision.price_usd * (ONE + usd(settings.entry_max_price_deviation)):
         return _rejected(params, "price_deviation", frozenset(flags))

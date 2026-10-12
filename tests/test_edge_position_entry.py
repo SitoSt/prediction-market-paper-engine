@@ -83,6 +83,18 @@ def test_decision_rate_falls_back_to_the_last_valid_rate_of_the_pool():
 def test_entry_row_rate_is_its_own_when_valid():
     result = evaluate([row(0, rate="90"), row(1, rate="110")])
     assert result.legs[0].sol_usd == Decimal(110) and "rate_fallback" not in result.flags
+    expected = quote_buy(snapshot_of(row(1, rate="110")), Decimal("0.025") * 110, make_params().sim)
+    assert result.legs[0].usd_net == Decimal("0.025") * 110 == expected.usd_amount
+    assert result.legs[0].quantity == expected.quantity
+
+
+def test_a_skipped_row_rate_does_not_replace_the_decision_rate():
+    # decision at 80, a row skipped for latency at 120, entry row without a rate: the engine keeps the decision's 80
+    rows = [row(0, rate="80", offset=150), row(1, rate="120", offset=0), row(2, rate="0")]
+    params = make_params(latency_seconds=200)
+    result = evaluate_position(FakeSeries(rows), "pool-1", BASE, NOW + timedelta(seconds=150), "dip_reversion", params)
+    assert result.entry_slot == BASE + 2
+    assert result.legs[0].sol_usd == Decimal(80) and "rate_fallback" in result.flags
 
 
 def test_a_missing_decision_row_is_no_entry():
