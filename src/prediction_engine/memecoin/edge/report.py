@@ -42,7 +42,7 @@ from .discard import (
 from .position import position_return
 from .reconcile import EVALUATED_STRATEGIES
 from .rug import RUG_TAG
-from .run import PASS_A_VERSION, POLICIES, Evaluation
+from .run import PASS_A_VERSION, POLICIES, Evaluation, atomic_write_text
 from .sensitivity import (
     coverage_included_summary,
     liquidity_key,
@@ -396,9 +396,9 @@ def write_outputs(report: Report, out: Path) -> tuple[Path, Path, Path]:
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     report_path, signals_path, returns_path = out / REPORT_FILE, out / SIGNALS_FILE, out / SHADOW_RETURNS_FILE
-    report_path.write_text(canonical_json(report.document) + "\n", encoding="utf-8")
-    signals_path.write_text("".join(line + "\n" for line in report.signals), encoding="utf-8")
-    returns_path.write_text(report.shadow_returns, encoding="utf-8")        # no trailing newline: the hash is of these bytes
+    atomic_write_text(report_path, canonical_json(report.document) + "\n")       # each one: temporary file, then rename
+    atomic_write_text(signals_path, "".join(line + "\n" for line in report.signals))
+    atomic_write_text(returns_path, report.shadow_returns)                  # no trailing newline: the hash is of these bytes
     return report_path, signals_path, returns_path
 
 

@@ -4,7 +4,8 @@ Contract:
 - the backup is read through a scratch copy (`open_source`); nothing is written outside `scratch`;
 - pass A (`collect`) is cached in the scratch directory under a key made of the copy's hash, the range, the seed, K,
   the minimum of candidates, the strategy versions, the schema version and the settings fingerprint. The manifest is
-  written LAST, so a crashed pass A is never reused. A rug rate or an unseen mode only repeats pass B;
+  written LAST and atomically (temporary file, then rename), so a crashed pass A is never reused; a damaged manifest
+  is a cache miss. A rug rate or an unseen mode only repeats pass B;
 - pass B evaluates the signal and every shadow with `evaluate_with_unseen` under the unseen policy of the run, and
   again under the three policies of the surcharge sensitivity (0 %, 30 %, total loss); the policy of the run reuses
   one of them;
@@ -20,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime
@@ -140,28 +142,63 @@ def pass_a_key(source_sha256: str, settings: MemecoinSettings, options: EvalOpti
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write `text` to `path.tmp` and rename it over `path`: a reader sees the old file or the whole new one, never a
+    part. The temporary file is removed when the write or the rename fails."""
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _cached(manifest_path: Path, series_path: Path, options: EvalOptions) -> tuple[CollectResult, SeriesStore] | None:
+    """The cached pass A, or None when the manifest is damaged (truncated, not JSON, missing keys) or does not match
+    the series: both are a cache miss, never an error."""
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        expected = manifest["series_sha256"]
+    except (ValueError, KeyError, TypeError):                     # JSONDecodeError and UnicodeDecodeError included
+        return None
+    series = SeriesStore(series_path, batch=options.series_batch)
+    try:
+        if series.content_sha256() == expected:
+            entries = tuple(_entry_from_json(item) for item in manifest["entries"])
+            return (CollectResult(entries, manifest["rows_added"], manifest["first_snapshot_id"],
+                                  manifest["last_snapshot_id"], manifest["late_rows"]), series)
+    except (ValueError, KeyError, TypeError):
+        pass
+    except BaseException:
+        series.close()
+        raise
+    series.close()
+    return None
+
+
 def run_pass_a(settings: MemecoinSettings, source, scratch: Path, source_sha256: str, options: EvalOptions,
                ) -> tuple[CollectResult, SeriesStore, bool]:
-    """(result, open series, cache hit). The manifest is the last file written."""
+    """(result, open series, cache hit). The manifest is the last file written, atomically."""
     key = pass_a_key(source_sha256, settings, options)
     series_path, manifest_path = scratch / f"pass-a-{key}.db", scratch / f"pass-a-{key}.json"
     if manifest_path.exists() and series_path.exists():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        series = SeriesStore(series_path, batch=options.series_batch)
-        if series.content_sha256() == manifest["series_sha256"]:
-            entries = tuple(_entry_from_json(item) for item in manifest["entries"])
-            return (CollectResult(entries, manifest["rows_added"], manifest["first_snapshot_id"],
-                                  manifest["last_snapshot_id"], manifest["late_rows"]), series, True)
-        series.close()
+        cached = _cached(manifest_path, series_path, options)
+        if cached is not None:
+            return (*cached, True)
     for stale in (manifest_path, series_path):
         stale.unlink(missing_ok=True)
     series = SeriesStore(series_path, batch=options.series_batch)
-    result = collect(settings, source, series, start=options.start, end=options.end, seed=options.seed, k=options.k,
-                     min_candidates=options.min_candidates)
-    manifest = {"series_sha256": series.content_sha256(), "rows_added": result.rows_added,
-                "first_snapshot_id": result.first_snapshot_id, "last_snapshot_id": result.last_snapshot_id,
-                "late_rows": result.late_rows, "entries": [_entry_to_json(e) for e in result.entries]}
-    manifest_path.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
+    try:
+        result = collect(settings, source, series, start=options.start, end=options.end, seed=options.seed,
+                         k=options.k, min_candidates=options.min_candidates)
+        manifest = {"series_sha256": series.content_sha256(), "rows_added": result.rows_added,
+                    "first_snapshot_id": result.first_snapshot_id, "last_snapshot_id": result.last_snapshot_id,
+                    "late_rows": result.late_rows, "entries": [_entry_to_json(e) for e in result.entries]}
+        atomic_write_text(manifest_path, json.dumps(manifest, sort_keys=True))
+    except BaseException:
+        series.close()
+        raise
     return result, series, False
 
 

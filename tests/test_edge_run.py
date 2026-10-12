@@ -169,3 +169,51 @@ def test_an_original_that_changes_while_it_runs_is_an_error(feed_world, tmp_path
     monkeypatch.setattr(run_module, "evaluate_inputs", touch_then_evaluate)
     with pytest.raises(SourceChanged):
         run_evaluation(feed_world.settings, mine, tmp_path / "scratch", options(feed_world))
+
+
+# ------------------------------------------------------------------------------------------------- cache robustness
+
+@pytest.mark.parametrize("damage", ["truncated", "missing_key", "not_a_dict", "bad_entry"])
+def test_a_damaged_manifest_is_a_cache_miss_and_the_result_equals_a_clean_run(feed_world, tmp_path, damage):
+    scratch = tmp_path / "s"
+    clean = run_evaluation(feed_world.settings, feed_world.backup, scratch, options(feed_world))
+    manifest = next(scratch.glob("pass-a-*.json"))
+    text = manifest.read_text()
+    manifest.write_text({"truncated": text[: len(text) // 2], "missing_key": "{}", "not_a_dict": "[1, 2]",
+                         "bad_entry": text.replace('"n_candidates": ', '"n_candidates_": ', 1)}[damage])
+    redo = run_evaluation(feed_world.settings, feed_world.backup, scratch, options(feed_world))
+    assert not redo.cache_hit and redo.entries == clean.entries and redo.pairs == clean.pairs
+    assert redo.series_sha256 == clean.series_sha256
+    again = run_evaluation(feed_world.settings, feed_world.backup, scratch, options(feed_world))
+    assert again.cache_hit and again.pairs == clean.pairs                             # the rewritten manifest is good
+
+
+def test_the_manifest_is_written_atomically(feed_world, tmp_path, monkeypatch):
+    def refuse(src, dst):
+        raise OSError("disk full at the rename")
+
+    monkeypatch.setattr("os.replace", refuse)
+    with pytest.raises(OSError, match="rename"):
+        run_evaluation(feed_world.settings, feed_world.backup, tmp_path / "s", options(feed_world))
+    assert not list((tmp_path / "s").glob("pass-a-*.json"))                           # never a half-written manifest
+    assert not list((tmp_path / "s").glob("*.tmp"))
+
+
+def test_the_series_is_closed_when_pass_a_fails(feed_world, tmp_path, monkeypatch):
+    from prediction_engine.memecoin.edge import run as run_module
+
+    closed = []
+    real_close = run_module.SeriesStore.close
+
+    def spy(self):
+        closed.append(self)
+        real_close(self)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("pass A crashed")
+
+    monkeypatch.setattr(run_module.SeriesStore, "close", spy)
+    monkeypatch.setattr(run_module, "collect", boom)
+    with pytest.raises(RuntimeError, match="crashed"):
+        run_evaluation(feed_world.settings, feed_world.backup, tmp_path / "s", options(feed_world))
+    assert len(closed) == 1

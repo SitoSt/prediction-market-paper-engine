@@ -107,6 +107,16 @@ def test_the_hash_is_the_sha256_of_the_canonical_report_without_it(tmp_path):
     assert text.endswith("\n") and json.loads(text) == report.document and text == canonical_json(report.document) + "\n"
 
 
+def test_the_outputs_are_written_atomically(tmp_path, monkeypatch):
+    def refuse(src, dst):
+        raise OSError("disk full at the rename")
+
+    monkeypatch.setattr("os.replace", refuse)
+    with pytest.raises(OSError, match="rename"):
+        write_outputs(report_of(both(40)), tmp_path / "out")
+    assert list((tmp_path / "out").iterdir()) == []                                  # no half file, no leftover .tmp
+
+
 def test_signals_jsonl_has_one_line_per_signal_whatever_its_state(tmp_path):
     inputs = both(40) + [pair_input("mintX", slot=BASE + 7, status="thin_universe", shadows=0),
                          pair_input("mintR", slot=BASE + 8, signal=rejected("slippage"))]
