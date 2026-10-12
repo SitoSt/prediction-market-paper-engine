@@ -1,7 +1,7 @@
 """Pairs, day-block bootstrap and minimum detectable effect of the offline evaluation (plan D).
 
-Pairs: the signal arm is locked per mint (no overlap, and 24 h after the exit); a pair is valid with at least
-`min_shadows` valid shadows (never replaced); entries without 48 h of data after them are censored in both arms.
+Pairs: the signal arm is locked per (strategy, mint), one engine per strategy like the operator (no overlap, and 24 h
+after the exit); a pair is valid with at least `min_shadows` valid shadows (never replaced); entries without 48 h of data after them are censored in both arms.
 A pair gets exactly one state, tested in this order: locked, thin_universe, signal_no_entry, censored,
 too_few_shadows, valid. Bootstrap: the block is the UTC day of the signal slot; the statistic is `sum(diff) / n_entries` over the resampled
 days (weighted by entries). Days are picked with sha256, never with a PRNG, so the result is bit-for-bit
@@ -31,7 +31,7 @@ MDE_PICK_TAG = "mde-v2"
 MDE_LABEL = "mde"                                  # plays the role of the strategy in the resampling hash
 INCONCLUSIVE_MDE = Decimal("0.03")
 CENSOR_WINDOW = timedelta(hours=48)               # an entry needs 48 h of data after it (council section 5)
-LOCK_AFTER_EXIT = timedelta(hours=24)             # the engine's re-entry cooldown, per coin (council section 3)
+LOCK_AFTER_EXIT = timedelta(hours=24)             # the engine's re-entry cooldown, per strategy and coin (section 3)
 MIN_VALID_SHADOWS = 10                            # a pair needs at least 10 of its 20 shadows (council section 4)
 BIAS_LIMIT = Decimal("0.10")                      # exclusion rates further apart than this mark the verdict biased
 PAIR_STATES = ("valid", "locked", "thin_universe", "signal_no_entry", "too_few_shadows", "censored")
@@ -200,23 +200,25 @@ def classify_pairs(
 ) -> list[SignalPair]:
     """Apply the pair rules to every signal, in (decided_at, signal_id) order. `end_at` is the requested `--to`.
 
-    The lock belongs to the signal arm: a signal that entered holds its coin until its exit + 24 h whatever happens to
+    The lock belongs to the signal arm and to its strategy (the operator runs one engine, with its own cooldown, per
+    strategy): a signal that entered holds its coin for its strategy until its exit + 24 h whatever happens to
     its pair later (thin universe, censoring, few shadows), and a locked signal never extends the lock. Shadows are
     never locked. `lock=False` gives the informative "no lock" sensitivity."""
     ordered = sorted(inputs, key=lambda item: (item.entry.record.decided_at, item.entry.record.signal_id))
-    locked_until: dict[str, datetime] = {}
+    locked_until: dict[tuple[str, str], datetime] = {}
     pairs: list[SignalPair] = []
     for item in ordered:
         record, signal = item.entry.record, item.signal
         shadows = tuple(replace(s, censored=s.result.entry_at is not None and is_censored(s.result.entry_at, end_at))
                         for s in item.shadows)
         n_valid = sum(1 for s in shadows if s.valid)
-        if lock and record.decided_at < locked_until.get(record.mint, record.decided_at):
+        key = (record.strategy, record.mint)
+        if lock and record.decided_at < locked_until.get(key, record.decided_at):
             state: State = "locked"
             reason: str | None = "locked"
         else:
             if _entered(signal):
-                locked_until[record.mint] = FOREVER if signal.exit_at is None else signal.exit_at + LOCK_AFTER_EXIT
+                locked_until[key] = FOREVER if signal.exit_at is None else signal.exit_at + LOCK_AFTER_EXIT
             if item.entry.status == "thin_universe":
                 state, reason = "thin_universe", "thin_universe"
             elif not _entered(signal):

@@ -1,4 +1,4 @@
-"""Pairs of the offline evaluation: lock by mint, validity, censoring, exclusion bias and the per-signal difference."""
+"""Pairs of the offline evaluation: lock by strategy and mint, validity, censoring, exclusion bias and the per-signal difference."""
 
 import inspect
 from dataclasses import replace
@@ -37,7 +37,7 @@ def test_the_default_of_the_minimum_valid_shadows_is_ten():
     assert stats.MIN_VALID_SHADOWS == 10
 
 
-# ---------------------------------------------------------------------------------------------------- lock by mint
+# ------------------------------------------------------------------------------------------- lock by strategy and mint
 
 def test_a_signal_inside_the_lock_of_its_mint_is_locked_and_a_locked_one_never_extends_the_lock():
     first = pair_input("mintY", slot=slot_at(0), signal=closed("0.1", entry_at=at_hours(0.1), exit_at=at_hours(3)))
@@ -84,7 +84,23 @@ def test_ties_in_time_are_ordered_by_signal_id():
     b = pair_input("mintY", strategy="dip_reversion", slot=slot_at(0), signal=closed("0.1", exit_at=at_hours(3)))
     pairs = classify_pairs([b, a], end_at=END)
     assert [p.entry.record.signal_id for p in pairs] == sorted(p.entry.record.signal_id for p in pairs)
-    assert [p.state for p in pairs] == ["valid", "locked"]                       # the same decided_at: the id decides who enters
+    assert [p.state for p in pairs] == ["valid", "valid"]                        # one engine per strategy: no shared lock
+    c = pair_input("mintY", strategy="breakout_24h", slot=slot_at(0) + 1, signal=closed("0.1", exit_at=at_hours(3)))
+    assert [p.state for p in classify_pairs([c, b, a], end_at=END)] == ["valid", "valid", "locked"]   # c is inside a's lock
+
+
+def test_the_lock_is_per_strategy_like_the_operator_runs_one_engine_per_strategy():
+    breakout = pair_input("mintY", strategy="breakout_24h", slot=slot_at(0),
+                          signal=closed("0.1", entry_at=at_hours(0.1), exit_at=at_hours(3)))
+    dip = pair_input("mintY", strategy="dip_reversion", slot=slot_at(1),
+                     signal=closed("0.1", entry_at=at_hours(1.1), exit_at=at_hours(4)))
+    breakout_again = pair_input("mintY", strategy="breakout_24h", slot=slot_at(10),
+                                signal=closed("0.1", entry_at=at_hours(10.1), exit_at=at_hours(11)))
+    dip_again = pair_input("mintY", strategy="dip_reversion", slot=slot_at(20),
+                           signal=closed("0.1", entry_at=at_hours(20.1), exit_at=at_hours(21)))
+    result = states([dip_again, breakout_again, dip, breakout])
+    assert [result[p.entry.record.signal_id] for p in (breakout, dip, breakout_again, dip_again)] == [
+        "valid", "valid", "locked", "locked"]                                    # each strategy locks only itself
 
 
 # ------------------------------------------------------------------------------------- state order, shadows, censoring
