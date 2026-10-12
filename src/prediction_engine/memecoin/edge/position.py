@@ -25,8 +25,8 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Protocol
 
 from ..models import ZERO, PoolSnapshot, PoolWindow, usd
-from ..plan import PlanState, build_plan
-from ..simulator import Quote, quote_buy
+from ..plan import PlanExit, PlanState, build_plan, evaluate_plan
+from ..simulator import Quote, is_unsellable, quote_buy, quote_sell
 from .types import EvalParams, LegResult, PositionResult, PositionStatus
 
 if TYPE_CHECKING:
@@ -227,14 +227,88 @@ def evaluate_position(
     return walk_position(series, pool_address, signal_slot, decided_at, reason, params).result
 
 
+@dataclass(frozen=True)
+class _Order:
+    """An exit decided on one row and filled on the first row at or after `due_at` (it never expires)."""
+
+    reason: str
+    fraction: Decimal
+    level_usd: Decimal | None
+    due_at: datetime
+
+
+def _observe(plan, state: PlanState, row: ObsRow, latency: timedelta) -> _Order | None:
+    """Engine `_observe_positions`: update the peak, then ask the plan for an exit."""
+    state.observe(row.price_usd)
+    decision: PlanExit | None = evaluate_plan(plan, state, row.price_usd, row.received_at)
+    if decision is None:
+        return None
+    return _Order(decision.kind, decision.fraction, decision.level_usd, row.received_at + latency)
+
+
 def _run_exits(
     rows: Iterator[ObsRow], params: EvalParams, entry: ObsRow, quote: Quote, plan, state: PlanState, rate: Decimal,
     legs: tuple[LegResult, ...], flags: frozenset[str],
 ) -> PositionWalk:
-    """Entry only (task 6): the position is reported open at the end of the series right after its fill."""
-    result = assemble_result(
-        params, status=PositionStatus.OPEN_AT_END, legs=legs, reasons=(), entry_slot=entry.slot, entry_at=entry.received_at,
-        entry_price_usd=quote.price_usd, exit_at=None, flags=flags | {"end_of_range"},
-    )
-    tail = OpenTail(entry, None, quote.quantity, entry.liquidity_usd, rate, None, False)
-    return PositionWalk(result, tail)
+    """Walk the rows after the fill in the engine's `process()` order: fill a due sell, then observe the position."""
+    latency = timedelta(seconds=params.settings.latency_seconds)
+    fee_rate = params.sim.dex_fee_rate
+    leg_list, reasons, flag_set = list(legs), [], set(flags)
+    remaining, last, pending = quote.quantity, entry, None
+
+    def finished(row: ObsRow, *, deposit_lost: bool = False) -> PositionWalk:
+        result = assemble_result(
+            params, status=PositionStatus.CLOSED, legs=tuple(leg_list), reasons=tuple(reasons), entry_slot=entry.slot,
+            entry_at=entry.received_at, entry_price_usd=quote.price_usd, exit_at=row.received_at,
+            flags=frozenset(flag_set), deposit_lost=deposit_lost,
+        )
+        return PositionWalk(result, None)
+
+    def still_open(next_row: ObsRow | None, why: str) -> PositionWalk:
+        result = assemble_result(
+            params, status=PositionStatus.OPEN_AT_END, legs=tuple(leg_list), reasons=tuple(reasons),
+            entry_slot=entry.slot, entry_at=entry.received_at, entry_price_usd=quote.price_usd, exit_at=None,
+            flags=frozenset(flag_set | {why}),
+        )
+        tail = OpenTail(
+            last, next_row, remaining, entry.liquidity_usd, rate, pending.reason if pending else None,
+            state.partial_done,
+        )
+        return PositionWalk(result, tail)
+
+    # the fill happened in step 3 of the entry snapshot, so step 5 observes the new position on that same row
+    pending = _observe(plan, state, entry, latency)
+    for row in rows:
+        if row.slot - last.slot >= params.unseen.gap_slots:
+            return still_open(row, "unseen_gap")
+        last = row
+        if row.sol_usd > 0:
+            rate = row.sol_usd
+        if pending is not None and row.received_at >= pending.due_at:
+            order, pending = pending, None
+            if row.sol_usd <= 0:
+                flag_set.add("rate_fallback")
+            if params.rug_mode == "pool" and is_unsellable(NETWORK, row.pool_address, params.sim):
+                reasons.append("unsellable")
+                flag_set.add("rug_pool")
+                return finished(row, deposit_lost=True)
+            quantity = remaining * order.fraction
+            sale = quote_sell(snapshot_of(row), quantity, params.sim)
+            proceeds = sale.usd_amount
+            if order.level_usd is not None:
+                if row.price_usd < order.level_usd:
+                    flag_set.add("stop_gap")
+                capped = quantity * order.level_usd * (ONE - fee_rate)
+                if capped < proceeds:
+                    flag_set.add("capped_stop")
+                    proceeds = capped
+            leg_list.append(sell_leg(row, quantity, sale, proceeds, rate, order.reason, params))
+            reasons.append(order.reason)
+            remaining -= quantity
+            if order.fraction == ONE:
+                return finished(row)
+            state.partial_done = True
+            flag_set.add("partial")
+        if pending is None:
+            pending = _observe(plan, state, row, latency)
+    return still_open(None, "end_of_range")
