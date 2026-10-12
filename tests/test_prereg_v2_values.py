@@ -133,3 +133,23 @@ def test_the_pair_rules_in_the_code_are_the_documented_values():
         "cobertura_diaria_minima": Decimal(coverage.MIN_COVERAGE_PERCENT) / 100,
     }
     assert {key: same(values[key], code) for key, code in in_code.items()} == dict.fromkeys(in_code, True)
+
+
+def test_the_discard_rules_in_the_code_are_the_documented_values():
+    from prediction_engine.memecoin.edge import discard
+
+    values = frozen_values()
+    in_code = {
+        "rug_tasa_decide": discard.DECISIVE_RATE,
+        "rug_tasa_descarte": discard.STRESS_RATE,
+        "rug_tasa_informativa": discard.INFORMATIVE_RATE,
+        "min_entradas": discard.MIN_ENTRIES,
+        "min_semanas": discard.MIN_SPAN_DAYS // 7,
+        "min_dias_con_entradas": discard.MIN_DAYS_WITH_ENTRIES,
+        "min_tokens": discard.MIN_TOKENS,
+        "max_cuota_token": discard.MAX_TOKEN_SHARE,
+        "max_cuota_dia_o_token_ventaja": discard.CONCENTRATION_LIMIT,
+        "mejor_fraccion_descartada": discard.BEST_FRACTION,
+    }
+    assert {key: same(values[key], code) for key, code in in_code.items()} == dict.fromkeys(in_code, True)
+    assert discard.COST_MULTIPLIER == Decimal("1.5")                       # the document states "x1,5" in words

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from memecoin_helpers import NOW
@@ -10,7 +10,11 @@ from slot_helpers import BASE
 
 from prediction_engine.memecoin.edge.collect import SignalEntry
 from prediction_engine.memecoin.edge.shadows import ShadowPick
-from prediction_engine.memecoin.edge.stats import PairInput, ShadowResult
+from prediction_engine.memecoin.edge.stats import (
+    PairDiff,
+    PairInput,
+    ShadowResult,
+)
 from prediction_engine.memecoin.edge.types import PositionResult, PositionStatus
 from prediction_engine.memecoin.operator_storage import to_json
 from prediction_engine.memecoin.slots import slot_start
@@ -76,3 +80,13 @@ def pair_input(mint="mintY", *, strategy="breakout_24h", slot=BASE + 300, signal
         shadow(pick, r if isinstance(r, PositionResult) else closed(r)) for pick, r in zip(item.shadows, rets, strict=True)
     )
     return PairInput(item, sig, {rate: rate in signal_rugged for rate in RUG_RATES}, results)
+
+
+def pair_diff(i, *, day=0, mint=None, diff="0.05", ret="0.05", strategy="breakout_24h", slot=None):
+    """A `PairDiff` written by hand: entry number `i` on UTC day `day` (counted from 2026-10-01)."""
+    mint = mint or f"mint{i}"
+    slot = BASE + i if slot is None else slot
+    return PairDiff(
+        signal_id=f"{strategy}|{mint}|{slot}", strategy=strategy, day=date(2026, 10, 1) + timedelta(days=day), mint=mint,
+        ret_signal=D(ret), ret_shadow_mean=D(ret) - D(diff), diff=D(diff), n_valid_shadows=20,
+        components={"fee": D("0.0001"), "red": D("0.0004"), "impact": D("0.0002")})
