@@ -133,3 +133,13 @@ def test_the_usd_version_is_the_proceeds_minus_the_spend_and_the_network_fees_in
     pnl = D("4.50") - D("0.0002") * 160 - D("3.75") - D("0.0002") * 150
     assert found == {"n": 1, "mean_pnl_usd": pnl, "mean_return_usd": CTX.divide(pnl, D("3.75"))}
     assert usd_summary([]) == {"n": 0, "mean_pnl_usd": None, "mean_return_usd": None}
+
+
+def test_the_usd_version_is_computed_at_fifty_digits_not_at_the_global_context():
+    rate = "1.23456789012345678901234567891"                                          # 30 digits: a 28-digit product rounds
+    result = replace(closed("0.1"), legs=(leg("buy", "3.75", rate), leg("sell", "4.50", rate)))
+    found = usd_summary(classify_pairs([pair_input("mintA", slot=at_slot(1), signal=result)], end_at=END))
+    fee = CTX.multiply(D("0.0002"), D(rate))
+    pnl = CTX.subtract(CTX.subtract(D("4.50"), fee), CTX.add(D("3.75"), fee))
+    assert found["mean_pnl_usd"] == pnl
+    assert found["mean_return_usd"] == CTX.divide(pnl, D("3.75"))

@@ -143,8 +143,10 @@ def usd_summary(pairs: Sequence[SignalPair]) -> dict[str, object]:
         buys = [leg for leg in legs if leg.side == "buy"]
         if pair.state != "valid" or not buys:
             continue
-        pnl = CTX.subtract(_total([leg.usd_net - leg.network_sol * leg.sol_usd for leg in legs if leg.side == "sell"]),
-                           CTX.add(buys[0].usd_net, buys[0].network_sol * buys[0].sol_usd))
+        proceeds = _total([CTX.subtract(leg.usd_net, CTX.multiply(leg.network_sol, leg.sol_usd))
+                           for leg in legs if leg.side == "sell"])
+        spend = CTX.add(buys[0].usd_net, CTX.multiply(buys[0].network_sol, buys[0].sol_usd))
+        pnl = CTX.subtract(proceeds, spend)
         pnls.append(pnl)
         returns.append(CTX.divide(pnl, buys[0].usd_net))
     return {"n": len(pnls), "mean_pnl_usd": _mean(pnls), "mean_return_usd": _mean(returns)}
