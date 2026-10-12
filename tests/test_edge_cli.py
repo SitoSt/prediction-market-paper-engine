@@ -122,6 +122,12 @@ def test_the_seed_can_come_from_the_configuration(feed_world, tmp_path):
     assert json.loads((tmp_path / "out" / "edge_report.json").read_text())["meta"]["options"]["seed"] == SEED
 
 
+def test_the_same_seed_in_the_option_and_the_configuration_runs(feed_world, tmp_path):
+    config = config_file(tmp_path, f"[memecoin]\nv2_null_seed = {SEED}\n")
+    assert evaluate(feed_world, tmp_path / "out", config=config) in (None, 0)
+    assert json.loads((tmp_path / "out" / "edge_report.json").read_text())["meta"]["options"]["seed"] == SEED
+
+
 # -------------------------------------------------------------------------------------------------- usage errors (2)
 
 def usage_error(capsys, call, text):
@@ -133,6 +139,12 @@ def usage_error(capsys, call, text):
 def test_without_a_seed_anywhere_it_is_a_usage_error(feed_world, tmp_path, capsys):
     usage_error(capsys, lambda: evaluate(feed_world, tmp_path / "out", seed=False), "seed")
     assert not (tmp_path / "out").exists()
+
+
+def test_a_seed_option_that_contradicts_the_configuration_is_a_usage_error(feed_world, tmp_path, capsys):
+    config = config_file(tmp_path, f"[memecoin]\nv2_null_seed = {SEED + 1}\n")
+    usage_error(capsys, lambda: evaluate(feed_world, tmp_path / "out", config=config), "v2_null_seed")
+    assert not (tmp_path / "out").exists()                                           # a different seed is not evidence
 
 
 def test_an_unknown_run_is_a_usage_error(feed_world, tmp_path, capsys):

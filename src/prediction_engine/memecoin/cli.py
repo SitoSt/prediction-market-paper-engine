@@ -560,6 +560,9 @@ def _evaluate(parser, settings, args, parse_instant) -> None:
     start, end = parse_instant(parser, "--from", args.start), parse_instant(parser, "--to", args.end)
     if end < start:
         parser.error("--to must not be earlier than --from")
+    if args.seed is not None and settings.v2_null_seed is not None and args.seed != settings.v2_null_seed:
+        parser.error(f"--seed {args.seed} differs from v2_null_seed {settings.v2_null_seed} of the configuration: "
+                     "the preregistration fixes one seed and a different one is not evidence")
     seed = args.seed if args.seed is not None else settings.v2_null_seed
     if seed is None:
         parser.error("memecoin evaluate needs --seed or v2_null_seed in the configuration (fixed in the v2 preregistration)")

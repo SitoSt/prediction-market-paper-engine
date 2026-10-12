@@ -73,6 +73,9 @@ def test_the_report_has_every_section_of_the_spec_and_no_float_anywhere():
         "tags": {"shadow": "shadow-v2", "rug": "rug-entry-v2", "bootstrap": "bootstrap-v2", "mde": "mde-v2",
                  "null": "random_eligible-v2"}}
     assert meta["settings"]["values"]["entry_size_sol"] == "0.025" and "jupiter_api_key" not in canonical_json(document)
+    assert "seed" not in meta["settings"]["values"] and meta["settings"]["values"]["v2_null_seed"] is None  # unset: null
+    fixed = build_report(evaluation_of(both(40)), MemecoinSettings(v2_null_seed=20261012)).document
+    assert fixed["meta"]["settings"]["values"]["v2_null_seed"] == "20261012"         # the real seed setting
     assert set(document["limits"]) == set(LIMITS) and "entry_delay" in document["limits"]
     assert set(document["counts"]["by_strategy"]["breakout_24h"]) >= {
         "states", "signal_rejections", "shadow_rejections", "censored_signals", "censored_shadows", "exclusion"}

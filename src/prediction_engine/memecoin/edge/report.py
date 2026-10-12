@@ -79,7 +79,7 @@ REPORT_SETTINGS = (
     "universe_min_liquidity_usd", "reference_max_age_seconds", "coverage_max_age_seconds", "plan_stop_pct",
     "plan_partial_at_pct", "plan_partial_fraction", "plan_trailing_pct", "plan_cap_pct", "plan_max_hold_seconds",
     "plan_max_hold_after_partial_seconds", "reentry_cooldown_seconds", "dense_sample_seconds", "sparse_sample_seconds",
-    "seed",
+    "v2_null_seed",
 )
 LIMITS = {
     "entry_delay": (
@@ -239,6 +239,11 @@ def _mde(pairs: Sequence[SignalPair], *, seed: int, bootstrap: int,
     return block, returns
 
 
+def _setting_text(value: object) -> str | None:
+    """A setting as report text; an unset one (None, e.g. `v2_null_seed`) stays null instead of the text "None"."""
+    return None if value is None else str(value)
+
+
 def _assessment(a: Assessment, verdict: str) -> dict[str, object]:
     return {
         "verdict": verdict, "n_entries": a.n_entries, "n_days": a.n_days, "max_day_share": a.max_day_share,
@@ -349,7 +354,7 @@ def build_report(evaluation: Evaluation, settings: MemecoinSettings) -> Report:
                          "tags": {"shadow": SHADOW_TAG, "rug": RUG_TAG, "bootstrap": BOOTSTRAP_TAG, "mde": MDE_PICK_TAG,
                                   "null": NULL_TAG}},
             "settings": {"fingerprint": evaluation.settings_fingerprint,
-                         "values": {name: str(getattr(settings, name)) for name in REPORT_SETTINGS}},
+                         "values": {name: _setting_text(getattr(settings, name)) for name in REPORT_SETTINGS}},
             "options": {"seed": options.seed, "k": options.k, "min_candidates": options.min_candidates,
                         "rug_mode": options.rug_mode, "rug_rates": rates, "unseen_mode": options.unseen_mode,
                         "bootstrap": options.bootstrap, "run_id": options.run_id},
