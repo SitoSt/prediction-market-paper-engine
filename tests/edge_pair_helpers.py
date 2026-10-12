@@ -9,11 +9,14 @@ from memecoin_helpers import NOW
 from slot_helpers import BASE
 
 from prediction_engine.memecoin.edge.collect import SignalEntry
+from prediction_engine.memecoin.edge.coverage import DayCoverage
+from prediction_engine.memecoin.edge.run import EvalOptions, Evaluation
 from prediction_engine.memecoin.edge.shadows import ShadowPick
 from prediction_engine.memecoin.edge.stats import (
     PairDiff,
     PairInput,
     ShadowResult,
+    classify_pairs,
 )
 from prediction_engine.memecoin.edge.types import PositionResult, PositionStatus
 from prediction_engine.memecoin.operator_storage import to_json
@@ -90,3 +93,36 @@ def pair_diff(i, *, day=0, mint=None, diff="0.05", ret="0.05", strategy="breakou
         signal_id=f"{strategy}|{mint}|{slot}", strategy=strategy, day=date(2026, 10, 1) + timedelta(days=day), mint=mint,
         ret_signal=D(ret), ret_shadow_mean=D(ret) - D(diff), diff=D(diff), n_valid_shadows=20,
         components={"fee": D("0.0001"), "red": D("0.0004"), "impact": D("0.0002")})
+
+
+# ------------------------------------------------------------------------------------- whole evaluations by hand
+
+def bulk_inputs(n, *, strategy="breakout_24h", days=30, signal_ret="0.08", rejected_every=0, first_day=0):
+    """`n` pairs of one strategy on `days` UTC days (different coins, so nothing is locked). Shadows return 2-4 %
+    (varying per signal), so the difference is positive whenever the signal returns `signal_ret`. Every
+    `rejected_every`-th signal is rejected when that is not 0."""
+    inputs = []
+    for i in range(n):
+        slot = BASE + 288 * (first_day + i % days) + 6 + i // days
+        decided = slot_start(slot) + timedelta(seconds=1)
+        signal = rejected() if rejected_every and i % rejected_every == 0 else closed(
+            signal_ret, entry_at=decided + timedelta(seconds=305), exit_at=decided + timedelta(hours=3))
+        shadow_ret = str(D("0.02") + D(i % 3) / 100)
+        inputs.append(pair_input(f"{strategy[:3]}{i}", strategy=strategy, slot=slot, signal=signal,
+                                 shadow_rets=[shadow_ret] * 20))
+    return inputs
+
+
+def evaluation_of(inputs, *, bootstrap=50, seed=7, low_days=(), reconciliation=None, end=END):
+    """An `Evaluation` assembled from hand-made `PairInput`s: all three unseen policies give the same inputs.
+    `low_days` are dates whose coverage is 50 % instead of 100 %."""
+    options = EvalOptions(start=NOW, end=end, seed=seed, bootstrap=bootstrap)
+    days = sorted({item.entry.day for item in inputs})
+    coverage = {day: DayCoverage(day, 100, 50 if day in low_days else 100, 5) for day in days}
+    policies = {name: tuple(inputs) for name in ("surcharge_0", "surcharge_30", "total_loss")}
+    return Evaluation(
+        options=options, settings_fingerprint="f" * 16, strategy_versions=(("breakout_24h", "1"), ("dip_reversion", "1")),
+        source_sha256="a" * 64, series_sha256="b" * 64, first_snapshot_id=1, last_snapshot_id=99, series_rows=10,
+        late_rows=0, cache_hit=False, entries=tuple(item.entry for item in inputs), inputs=tuple(inputs),
+        inputs_by_policy=policies, pairs=tuple(classify_pairs(inputs, end_at=end)), coverage=coverage,
+        reconciliation=reconciliation)
