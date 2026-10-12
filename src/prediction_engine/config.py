@@ -160,6 +160,9 @@ class MemecoinSettings(StrictModel):
     dead_liquidity_usd: float = Field(default=100, ge=0)
     coverage_slot_seconds: int = Field(default=300, ge=30)
     coverage_max_age_seconds: int = Field(default=600, gt=0)
+    # operator v2 (plan C): unseen positions (spec §8.4); a-priori starting values, PENDING the v2 preregistration
+    unverified_close_seconds: int = Field(default=86400, gt=0)      # from the start of verification to the last sale
+    unverified_surcharge: float = Field(default=0.30, ge=0, lt=1)   # conservative haircut on the last confirmed price
 
     @field_validator("reference_sol_pool")
     @classmethod

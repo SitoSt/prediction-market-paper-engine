@@ -98,7 +98,7 @@ def make_feed(tmp_path, *, dex_script, open_pools=lambda: set(), gecko=None, uni
     snaps, verifications = [], []
     feed = Feed(MemecoinSettings(), dex=FakeDex(dex_script), gecko=gecko or FakeGecko(), jupiter=jupiter, database=database,
                 open_positions=open_pools, on_snapshot=snaps.append,
-                on_verification=lambda key, state: verifications.append((key, state)), clock=clock)
+                on_verification=lambda key, state, _at: verifications.append((key, state)), clock=clock)
     if universe:
         feed.use_universe({"mintA": "poolA"})
     feed.verifications = verifications

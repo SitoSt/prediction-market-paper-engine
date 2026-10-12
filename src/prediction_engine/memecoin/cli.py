@@ -1,4 +1,5 @@
-"""`prediction-engine memecoin ...` commands: collect, replay, report, compare, feed, universe-photo."""
+"""`prediction-engine memecoin ...` commands: collect, replay, report, compare, feed, universe-photo, operate,
+operate-replay, operator-status."""
 
 from __future__ import annotations
 
@@ -20,11 +21,15 @@ from prediction_engine.storage import Database
 
 from .collector import Collector
 from .dexscreener import DexScreenerClient
-from .feed import Feed
+from .feed import CallbackFatal, Feed
 from .feed_storage import FeedRepository
 from .gecko import CoinGeckoClient, DailyCallCounter, MonthlyCallCounter
 from .http import HttpxJsonClient
 from .jupiter import JupiterClient
+from .operator import OperatorFault
+from .operator_report import build_operator_status
+from .operator_run import new_run_id, replay_range, replay_run, resume_run, start_run
+from .operator_storage import OperatorStore, ReplayDivergence
 from .replay import run_in_memory, run_replay, settings_fingerprint
 from .reports import build_meme_report, rug_sensitivity, summarize_trades
 from .storage import SnapshotRepository
@@ -33,6 +38,7 @@ from .watch import RateBudget, RateGate
 
 MEME_DATABASE_NAME = "memecoin.db"
 PHOTO_DRAIN_LIMIT_SECONDS = 20 * 60
+HEARTBEAT_SECONDS = 60.0
 
 
 def add_memecoin_parser(commands) -> None:
@@ -73,6 +79,23 @@ def add_memecoin_parser(commands) -> None:
     common(photo)
     env_file(photo)
 
+    operate = sub.add_parser("operate", help="operator v2: feed + strategies + engine v2, paper only (long running, server)")
+    common(operate)
+    env_file(operate)
+    operate.add_argument("--resume", default=None, metavar="RUN_ID", help="continue a recorded run (rebuilt from its rows)")
+    operate.add_argument("--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING", "ERROR"))
+
+    operate_replay = sub.add_parser("operate-replay", help="re-run a recorded operator run, or a time range, into a new database")
+    common(operate_replay)
+    operate_replay.add_argument("--run-id", default=None, help="recorded operator run to re-run exactly")
+    operate_replay.add_argument("--from", dest="start", default=None, help="range start (ISO-8601 with timezone)")
+    operate_replay.add_argument("--to", dest="end", default=None, help="range end (ISO-8601 with timezone)")
+
+    status = sub.add_parser("operator-status", help="read-only status of an operator run (JSON)")
+    common(status)
+    status.add_argument("--run-id", default=None, help="defaults to the latest run")
+    status.add_argument("--db", type=Path, default=None, help="database to read (defaults to DATA_DIR/memecoin.db)")
+
     compare = sub.add_parser("compare", help="replay the same range once per strategy and list the results side by side")
     common(compare)
     compare.add_argument("--strategies", required=True, help="comma-separated strategy names")
@@ -100,7 +123,7 @@ def run_memecoin(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
     from prediction_engine.cli import _parse_instant  # lazy: cli imports this module
 
     command = args.memecoin_command
-    if command in ("feed", "universe-photo"):
+    if command in ("feed", "universe-photo", "operate"):
         load_env_file(args.env_file)                         # before _load: load_config reads the environment
     settings, data_dir = _load(parser, args)
     if command == "collect":
@@ -109,6 +132,12 @@ def run_memecoin(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
         _feed(settings, data_dir, args.log_level)
     elif command == "universe-photo":
         _universe_photo(settings, data_dir)
+    elif command == "operate":
+        _operate(parser, settings, data_dir, args)
+    elif command == "operate-replay":
+        _operate_replay(parser, settings, data_dir, args, _parse_instant)
+    elif command == "operator-status":
+        _operator_status(parser, data_dir, args)
     elif command == "replay":
         start, end = _parse_instant(parser, "--from", args.start), _parse_instant(parser, "--to", args.end)
         _replay(parser, settings, data_dir, args, start, end)
@@ -162,7 +191,8 @@ def _make_gecko_http() -> HttpxJsonClient:
     return HttpxJsonClient(min_interval_seconds=1)
 
 
-def _build_feed(settings, database: Database) -> tuple[Feed, list, MonthlyCallCounter]:
+def _build_feed(settings, database: Database, *, open_positions=lambda: set(), on_snapshot=None,
+                on_verification=None, on_batch_end=None) -> tuple[Feed, list, MonthlyCallCounter]:
     """The real clients and the Feed. The DexScreener gate and the feed share ONE budget (see RateGate / Feed._fetch)."""
     budget = RateBudget(settings.dex_requests_per_minute, settings.rate_limit_cooldown_seconds)
     clients = [_make_dex_http(), _make_jupiter_http(), _make_gecko_http()]
@@ -176,7 +206,8 @@ def _build_feed(settings, database: Database) -> tuple[Feed, list, MonthlyCallCo
         gecko=CoinGeckoClient(gecko_http, settings.coingecko_demo_api_key, counter,
                               dead_liquidity_usd=settings.dead_liquidity_usd, daily_counter=daily),
         jupiter=JupiterClient(jupiter_http, settings.jupiter_api_key), database=database,
-        open_positions=lambda: set(), on_snapshot=None, budget=budget,
+        open_positions=open_positions, on_snapshot=on_snapshot, on_verification=on_verification,
+        on_batch_end=on_batch_end, budget=budget,
     )
     return feed, clients, counter
 
@@ -217,6 +248,127 @@ def _feed(settings, data_dir: Path, log_level: str) -> None:
     finally:
         logger.info("event=memecoin_feed_exit stats=%s", dict(feed.stats))
         database.close()
+
+
+async def _heartbeat(store: OperatorStore, run_id: str, stop: asyncio.Event) -> None:
+    """Wall-clock liveness for the status report and future alerts; independent of market events."""
+    while not stop.is_set():
+        with store.transaction():
+            store.heartbeat(run_id, _utcnow())
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=HEARTBEAT_SECONDS)
+        except TimeoutError:
+            pass
+
+
+def _operate(parser, settings, data_dir: Path, args) -> None:
+    if settings.v2_null_seed is None:
+        parser.error("memecoin operate needs v2_null_seed in the configuration (fixed in the v2 preregistration commit)")
+    configure_logging(args.log_level)
+    logger = logging.getLogger("prediction_engine.memecoin")
+    database = Database.open(data_dir / MEME_DATABASE_NAME)
+    store = OperatorStore(database)
+    try:
+        if args.resume:
+            operator = resume_run(settings, database, run_id=args.resume, clock=_utcnow)
+        else:
+            operator = start_run(settings, database, now=_utcnow(), clock=_utcnow)
+    except ValueError as exc:
+        database.close()
+        parser.error(str(exc))
+    except (ReplayDivergence, OperatorFault) as exc:      # the recorded run no longer replays: not a usage error
+        database.close()
+        logger.error("event=memecoin_operate_resume_failed error_type=%s", type(exc).__name__)
+        parser.exit(1, f"{parser.prog}: error: {type(exc).__name__}: {exc}\n")
+    on_snapshot, on_verification, on_batch_end = operator.feed_callbacks()
+    feed, clients, _ = _build_feed(settings, database, open_positions=operator.open_positions,
+                                   on_snapshot=on_snapshot, on_verification=on_verification,
+                                   on_batch_end=on_batch_end)
+    feed.sol_usd = operator.sol_usd                         # one tracker: the replayed history continues live
+    logger.info("event=memecoin_operate_start run_id=%s resumed=%s", operator.run_id, bool(args.resume))
+    outcome = {"status": "stopped", "reason": "signal"}
+
+    async def main() -> None:
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for number in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(number, stop.set)
+            except (NotImplementedError, ValueError):
+                pass
+        beat = asyncio.create_task(_heartbeat(store, operator.run_id, stop))
+        # a heartbeat that dies (a storage error) stops the feed; `await beat` below re-raises it: the run fails
+        beat.add_done_callback(lambda task: stop.set() if not task.cancelled() and task.exception() else None)
+        try:
+            feed.start()
+            await feed.run(stop)
+        finally:
+            stop.set()
+            await beat
+            await _close_all(clients)
+
+    try:
+        asyncio.run(main())
+    except (sqlite3.Error, CallbackFatal) as error:
+        outcome = {"status": "failed", "reason": type(error).__name__}
+        logger.error("event=memecoin_operate_failed run_id=%s error_type=%s", operator.run_id, type(error).__name__)
+        raise
+    finally:
+        try:
+            with store.transaction():
+                store.close_run(operator.run_id, _utcnow(), outcome["status"], outcome["reason"],
+                                last_snapshot_id=store.latest_snapshot_id())     # the feed has stopped writing
+        except sqlite3.Error:
+            logger.error("event=memecoin_operate_close_failed run_id=%s", operator.run_id)
+        logger.info("event=memecoin_operate_exit run_id=%s stats=%s", operator.run_id, dict(feed.stats))
+        database.close()
+
+
+def _operate_replay(parser, settings, data_dir: Path, args, parse_instant) -> None:
+    by_run = args.run_id is not None
+    if by_run == (args.start is not None or args.end is not None) or (not by_run and None in (args.start, args.end)):
+        parser.error("operate-replay needs either --run-id or both --from and --to")
+    source = _open_source(parser, data_dir)
+    try:
+        if by_run:
+            run_id = args.run_id
+            target_path = data_dir / f"{run_id}-replay.db"
+        else:
+            start, end = parse_instant(parser, "--from", args.start), parse_instant(parser, "--to", args.end)
+            if end < start:
+                parser.error("--to must not be earlier than --from")
+            run_id = new_run_id(settings, start).replace("operator-", "operator-replay-", 1)
+            target_path = data_dir / f"{run_id}.db"
+        if target_path.exists():
+            parser.error(f"replay database already exists: {target_path}")
+        target = Database.open(target_path)
+        try:
+            if by_run:
+                replay_run(settings, source, target, run_id=run_id)
+            else:
+                replay_range(settings, source, target, run_id=run_id, start=start, end=end)
+            payload = build_operator_status(target, run_id, _utcnow())
+        except ValueError as exc:
+            parser.error(str(exc))
+        finally:
+            target.close()
+    finally:
+        source.connection.close()
+    payload["database"] = str(target_path)
+    print(json.dumps(payload, indent=2))
+
+
+def _operator_status(parser, data_dir: Path, args) -> None:
+    path = args.db if args.db is not None else data_dir / MEME_DATABASE_NAME
+    try:
+        database = Database.open_readonly(path)
+    except (FileNotFoundError, RuntimeError) as exc:
+        parser.error(str(exc))
+    try:
+        payload = build_operator_status(database, args.run_id, _utcnow())
+    finally:
+        database.connection.close()
+    print(json.dumps(payload, indent=2))
 
 
 def _unpinnable_reasons(database: Database, mints: list[str], pinned: set[str]) -> dict[str, int]:

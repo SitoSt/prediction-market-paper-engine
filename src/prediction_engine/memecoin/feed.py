@@ -21,7 +21,7 @@ from .pins import MAX_PER_CALL, pin_tokens
 from .secondary import SecondaryResult, SecondaryStatus
 from .storage import SnapshotRepository
 from .universe import evaluate_token, rule_description
-from .verification import Verifier, VerifyState
+from .verification import PoolWatch, Verifier, VerifyState
 from .watch import WSOL, Batch, PoolKey, RateBudget, SolUsdTracker, WatchScheduler
 
 NETWORK = "solana"
@@ -31,6 +31,11 @@ UNIVERSE_RETRY_SECONDS = 300.0
 COLLAPSE_RETRY_SECONDS = 3600.0
 REQUEST_SOURCE = "dexscreener_request"
 VERIFICATION_SOURCE = "verification"
+WATCH_STATE_SOURCE = "watch_state"           # every verification-state change, recorded before the callback runs
+
+
+class CallbackFatal(Exception):
+    """Raised by a callback (the operator) that must stop the feed instead of being counted and skipped."""
 
 
 def _utcnow() -> datetime:
@@ -48,7 +53,8 @@ class Feed:
     def __init__(self, settings, *, dex, gecko, jupiter, database: Database,
                  open_positions: Callable[[], set[PoolKey]] = lambda: set(),
                  on_snapshot: Callable[[PoolSnapshot], None] | None = None,
-                 on_verification: Callable[[PoolKey, VerifyState], None] | None = None,
+                 on_verification: Callable[[PoolKey, VerifyState, datetime], None] | None = None,
+                 on_batch_end: Callable[[datetime], None] | None = None,
                  clock=_utcnow, budget: RateBudget | None = None, logger=None):
         self._settings, self._clock = settings, clock
         self.budget = budget or RateBudget(settings.dex_requests_per_minute, settings.rate_limit_cooldown_seconds)
@@ -56,6 +62,7 @@ class Feed:
         self._snapshots = SnapshotRepository(database)
         self._store = FeedRepository(database)
         self._open_positions, self._on_snapshot, self._on_verification = open_positions, on_snapshot, on_verification
+        self._on_batch_end = on_batch_end
         self._logger = logger or logging.getLogger("prediction_engine.memecoin")
         self.scheduler = WatchScheduler(settings)
         self.verifier = Verifier(settings)
@@ -130,7 +137,7 @@ class Feed:
                     return await self._fetch(Batch((), False), now)      # the SOL/USD rate must not go stale
                 return IDLE_SECONDS
             return await self._fetch(batch, now)
-        except (asyncio.CancelledError, sqlite3.Error):
+        except (asyncio.CancelledError, sqlite3.Error, CallbackFatal):
             raise
         except Exception as error:  # noqa: BLE001 - the feed must outlive provider and callback faults
             self.stats["errors"] += 1
@@ -159,6 +166,8 @@ class Feed:
                 raise
             except sqlite3.Error as error:
                 self._logger.error("event=feed_storage_error error=%s", type(error).__name__)
+                raise
+            except CallbackFatal:
                 raise
             except Exception as error:  # noqa: BLE001 - the feed must outlive provider and callback faults
                 self.stats["errors"] += 1
@@ -302,7 +311,9 @@ class Feed:
             raise
         except Exception as error:  # noqa: BLE001 - the feed must outlive provider and callback faults
             self.stats["errors"] += 1
-            self.scheduler.mark_failure(batch.pools, self._clock())     # no miss, no attempt mark: retry smaller, later
+            failed_at = self._clock()
+            self._lone_failure_miss(batch, failed_at)
+            self.scheduler.mark_failure(batch.pools, failed_at)         # no attempt mark: retry smaller, later
             self._logger.warning("event=feed_dex_error error_type=%s", type(error).__name__)
             return ERROR_WAIT_SECONDS
         received = self._clock()
@@ -339,6 +350,8 @@ class Feed:
                 continue
             seen.add(key)
             self._emit(snapshot)
+        if seen:                                             # every pool of the batch is in: the replay marks it too
+            self._call(self._on_batch_end, received)
         self.scheduler.mark_attempt(batch.pools, received)
         pools = [key for key in batch.pools if key[1] != reference]
         if not reference_usable and any(key not in seen for key in pools):
@@ -355,7 +368,7 @@ class Feed:
             else:
                 continue                                     # canary failed: nobody is charged
             if after is not before:
-                self._notify(key, after)
+                self._notify(key, after, received)
         for key in batch.pools:
             self._store.save_watch(self.scheduler.watch(key))
         await self._verify_due(received)
@@ -385,28 +398,59 @@ class Feed:
             result = results.get(watch.pool_address) or SecondaryResult(SecondaryStatus.UNAVAILABLE)
             before = watch.state
             after = self.verifier.secondary(watch, result, now)
-            self._store.save_watch(watch)
             recorded[watch.pool_address] = {
                 "status": result.status.value, "liquidity_usd": result.liquidity_usd,
                 "price_usd": None if result.price_usd is None else str(result.price_usd), "state": after.value}
             if after is not before:
-                self._notify(key, after)
+                self._notify(key, after, now, save=watch)
+            else:
+                self._store.save_watch(watch)
         self._snapshots.append(NETWORK, "batch", VERIFICATION_SOURCE, now, {"results": recorded})
 
+    def _lone_failure_miss(self, batch, now: datetime) -> None:
+        """Spec §8.2: a pool that fails ALONE again after the reference answered in between is not being seen, so it
+        counts as a primary miss. A whole-feed outage never does: the reference fails too and stays stale."""
+        pools = [key for key in batch.pools if key[1] != self._settings.reference_sol_pool]
+        if len(pools) != 1:
+            return
+        key = pools[0]
+        previous = self.scheduler.failure_at(key)
+        if previous is None or self._last_reference_at is None or self._last_reference_at <= previous:
+            return
+        watch = self.scheduler.watch(key)
+        before = watch.state
+        after = self.verifier.primary(watch, False, now)
+        if after is not before:
+            self._notify(key, after, now, save=watch)
+        else:
+            self._store.save_watch(watch)
+
     def _emit(self, snapshot: PoolSnapshot) -> None:
-        if self._on_snapshot is None:
+        self._call(self._on_snapshot, snapshot)
+
+    def _call(self, callback, *args) -> None:
+        if callback is None:
             return
         try:
-            self._on_snapshot(snapshot)
+            callback(*args)
+        except (sqlite3.Error, CallbackFatal):
+            raise                                            # storage faults and operator faults stop the feed
         except Exception as error:  # noqa: BLE001 - the feed must outlive provider and callback faults
             self.stats["callback_errors"] += 1
             self._logger.warning("event=feed_callback_error error_type=%s", type(error).__name__)
 
-    def _notify(self, key: PoolKey, state: VerifyState) -> None:
+    def _notify(self, key: PoolKey, state: VerifyState, at: datetime, *, save: PoolWatch | None = None) -> None:
+        """Raw first: the state change is recorded (replay reads it) before the watch carrying it is saved (`save`)
+        and before any callback sees it, so a failed write never leaves a saved state without its row."""
+        self._snapshots.append(key[0], key[1], WATCH_STATE_SOURCE, at, {"state": state.value})
+        if save is not None:
+            self._store.save_watch(save)
         if self._on_verification is None:
             return
         try:
-            self._on_verification(key, state)
+            self._on_verification(key, state, at)
+        except (sqlite3.Error, CallbackFatal):
+            raise
         except Exception as error:  # noqa: BLE001 - the feed must outlive provider and callback faults
             self.stats["callback_errors"] += 1
             self._logger.warning("event=feed_callback_error error_type=%s", type(error).__name__)
