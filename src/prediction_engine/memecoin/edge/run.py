@@ -22,6 +22,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime
@@ -239,15 +240,26 @@ def check_settings(settings: MemecoinSettings) -> None:
     _check_latency(settings)
 
 
+def _find_run(database, run_id: str):
+    """The run, or None when it is unknown or the copy has no operator tables (a backup taken before the operator)."""
+    try:
+        return OperatorStore(database).run(run_id)
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+        return None
+
+
 def run_evaluation(settings: MemecoinSettings, backup: Path, scratch: Path, options: EvalOptions) -> Evaluation:
     """Run the whole evaluation. Raises what `open_source` raises (`FileNotFoundError`, `SourceIsLive`), `ValueError`
-    for a latency the evaluator cannot replicate, `RunNotFound` for an unknown `run_id` and `SourceChanged` when the
+    for a latency the evaluator cannot replicate, `RunNotFound` for an unknown `run_id` (or a copy without operator
+    tables) and `SourceChanged` when the
     original changed while it ran."""
     check_settings(settings)
     opened = open_source(backup, scratch)
     series: SeriesStore | None = None
     try:
-        if options.run_id is not None and OperatorStore(opened.database).run(options.run_id) is None:
+        if options.run_id is not None and _find_run(opened.database, options.run_id) is None:
             raise RunNotFound(options.run_id)                      # refuse before spending a pass on it
         result, series, hit = run_pass_a(settings, opened.database, Path(scratch), opened.original_sha256, options)
         by_policy = {name: evaluate_inputs(series, result.entries, eval_params(settings, options, policy), options)

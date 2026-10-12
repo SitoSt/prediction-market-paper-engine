@@ -4,7 +4,7 @@ import shutil
 from decimal import Decimal
 
 import pytest
-from edge_run_helpers import SEED, only_files
+from edge_run_helpers import SEED, only_files, without_operator_tables
 
 from prediction_engine.memecoin.edge.reconcile import RunNotFound
 from prediction_engine.memecoin.edge.rug import entry_draw, rugged
@@ -217,3 +217,9 @@ def test_the_series_is_closed_when_pass_a_fails(feed_world, tmp_path, monkeypatc
     with pytest.raises(RuntimeError, match="crashed"):
         run_evaluation(feed_world.settings, feed_world.backup, tmp_path / "s", options(feed_world))
     assert len(closed) == 1
+
+
+def test_a_run_id_against_a_backup_without_operator_tables_is_run_not_found(feed_world, tmp_path):
+    copy = without_operator_tables(feed_world, tmp_path)
+    with pytest.raises(RunNotFound, match="operator-run"):
+        run_evaluation(feed_world.settings, copy, tmp_path / "scratch", options(feed_world))

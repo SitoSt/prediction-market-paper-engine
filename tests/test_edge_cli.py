@@ -5,7 +5,7 @@ import shutil
 from pathlib import Path
 
 import pytest
-from edge_run_helpers import SEED, build_world, only_files
+from edge_run_helpers import SEED, build_world, only_files, without_operator_tables
 
 from prediction_engine.cli import build_parser, main
 from prediction_engine.memecoin.edge import run as run_module
@@ -149,6 +149,14 @@ def test_a_seed_option_that_contradicts_the_configuration_is_a_usage_error(feed_
 
 def test_an_unknown_run_is_a_usage_error(feed_world, tmp_path, capsys):
     usage_error(capsys, lambda: evaluate(feed_world, tmp_path / "out", "--run-id", "nope", run_id=False), "nope")
+
+
+def test_a_run_id_on_a_backup_without_operator_tables_is_a_usage_error(feed_world, tmp_path, capsys):
+    (tmp_path / "w").mkdir()
+    copy = without_operator_tables(feed_world, tmp_path / "w")
+    old = feed_world.__class__(copy, feed_world.start, feed_world.end, feed_world.settings, feed_world.run_id)
+    usage_error(capsys, lambda: evaluate(old, tmp_path / "out"), feed_world.run_id)
+    assert not (tmp_path / "out" / "edge_report.json").exists()
 
 
 def test_a_missing_backup_a_live_one_and_bad_values_are_usage_errors(feed_world, tmp_path, capsys):

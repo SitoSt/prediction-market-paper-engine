@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -67,3 +69,15 @@ def build_world(directory: Path, *, with_run: bool = True, name: str = "memecoin
 
 def only_files(directory: Path) -> set[str]:
     return {str(p.relative_to(directory)) for p in directory.rglob("*") if p.is_file()}
+
+
+def without_operator_tables(world: World, directory: Path) -> Path:
+    """A copy of the backup whose operator run table is gone (a backup taken before the operator existed)."""
+    copy = directory / "old.backup"
+    shutil.copyfile(world.backup, copy)
+    connection = sqlite3.connect(copy)
+    connection.execute("DROP TABLE operator_runs")
+    connection.commit()
+    connection.close()
+    assert not list(directory.glob("old.backup-*"))                                  # no -wal left: not a live file
+    return copy
