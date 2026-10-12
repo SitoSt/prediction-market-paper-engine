@@ -197,7 +197,9 @@ def test_an_inexact_conciliation_exits_1_after_writing_the_report(tmp_path, caps
         evaluate(world, tmp_path / "out")
     assert stop.value.code == 1
     report = tmp_path / "out" / "edge_report.json"
-    assert report.exists() and json.loads(report.read_text())["reconciliation"]["exact"] is False
+    document = json.loads(report.read_text())
+    assert report.exists() and document["reconciliation"]["exact"] is False
+    assert document["verdict"]["reconciled"] is False and document["verdict"]["prior"] == "unreconciled"
     assert json.loads(capsys.readouterr().out)["report_sha256"] == report_hash_of_file(report)
 
 

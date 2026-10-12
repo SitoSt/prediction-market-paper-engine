@@ -13,6 +13,7 @@ from slot_helpers import BASE
 
 from prediction_engine.config import MemecoinSettings
 from prediction_engine.memecoin.edge import report as report_module
+from prediction_engine.memecoin.edge.reconcile import Reconciliation
 from prediction_engine.memecoin.edge.report import (
     LIMITS,
     REPORT_FILE,
@@ -193,6 +194,28 @@ def test_the_days_without_coverage_are_left_out_of_the_statistics_and_counted():
     assert document["assessment"]["breakout_24h"]["n_entries"] + document["assessment"]["dip_reversion"]["n_entries"] == 1200 - excluded
     included = document["sensitivities"]["breakout_24h"]["low_coverage_days_included"]["n"]
     assert included == 600                                                             # the sensitivity brings them back
+
+
+def reconciliation(exact):
+    return Reconciliation(run_id="run", exact=exact, n_run=1200, n_evaluator=1200, n_matched=1200 if exact else 1199,
+                          only_in_run=() if exact else ("breakout_24h|gone|1",), only_in_evaluator=(), json_differs=(),
+                          outcomes=(), warnings=())
+
+
+def test_an_exact_conciliation_or_none_leaves_the_verdict_reconciled():
+    for found in (None, reconciliation(True)):
+        document = report_of(both(), reconciliation=found).document
+        assert document["verdict"]["reconciled"] is True and document["verdict"]["prior"] == "go"
+        assert '"go"' in canonical_json(document)
+
+
+def test_an_inexact_conciliation_forces_every_verdict_to_unreconciled_and_never_a_go():
+    document = report_of(both(), reconciliation=reconciliation(False)).document       # a clean go otherwise
+    verdict = document["verdict"]
+    assert verdict["reconciled"] is False and verdict["prior"] == "unreconciled" and verdict["go_for"] == []
+    assert verdict["per_strategy"] == {"breakout_24h": "unreconciled", "dip_reversion": "unreconciled"}
+    assert {document["assessment"][s]["verdict"] for s in ("breakout_24h", "dip_reversion")} == {"unreconciled"}
+    assert '"go"' not in canonical_json(document) and document["reconciliation"]["exact"] is False
 
 
 # ------------------------------------------------------------------------------------------------ the MDE per strategy

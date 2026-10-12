@@ -5,7 +5,8 @@ Contract:
   same copy and options give the same bytes; `report_sha256` is the sha256 of the canonical JSON of the report WITHOUT
   that field. Decimal is text (never a float), keys are sorted, every counter lists all its keys;
 - the prior verdict is computed HERE (the command never states one): per strategy `insufficient`, `inconclusive`,
-  `no_go` or `go` (see `discard.py`), and an overall one;
+  `no_go` or `go` (see `discard.py`), and an overall one. When a conciliation with a run was requested and is not
+  exact, `verdict.reconciled` is False and every verdict is `unreconciled` (never a `go`);
 - the MDE is computed ONCE PER STRATEGY, from that strategy's shadows' returns alone (the signal's returns are never
   passed to it), each with its own seed stream (`mde_seed`); each strategy's verdict uses its own MDE. The input is
   written to one file keyed by strategy; the hash of each strategy's part and of the whole file are published so they
@@ -73,6 +74,7 @@ SCHEMA = "edge-report-1"
 REPORT_FILE = "edge_report.json"
 SIGNALS_FILE = "signals.jsonl"
 SHADOW_RETURNS_FILE = "shadow_returns.json"
+UNRECONCILED = "unreconciled"                    # the verdict of every strategy when the conciliation is not exact
 REPORT_SETTINGS = (
     "entry_size_sol", "capital_sol", "account_deposit_sol", "network_fee_sol", "dex_fee_rate", "latency_seconds",
     "max_slippage", "entry_max_price_deviation", "max_size_liquidity_fraction", "operator_rug_rate",
@@ -293,6 +295,7 @@ def build_report(evaluation: Evaluation, settings: MemecoinSettings) -> Report:
     options = evaluation.options
     rates = options.rates
     pairs = list(evaluation.pairs)
+    reconciled = evaluation.reconciliation is None or evaluation.reconciliation.exact
     covered = filter_by_coverage(pairs, evaluation.coverage)
     signal_lines = tuple(_signal_line(p, rates) for p in pairs)
     signals_sha256 = sha256_text("".join(line + "\n" for line in signal_lines))
@@ -320,7 +323,8 @@ def build_report(evaluation: Evaluation, settings: MemecoinSettings) -> Report:
         costly = build_pair_diffs(kept, rug_rate=DECISIVE_RATE, cost_multiplier=COST_MULTIPLIER)
         assessment = assess_strategy(strategy, base=by_rate[DECISIVE_RATE], stress=by_rate[STRESS_RATE], costly=costly,
                                      exclusion=exclusion, seed=options.seed, bootstrap=options.bootstrap)
-        verdicts[strategy] = verdict_for(assessment, mde[strategy]["value"])     # type: ignore[index]
+        verdicts[strategy] = (verdict_for(assessment, mde[strategy]["value"])     # type: ignore[index]
+                              if reconciled else UNRECONCILED)
         assessments[strategy] = _assessment(assessment, verdicts[strategy])
         diffs = by_rate[DECISIVE_RATE]
         records = {p.entry.record.signal_id: p.entry.record for p in kept}
@@ -338,7 +342,7 @@ def build_report(evaluation: Evaluation, settings: MemecoinSettings) -> Report:
                 for name in POLICIES},
             "usd": usd_summary(kept),
         }
-    verdict, go_for = overall_verdict(verdicts)
+    verdict, go_for = overall_verdict(verdicts) if reconciled else (UNRECONCILED, ())
     unseen = {strategy: unseen_views(_by_strategy(covered.pairs, strategy), DECISIVE_RATE) for strategy in EVALUATED_STRATEGIES}
 
     document: dict[str, object] = {
@@ -369,7 +373,7 @@ def build_report(evaluation: Evaluation, settings: MemecoinSettings) -> Report:
         "fill_delay": _fill_delays(pairs),
         "sensitivities": sensitivities,
         "mde": mde,
-        "verdict": {"prior": verdict, "go_for": go_for, "per_strategy": verdicts, "biased": biased,
+        "verdict": {"prior": verdict, "go_for": go_for, "per_strategy": verdicts, "biased": biased, "reconciled": reconciled,
                     "note": "Computed by the report from the preregistered criteria; the command states no verdict."},
         "reconciliation": evaluation.reconciliation,
         "limits": LIMITS,
