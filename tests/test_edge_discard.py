@@ -233,7 +233,7 @@ def test_a_clean_strategy_has_no_discard_and_a_go_when_the_mde_allows_it():
     assert [d.triggered for d in found.discards] == [False] * 8
     assert [d.name for d in found.discards] == ["ic", "cost", "best_5pct", "concentration", "rug", "halves", "sample", "bias"]
     assert found.n_entries == 600 and found.n_days == 30 and found.ci[1] > 0 and found.t_interval is not None
-    assert verdict_for(found, D("0.01")) == "go" and verdict_for(found, None) == "go"
+    assert verdict_for(found, D("0.01")) == "go" and verdict_for(found, None) == "inconclusive"
 
 
 def test_the_verdict_order_is_insufficient_then_inconclusive_then_no_go_then_go():
@@ -247,6 +247,12 @@ def test_the_verdict_order_is_insufficient_then_inconclusive_then_no_go_then_go(
     thin = assess(losing[:100])
     assert thin.insufficient and verdict_for(thin, D("0.5")) == "insufficient"       # too little data wins over everything
     assert verdict_for(assess([]), None) == "insufficient" and assess([]).ci is None
+
+
+def test_a_missing_mde_is_inconclusive_unless_the_data_is_insufficient():
+    base = [pair_diff(i, day=i % 30, mint=f"m{i}", diff="0.05", ret="0.06") for i in range(600)]
+    assert verdict_for(assess(base), None) == "inconclusive"                         # never a go without an MDE
+    assert verdict_for(assess(base[:100]), None) == "insufficient"                   # too little data still wins
 
 
 def test_a_token_over_ten_percent_is_a_no_go_once_the_amount_of_data_is_there():

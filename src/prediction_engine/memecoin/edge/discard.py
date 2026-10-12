@@ -9,7 +9,7 @@ median signal slot, an estimate above 0 in each), sample (amount of data and no 
 rates of the arms more than 10 points apart).
 
 Verdict per strategy, first match wins: `insufficient` (too little data: entries, weeks, days or tokens), `inconclusive`
-(MDE above 3 points), `no_go` (any discard), `go`. Overall: `go` if any strategy is `go` (and only for it), else
+(MDE above 3 points or missing), `no_go` (any discard), `go`. Overall: `go` if any strategy is `go` (and only for it), else
 `insufficient` if any is, else `inconclusive` if any is, else `no_go`. Decimal precision 50, no clock, no I/O.
 """
 
@@ -237,7 +237,7 @@ def assess_strategy(
 def verdict_for(assessment: Assessment, mde: Decimal | None) -> str:
     if assessment.insufficient:
         return "insufficient"
-    if mde is not None and is_inconclusive(mde):
+    if mde is None or is_inconclusive(mde):        # no MDE: the power cannot be established, never a go
         return "inconclusive"
     return "no_go" if any(d.triggered for d in assessment.discards) else "go"
 
