@@ -1,4 +1,5 @@
-"""The report: every section of the spec, a verdict computed by the report, one MDE from shadows alone, a stable hash."""
+"""The report: every section of the spec, a verdict computed by the report, one MDE per strategy from its shadows alone,
+a stable hash."""
 
 import hashlib
 import json
@@ -6,7 +7,7 @@ import random
 from decimal import Decimal
 
 import pytest
-from edge_pair_helpers import bulk_inputs, evaluation_of, pair_input, rejected
+from edge_pair_helpers import bulk_inputs, closed, evaluation_of, pair_input, rejected
 from edge_run_helpers import SEED
 from slot_helpers import BASE
 
@@ -20,6 +21,7 @@ from prediction_engine.memecoin.edge.report import (
     build_report,
     canonical_json,
     jsonable,
+    mde_seed,
     report_hash_of_file,
     write_outputs,
 )
@@ -90,9 +92,13 @@ def test_the_hash_is_the_sha256_of_the_canonical_report_without_it(tmp_path):
     assert {p.name for p in paths} == {REPORT_FILE, SIGNALS_FILE, SHADOW_RETURNS_FILE}
     assert len(list((tmp_path / "out").iterdir())) == 3
     assert report_hash_of_file(paths[0]) == report.report_sha256 == report.document["report_sha256"]
-    returns_file = tmp_path / "out" / SHADOW_RETURNS_FILE                           # what the MDE saw, hash included
-    assert hashlib.sha256(returns_file.read_bytes()).hexdigest() == report.document["mde"]["shadow_returns_sha256"]
-    assert json.loads(returns_file.read_text()) and "ret_signal" not in returns_file.read_text()
+    returns_file = tmp_path / "out" / SHADOW_RETURNS_FILE                           # what the MDEs saw, hash included
+    assert hashlib.sha256(returns_file.read_bytes()).hexdigest() == report.document["meta"]["shadow_returns_sha256"]
+    by_strategy = json.loads(returns_file.read_text())
+    assert set(by_strategy) == {"breakout_24h", "dip_reversion"} and "ret_signal" not in returns_file.read_text()
+    for strategy, returns in by_strategy.items():                                    # each MDE's input, hashed alone
+        assert returns and hashlib.sha256(canonical_json(returns).encode()).hexdigest() == (
+            report.document["mde"][strategy]["shadow_returns_sha256"])
     text = paths[0].read_text()
     assert text.endswith("\n") and json.loads(text) == report.document and text == canonical_json(report.document) + "\n"
 
@@ -124,7 +130,8 @@ def test_a_clean_large_sample_is_a_go_computed_by_the_report():
         assert found["verdict"] == "go" and found["n_entries"] == 600 and found["n_days"] == 30
         assert not any(d["triggered"] for d in found["discards"].values())
         assert D(found["ci"][1]) > 0
-    assert D(document["mde"]["value"]) < D("0.03") and document["mde"]["n_signals"] == 1200
+    for strategy in ("breakout_24h", "dip_reversion"):
+        assert D(document["mde"][strategy]["value"]) < D("0.03") and document["mde"][strategy]["n_signals"] == 600
 
 
 def test_one_losing_strategy_is_a_no_go_and_the_go_is_only_for_the_other():
@@ -140,7 +147,10 @@ def test_one_losing_strategy_is_a_no_go_and_the_go_is_only_for_the_other():
 def test_a_range_without_signals_gives_a_complete_report_and_no_conclusion():
     document = report_of([]).document
     assert set(document) == SECTIONS and document["verdict"]["prior"] == "insufficient"
-    assert document["counts"]["signals"] == 0 and document["mde"]["value"] is None
+    assert document["counts"]["signals"] == 0
+    assert document["mde"] == {strategy: {"value": None, "n_signals": 0, "seed": mde_seed(7, strategy),
+                                          "shadow_returns_sha256": hashlib.sha256(b"{}").hexdigest()}
+                               for strategy in ("breakout_24h", "dip_reversion")}
     assert document["results"]["breakout_24h"]["0.02"]["n"] == 0 and document["results"]["breakout_24h"]["0.02"]["ci"] is None
     assert document["assessment"]["dip_reversion"]["ci"] is None
     assert document["fill_delay"]["signal_seconds"] == {"n": 0, "min": None, "median": None, "max": None}
@@ -166,7 +176,7 @@ def test_an_mde_above_three_points_makes_the_prior_verdict_inconclusive():
     noisy = [pair_input(item.entry.record.mint, strategy=item.entry.record.strategy, slot=item.entry.record.slot,
                         signal=item.signal, shadow_rets=["0.5", "-0.5"] * 10) for item in both(600)]
     document = report_of(noisy).document
-    assert D(document["mde"]["value"]) > D("0.03")
+    assert all(D(block["value"]) > D("0.03") for block in document["mde"].values())
     assert document["verdict"]["prior"] == "inconclusive"
     assert set(document["verdict"]["per_strategy"].values()) == {"inconclusive"}
 
@@ -182,9 +192,9 @@ def test_the_days_without_coverage_are_left_out_of_the_statistics_and_counted():
     assert included == 600                                                             # the sensitivity brings them back
 
 
-# ---------------------------------------------------------------------------------------------------- the MDE once
+# ------------------------------------------------------------------------------------------------ the MDE per strategy
 
-def test_the_mde_receives_only_shadow_returns_and_is_computed_once(monkeypatch):
+def test_each_strategy_gets_its_own_mde_from_its_own_shadow_returns_only(monkeypatch):
     calls = []
     real = report_module.mde_from_shadows
 
@@ -195,24 +205,39 @@ def test_the_mde_receives_only_shadow_returns_and_is_computed_once(monkeypatch):
     monkeypatch.setattr(report_module, "mde_from_shadows", spy)
     sentinel = "0.123456789"
     document = report_of(bulk_inputs(120, strategy="breakout_24h", signal_ret=sentinel)
-                         + bulk_inputs(120, strategy="dip_reversion", signal_ret=sentinel)).document
-    assert len(calls) == 1
-    returns, kwargs = calls[0]
-    flat = {r for signals in returns.values() for rets in signals for r in rets}
-    assert flat <= {D("0.02"), D("0.03"), D("0.04")} and D(sentinel) not in flat       # nothing of the signal
-    assert kwargs == {"seed": 7, "bootstrap": 50}
-    assert document["mde"]["n_signals"] == 240 and len(document["mde"]["shadow_returns_sha256"]) == 64
+                         + bulk_inputs(90, strategy="dip_reversion", signal_ret=sentinel)).document
+    assert len(calls) == 2                                                             # once per strategy
+    seeds = {mde_seed(7, "breakout_24h"), mde_seed(7, "dip_reversion")}
+    assert len(seeds) == 2 and {kwargs["seed"] for _, kwargs in calls} == seeds      # one stream per strategy
+    assert all(kwargs == {"seed": kwargs["seed"], "bootstrap": 50} for _, kwargs in calls)
+    for returns, _ in calls:
+        flat = {r for signals in returns.values() for rets in signals for r in rets}
+        assert flat <= {D("0.02"), D("0.03"), D("0.04")} and D(sentinel) not in flat   # nothing of the signal
+    assert sorted(sum(len(s) for s in returns.values()) for returns, _ in calls) == [90, 120]   # never pooled
+    assert document["mde"]["breakout_24h"]["n_signals"] == 120 and document["mde"]["dip_reversion"]["n_signals"] == 90
+    assert document["mde"]["dip_reversion"]["seed"] == mde_seed(7, "dip_reversion")
+    assert all(len(block["shadow_returns_sha256"]) == 64 for block in document["mde"].values())
+
+
+def test_an_underpowered_strategy_is_inconclusive_even_when_the_other_one_is_well_powered():
+    noisy = [pair_input(item.entry.record.mint, strategy="dip_reversion", slot=item.entry.record.slot,
+                        signal=closed("-0.05"), shadow_rets=["0.4", "-0.4"] * 10)
+             for item in bulk_inputs(600, strategy="dip_reversion")]
+    document = report_of(bulk_inputs(600, strategy="breakout_24h") + noisy).document   # pooled MDE ~2.7 %: no_go
+    assert D(document["mde"]["breakout_24h"]["value"]) < D("0.03") < D(document["mde"]["dip_reversion"]["value"])
+    assert document["verdict"]["per_strategy"] == {"breakout_24h": "go", "dip_reversion": "inconclusive"}
 
 
 def test_one_day_of_data_gives_no_mde_and_the_hash_of_the_shadow_returns_still_exists():
     document = report_of(bulk_inputs(30, strategy="breakout_24h", days=1)).document
-    assert document["mde"]["value"] is None and len(document["mde"]["shadow_returns_sha256"]) == 64
+    assert document["mde"]["breakout_24h"]["value"] is None
+    assert len(document["mde"]["breakout_24h"]["shadow_returns_sha256"]) == 64
 
 
 def test_the_hash_of_the_shadow_returns_does_not_move_with_the_signal_returns():
-    one = report_of(bulk_inputs(120, signal_ret="0.05")).document["mde"]["shadow_returns_sha256"]
-    two = report_of(bulk_inputs(120, signal_ret="0.30")).document["mde"]["shadow_returns_sha256"]
-    assert one == two
+    one = report_of(bulk_inputs(120, signal_ret="0.05")).document
+    two = report_of(bulk_inputs(120, signal_ret="0.30")).document
+    assert one["mde"] == two["mde"] and one["meta"]["shadow_returns_sha256"] == two["meta"]["shadow_returns_sha256"]
 
 
 # ----------------------------------------------------------------------------------------------------- determinism

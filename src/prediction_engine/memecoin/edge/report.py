@@ -6,8 +6,10 @@ Contract:
   that field. Decimal is text (never a float), keys are sorted, every counter lists all its keys;
 - the prior verdict is computed HERE (the command never states one): per strategy `insufficient`, `inconclusive`,
   `no_go` or `go` (see `discard.py`), and an overall one;
-- the MDE is computed ONCE, from the shadows' returns alone (the signal's returns are never passed to it), and the hash
-  of that input is published so it can be committed before the signal's returns are opened;
+- the MDE is computed ONCE PER STRATEGY, from that strategy's shadows' returns alone (the signal's returns are never
+  passed to it), each with its own seed stream (`mde_seed`); each strategy's verdict uses its own MDE. The input is
+  written to one file keyed by strategy; the hash of each strategy's part and of the whole file are published so they
+  can be committed before the signal's returns are opened;
 - only pairs on trusted days (R12) feed the statistics; the other states and the excluded days are counted.
 """
 
@@ -218,15 +220,23 @@ def _shadow_returns(pairs: Sequence[SignalPair]) -> dict[str, list[list[Decimal]
     return {day: sorted(found[day]) for day in sorted(found)}
 
 
-def _mde(pairs: Sequence[SignalPair], *, seed: int, bootstrap: int) -> tuple[dict[str, object], str]:
-    """(the MDE block, the exact text of the shadow returns it was computed from)."""
+def mde_seed(seed: int, strategy: str) -> int:
+    """The seed of one strategy's MDE: its own deterministic stream, from the run's seed and the strategy's name only
+    (`mde_from_shadows` keeps its signature; nothing of any signal enters it)."""
+    digest = hashlib.sha256(f"{seed}|{MDE_PICK_TAG}|{strategy}".encode()).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+def _mde(pairs: Sequence[SignalPair], *, seed: int, bootstrap: int,
+         ) -> tuple[dict[str, object], dict[str, list[list[Decimal]]]]:
+    """(the MDE block of ONE strategy, the shadow returns it was computed from). `pairs` are that strategy's only."""
     returns = _shadow_returns(pairs)
-    text = canonical_json(returns)
     # a bootstrap over a single day block has no spread: its "SE" would be zero and the MDE meaningless
     usable = sum(1 for signals in returns.values() if any(len(rets) >= 2 for rets in signals)) >= 2
     value = mde_from_shadows(returns, seed=seed, bootstrap=bootstrap) if usable else None
-    block = {"value": value, "n_signals": sum(len(s) for s in returns.values()), "shadow_returns_sha256": sha256_text(text)}
-    return block, text
+    block = {"value": value, "n_signals": sum(len(s) for s in returns.values()), "seed": seed,
+             "shadow_returns_sha256": sha256_text(canonical_json(returns))}
+    return block, returns
 
 
 def _assessment(a: Assessment, verdict: str) -> dict[str, object]:
@@ -271,7 +281,7 @@ class Report:
     report_sha256: str
     signals: tuple[str, ...]                     # the lines of signals.jsonl
     signals_sha256: str
-    shadow_returns: str                          # exact text of shadow_returns.json: the only input of the MDE
+    shadow_returns: str                          # exact text of shadow_returns.json, keyed by strategy: the MDEs' input
 
 
 def build_report(evaluation: Evaluation, settings: MemecoinSettings) -> Report:
@@ -281,8 +291,12 @@ def build_report(evaluation: Evaluation, settings: MemecoinSettings) -> Report:
     covered = filter_by_coverage(pairs, evaluation.coverage)
     signal_lines = tuple(_signal_line(p, rates) for p in pairs)
     signals_sha256 = sha256_text("".join(line + "\n" for line in signal_lines))
-    mde, shadow_returns = _mde(covered.pairs, seed=options.seed, bootstrap=options.bootstrap)
-    mde_value = mde["value"]
+    mde: dict[str, object] = {}
+    returns_by_strategy: dict[str, object] = {}
+    for strategy in EVALUATED_STRATEGIES:                      # one MDE per strategy, from its own shadows only
+        mde[strategy], returns_by_strategy[strategy] = _mde(
+            _by_strategy(covered.pairs, strategy), seed=mde_seed(options.seed, strategy), bootstrap=options.bootstrap)
+    shadow_returns = canonical_json(returns_by_strategy)
 
     results: dict[str, object] = {}
     assessments: dict[str, object] = {}
@@ -301,7 +315,7 @@ def build_report(evaluation: Evaluation, settings: MemecoinSettings) -> Report:
         costly = build_pair_diffs(kept, rug_rate=DECISIVE_RATE, cost_multiplier=COST_MULTIPLIER)
         assessment = assess_strategy(strategy, base=by_rate[DECISIVE_RATE], stress=by_rate[STRESS_RATE], costly=costly,
                                      exclusion=exclusion, seed=options.seed, bootstrap=options.bootstrap)
-        verdicts[strategy] = verdict_for(assessment, mde_value)
+        verdicts[strategy] = verdict_for(assessment, mde[strategy]["value"])     # type: ignore[index]
         assessments[strategy] = _assessment(assessment, verdicts[strategy])
         diffs = by_rate[DECISIVE_RATE]
         records = {p.entry.record.signal_id: p.entry.record for p in kept}
@@ -326,7 +340,8 @@ def build_report(evaluation: Evaluation, settings: MemecoinSettings) -> Report:
         "schema": SCHEMA,
         "meta": {
             "source_sha256": evaluation.source_sha256, "series_sha256": evaluation.series_sha256,
-            "signals_sha256": signals_sha256, "from": options.start, "to": options.end,
+            "signals_sha256": signals_sha256, "shadow_returns_sha256": sha256_text(shadow_returns),
+            "from": options.start, "to": options.end,
             "snapshot_ids": {"first": evaluation.first_snapshot_id, "last": evaluation.last_snapshot_id},
             "series_rows": evaluation.series_rows, "late_rows": evaluation.late_rows,
             "versions": {"strategies": dict(evaluation.strategy_versions), "pass_a": PASS_A_VERSION,
@@ -366,8 +381,9 @@ def _classified(evaluation: Evaluation, policy: str) -> list[SignalPair]:
 
 def write_outputs(report: Report, out: Path) -> tuple[Path, Path, Path]:
     """Write `edge_report.json`, `signals.jsonl` and `shadow_returns.json` into `out` (created if needed); nothing else.
-    The last one holds exactly what the MDE was computed from, so its sha256 (`mde.shadow_returns_sha256`) can be
-    committed before the signal's returns are opened."""
+    The last one holds exactly what each strategy's MDE was computed from, keyed by strategy, so its sha256
+    (`meta.shadow_returns_sha256`, and `mde.<strategy>.shadow_returns_sha256` per part) can be committed before the
+    signal's returns are opened."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     report_path, signals_path, returns_path = out / REPORT_FILE, out / SIGNALS_FILE, out / SHADOW_RETURNS_FILE
