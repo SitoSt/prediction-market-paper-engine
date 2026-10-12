@@ -89,3 +89,42 @@ def _total(values: Sequence[Decimal]) -> Decimal:
     for v in values:
         total = CTX.add(total, v)
     return total
+
+
+def mde_from_shadows(
+    shadow_returns: Mapping[str, Sequence[Sequence[Decimal]]], *, seed: int, bootstrap: int = 10000,
+    power_factor: Decimal = Decimal("3.1"),
+) -> Decimal:
+    """MDE ~ power_factor * SE of the day-bootstrapped mean pseudo-difference (council section 7).
+
+    Takes ONLY shadow returns (ISO day -> per signal, the returns of its shadows): the signal's own returns cannot
+    be passed by design. Pseudo-difference of a signal = one shadow minus the mean of the others; the shadow is
+    picked by hash from the signal's canonical position, so the input order does not matter. Signals with fewer
+    than two shadows are skipped.
+    """
+    day_sums: list[Decimal] = []
+    day_counts: list[int] = []
+    for day in sorted(shadow_returns):
+        signals = sorted(tuple(sorted(s)) for s in shadow_returns[day] if len(s) >= 2)
+        total = Decimal(0)
+        for position, rets in enumerate(signals):
+            digest = hashlib.sha256(f"{seed}|{MDE_PICK_TAG}|{day}|{position}".encode()).digest()
+            picked = int.from_bytes(digest[:8], "big") % len(rets)
+            others = _total(rets[:picked] + rets[picked + 1:])
+            total = CTX.add(total, CTX.subtract(rets[picked], CTX.divide(others, Decimal(len(rets) - 1))))
+        if signals:
+            day_sums.append(total)
+            day_counts.append(len(signals))
+    if not day_sums:
+        raise ValueError("mde_from_shadows needs at least one signal with two or more shadows")
+    ratios = _resampled_ratios(day_sums, day_counts, seed=seed, label=MDE_LABEL, resamples=bootstrap)
+    if len(ratios) < 2:
+        raise ValueError("bootstrap must be >= 2 to estimate a standard error")
+    mean = CTX.divide(_total(ratios), Decimal(len(ratios)))
+    var = CTX.divide(_total([CTX.power(CTX.subtract(r, mean), 2) for r in ratios]), Decimal(len(ratios) - 1))
+    return CTX.multiply(power_factor, CTX.sqrt(var))
+
+
+def is_inconclusive(mde: Decimal, limit: Decimal = INCONCLUSIVE_MDE) -> bool:
+    """True when the MDE exceeds `limit` (3 percentage points per trade): the prior verdict is 'not conclusive'."""
+    return mde > limit
