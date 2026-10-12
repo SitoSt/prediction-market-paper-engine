@@ -145,6 +145,18 @@ def close_open(
     )
 
 
+def position_return(result: PositionResult, *, rugged: bool, cost_multiplier: Decimal = ONE) -> Decimal | None:
+    """SOL return of one entry (task 10): `ret_if_rugged` when the entry rugs (the deposit is lost), else `ret`
+    with the legs' costs (DEX fee, network fee, impact) scaled by `cost_multiplier`. None when there is no return
+    (rejected, or still open). The multiplier never touches the deposit, the unseen surcharge or the rug."""
+    if result.ret is None:
+        return None
+    if rugged:
+        return result.ret_if_rugged
+    extra = (cost_multiplier - ONE) * (result.cost_fee_sol + result.cost_network_sol + result.cost_impact_sol)
+    return result.ret - extra / result.size_sol
+
+
 def _rejected(params: EvalParams, reason: str, flags: frozenset[str] = frozenset()) -> PositionWalk:
     result = assemble_result(
         params, status=PositionStatus.REJECTED, legs=(), reasons=(), entry_slot=None, entry_at=None,

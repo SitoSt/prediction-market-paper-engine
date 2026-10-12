@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Context, Decimal
 
 CTX = Context(prec=50, rounding=ROUND_HALF_EVEN)
@@ -18,6 +18,7 @@ BOOTSTRAP_TAG = "bootstrap-v2"
 MDE_PICK_TAG = "mde-v2"
 MDE_LABEL = "mde"                                  # plays the role of the strategy in the resampling hash
 INCONCLUSIVE_MDE = Decimal("0.03")
+CENSOR_WINDOW = timedelta(hours=48)               # an entry needs 48 h of data after it (council section 5)
 
 
 @dataclass(frozen=True)
@@ -128,3 +129,8 @@ def mde_from_shadows(
 def is_inconclusive(mde: Decimal, limit: Decimal = INCONCLUSIVE_MDE) -> bool:
     """True when the MDE exceeds `limit` (3 percentage points per trade): the prior verdict is 'not conclusive'."""
     return mde > limit
+
+
+def is_censored(entry_at: datetime, end_at: datetime) -> bool:
+    """Right censoring: only entries with `entry_at <= end_at - 48 h` count, the same in both arms."""
+    return entry_at > end_at - CENSOR_WINDOW
