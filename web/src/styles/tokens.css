@@ -1,0 +1,30 @@
+/* Visual tokens (spec section 6). Dark is the only mode.
+   State colours validated with validate_palette.js (dark, all pairs) against
+   Abismo and Pizarra: all hard checks pass; CVD separation is a WARN, so a
+   state is never conveyed by colour alone (always label or shape too). */
+:root {
+  color-scheme: dark;
+
+  --abismo: #0f151b;
+  --pizarra: #1a232c;
+  --niebla: #c9d4dc;
+  --bruma: #7e93a3;
+
+  --state-opportunity: #3f86f5;
+  --state-pending: #bf7a00;
+  --state-position: #0e9f88;
+  --state-rejection: #f0566e;
+
+  --bg: var(--abismo);
+  --surface: var(--pizarra);
+  --text: var(--niebla);
+  --text-muted: var(--bruma);
+  --border: #2a3641;
+  --focus: var(--niebla);
+
+  --font-sans: "IBM Plex Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+
+  --gap: 0.75rem;
+  --radius: 6px;
+}

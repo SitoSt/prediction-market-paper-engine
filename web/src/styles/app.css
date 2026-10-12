@@ -1,0 +1,839 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+p {
+  max-width: 70ch;
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* Layout: named areas so later tasks drop components in.
+   <900px: one stacked column, centre first after the top bar. */
+.layout {
+  display: grid;
+  gap: var(--gap);
+  padding: var(--gap);
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas:
+    "center"
+    "left"
+    "right"
+    "bottom";
+}
+
+.area-left {
+  grid-area: left;
+}
+.area-center {
+  grid-area: center;
+  min-height: 16rem;
+  min-width: 0;
+}
+.area-right {
+  grid-area: right;
+}
+.area-bottom {
+  grid-area: bottom;
+  min-width: 0;
+}
+
+.area-left,
+.area-right {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  min-width: 0;
+}
+
+/* 900-1279px: two columns. */
+@media (min-width: 900px) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas:
+      "center center"
+      "left right"
+      "bottom bottom";
+  }
+}
+
+/* >=1280px: map and portfolio keep priority; the three tables live in a
+   wide right column that spans both rows, Assets sits under the map. */
+@media (min-width: 1280px) {
+  .layout {
+    grid-template-columns: clamp(14rem, 16vw, 19rem) minmax(0, 1fr) clamp(29rem, 33vw, 38rem);
+    grid-template-areas:
+      "left center right"
+      "bottom bottom right"
+      "spare spare right";
+    grid-template-rows: auto auto 1fr;
+    align-items: start;
+  }
+}
+@media (min-width: 1600px) {
+  .layout {
+    grid-template-columns: clamp(16rem, 16vw, 20rem) minmax(0, 1fr) clamp(32rem, 31vw, 42rem);
+  }
+}
+
+/* Panel frame */
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  min-width: 0;
+}
+
+.panel__title {
+  margin: 0;
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+
+.panel__toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 0.5rem 0.75rem;
+  background: none;
+  border: 0;
+  border-radius: var(--radius);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.panel__chevron {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-right: 2px solid var(--text-muted);
+  border-bottom: 2px solid var(--text-muted);
+  transform: rotate(45deg);
+  transition: transform 0.15s ease;
+}
+
+.panel__toggle[aria-expanded="false"] .panel__chevron {
+  transform: rotate(-45deg);
+}
+
+.panel__body {
+  padding: 0 0.75rem 0.75rem;
+}
+.panel__body > p:first-child {
+  margin-top: 0;
+}
+
+.panel__body[hidden] {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* Top bar */
+.topbar {
+  margin: var(--gap) var(--gap) 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.25rem;
+  padding: 0.5rem 0.75rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.topbar__badges,
+.topbar__indicators,
+.topbar__sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+}
+.topbar__sources {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.topbar__notice {
+  margin: 0;
+  color: var(--text-muted);
+}
+.badge {
+  padding: 0.15rem 0.6rem;
+  border: 2px solid var(--text);
+  border-radius: var(--radius);
+  font-weight: 600;
+}
+.badge--mode {
+  font-size: 1rem;
+}
+.badge {
+  line-height: 1.3;
+}
+.topbar__sources > li {
+  padding: 0.1rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 0.8125rem;
+  white-space: nowrap;
+}
+/* Offline: muted token (AA on the surface), never opacity; the text label
+   "Datos no actuales" carries the meaning. */
+.topbar__indicators[aria-disabled="true"],
+.topbar__indicators[aria-disabled="true"] * {
+  color: var(--text-muted);
+}
+.topbar__stale {
+  font-weight: 600;
+}
+.topbar__status {
+  display: contents;
+}
+.live-map__stage:focus {
+  outline: none;
+}
+.live-map__stage:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.src__symbol {
+  margin-right: 0.25rem;
+}
+.src__state {
+  margin-left: 0.35rem;
+  color: var(--text-muted);
+}
+.topbar__item > :first-child {
+  color: var(--text-muted);
+}
+
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin-bottom: 0.5rem;
+}
+.tabs__tab {
+  padding: 0.3rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+.tabs__tab[aria-selected="true"] {
+  border-color: var(--text);
+  color: var(--text);
+}
+.kv {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: 0.5rem;
+  margin: 0;
+}
+.kv dt {
+  color: var(--text-muted);
+}
+.kv dd {
+  margin: 0;
+  font-size: 1.15rem;
+}
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.note {
+  margin: 0.5rem 0 0;
+  color: var(--text-muted);
+}
+.curve__svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+.curve__point {
+  outline: none;
+}
+.curve__point:focus-visible {
+  stroke: var(--focus);
+  stroke-width: 2;
+}
+.curve__range {
+  display: flex;
+  gap: 1rem;
+  margin: 0.25rem 0;
+  color: var(--text-muted);
+}
+.curve__table table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.curve__table th,
+.curve__table td {
+  padding: 0.15rem 0.5rem;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+.curve__table .num {
+  text-align: right;
+}
+.curve__table caption {
+  text-align: left;
+  color: var(--text-muted);
+  padding-bottom: 0.25rem;
+}
+.table-wrap {
+  overflow-x: auto;
+}
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.data-table caption {
+  text-align: left;
+  color: var(--text-muted);
+  padding-bottom: 0.25rem;
+}
+.data-table {
+  font-size: 0.8125rem;
+}
+.data-table th,
+.data-table td {
+  padding: 0.15rem 0.3rem;
+  white-space: nowrap;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  font-weight: normal;
+}
+.data-table thead th {
+  color: var(--text-muted);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  white-space: normal;
+  line-height: 1.2;
+  vertical-align: bottom;
+  background: var(--surface);
+  box-shadow: inset 0 -1px 0 var(--border);
+}
+.data-table .cell-trunc {
+  max-width: 14rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.data-table .decision__detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: normal;
+}
+/* The right column is narrow (29rem min): tighter cells, and a long Estado is cut with a title. */
+.area-right .data-table {
+  font-size: 0.75rem;
+}
+.area-right .data-table th,
+.area-right .data-table td {
+  padding-inline: 0.15rem;
+}
+.data-table .cell-status {
+  max-width: 4.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* One scroller per table (both axes) so the sticky header keeps working. */
+.area-right .table-wrap,
+.area-bottom .table-wrap {
+  max-height: clamp(10rem, 24vh, 18rem);
+  overflow: auto;
+}
+.area-right .table-wrap {
+  max-height: clamp(9rem, 20vh, 15rem);
+}
+.data-table .num {
+  text-align: right;
+}
+.row {
+  cursor: pointer;
+}
+.row:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.row--selected {
+  box-shadow: inset 4px 0 0 var(--text);
+  font-weight: 600;
+}
+.row--selected th,
+.row--selected td {
+  font-weight: 600;
+}
+.more {
+  margin-top: 0.5rem;
+  background: none;
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 0.25rem 0.75rem;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.more:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  margin-bottom: 0.5rem;
+}
+.filters input[type="text"] {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.2rem 0.5rem;
+}
+.filters input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.decision--rejected {
+  color: var(--state-rejection);
+  font-weight: 600;
+}
+.decision__detail {
+  display: block;
+  color: var(--text-muted);
+  font-size: 0.85em;
+  overflow-wrap: anywhere;
+}
+.subhead {
+  margin: 1rem 0 0;
+  font-size: 1rem;
+}
+.reasons {
+  margin: 0.5rem 0 0;
+  padding-left: 1.25rem;
+}
+.reasons__code {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.sort-button {
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: inherit;
+}
+.sort-button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.assets-table .asset-name,
+.assets-table .asset-source {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 6rem;
+  max-width: 18rem;
+}
+
+/* Live asset map (canvas). Motion lives in the canvas, not in the panels. */
+.live-map {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+}
+.live-map__stage {
+  position: relative;
+  height: clamp(320px, 56vh, 640px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--abismo);
+  overflow: hidden;
+}
+.live-map__canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+}
+.live-map__caption {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+}
+.map-tip,
+.map-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.5rem 0.75rem;
+  font-size: 0.8125rem;
+}
+.map-card {
+  position: absolute;
+  left: 0.5rem;
+  bottom: 0.5rem;
+  z-index: 3;
+  width: min(22rem, calc(100% - 1rem));
+  padding-right: 2rem;
+}
+.map-card__close {
+  position: absolute;
+  top: 0.15rem;
+  right: 0.25rem;
+  min-width: 1.5rem;
+  min-height: 1.5rem;
+  background: none;
+  border: 0;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 1.1rem;
+  line-height: 1;
+  cursor: pointer;
+}
+.map-card__close:hover {
+  color: var(--text);
+}
+.map-tip {
+  position: absolute;
+  max-width: 16rem;
+  pointer-events: none;
+  z-index: 2;
+}
+.map-tip dl,
+.map-card dl {
+  margin: 0.25rem 0;
+  display: grid;
+  gap: 0.125rem;
+}
+.map-tip dl div,
+.map-card dl div {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.map-tip dt,
+.map-card dt {
+  color: var(--text-muted);
+}
+.map-tip dd,
+.map-card dd {
+  margin: 0;
+}
+.map-tip p,
+.map-card p {
+  margin: 0;
+}
+/* Skip link and keyboard list: hidden until focused. */
+.map-skip:not(:focus):not(:focus-visible) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.map-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.map-list li:not(:focus-within) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.map-list button {
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.25rem 0.5rem;
+}
+.map-list button[aria-pressed="true"] {
+  border-color: var(--text);
+}
+
+.run-status--failed { font-weight: 600; }
+
+/* 3D scene shell */
+.scene3d {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 18rem;
+  overflow: hidden;
+  background: var(--abismo);
+}
+.scene3d__canvas {
+  position: absolute;
+  inset: 0;
+}
+.scene3d-labels {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  pointer-events: none;
+}
+.scene3d-labels li {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  font-size: 0.85rem;
+  font-weight: 500;
+  color: var(--text);
+  text-shadow: 0 0 3px var(--abismo), 0 0 6px var(--abismo);
+  white-space: nowrap;
+  pointer-events: none;
+}
+.scene3d-labels small {
+  font-size: 0.68rem;
+  color: var(--text-muted);
+}
+
+/* 3D pulses: rejection labels and grouped-pulse counter */
+.scene3d-reject-labels li {
+  padding: 0.1rem 0.4rem;
+  font-size: 0.72rem;
+  color: var(--state-rejection);
+  background: var(--abismo);
+  border: 1px solid var(--state-rejection);
+  border-radius: 2px;
+  opacity: 0;
+}
+.pulse-stats {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+/* 3D pipeline view: stage, HUD, legend */
+.pipeline3d {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+}
+.pipeline3d__stage {
+  position: relative;
+  height: clamp(320px, 56vh, 640px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--abismo);
+  overflow: hidden;
+}
+.pipeline3d__stage:focus {
+  outline: none;
+}
+.pipeline3d__stage:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.pipeline3d__canvas {
+  position: absolute;
+  inset: 0;
+}
+.pipeline3d__hud {
+  position: absolute;
+  left: 0.5rem;
+  top: 0.5rem;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+.pipeline3d__hud p {
+  margin: 0;
+}
+.pipeline3d__hud b {
+  display: inline-block;
+  color: var(--text);
+  font-weight: 600;
+}
+.pipeline3d__name {
+  display: inline-block;
+  max-width: 28ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+.pipeline3d__release {
+  pointer-events: auto;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0 0.4rem;
+}
+.pipeline3d__paused {
+  position: absolute;
+  right: 0.5rem;
+  top: 0.5rem;
+  z-index: 2;
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--text);
+  pointer-events: none;
+}
+/* An empty live region must stay in the accessibility tree: hide it visually only. */
+.pipeline3d__paused:empty {
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.pipeline3d__zoomhint {
+  position: absolute;
+  right: 0.5rem;
+  bottom: 0.5rem;
+  z-index: 2;
+  margin: 0;
+  padding: 0.15rem 0.5rem;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  opacity: 0;
+  transition: opacity 0.15s linear;
+  pointer-events: none;
+}
+.pipeline3d__zoomhint[data-visible="true"] {
+  opacity: 1;
+}
+.pipeline3d__hint,
+.pipeline3d__more {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+.pipeline3d__legend {
+  margin: 0;
+  padding-left: 1.1rem;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+/* Centre stage: view tabs and the vertical-axis selector */
+.center-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+}
+.center-stage__bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.center-stage__tabs {
+  display: flex;
+  gap: 0.25rem;
+}
+.center-stage__tab {
+  font: inherit;
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.2rem 0.7rem;
+  cursor: pointer;
+}
+.center-stage__tab[aria-selected="true"] {
+  color: var(--text);
+  border-color: var(--text);
+}
+.center-stage__tab[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.center-stage__tab:focus-visible,
+.center-stage__metric select:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.center-stage__metric {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+}
+.center-stage__metric select {
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.15rem 0.4rem;
+}
+.center-stage__note {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--text-muted);
+}

@@ -29,6 +29,7 @@ from prediction_engine.strategies.registry import (
     build_registry,
 )
 from prediction_engine.venues.transports import HttpxTransport, WebsocketsTransport
+from prediction_engine.web.cli import add_web_parser, run_web
 
 
 def _non_negative_float(value: str) -> float:
@@ -95,6 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--from", dest="start", default=None, help="sensitivity range start (ISO-8601 with timezone)")
     report.add_argument("--to", dest="end", default=None, help="sensitivity range end (ISO-8601 with timezone)")
     add_memecoin_parser(commands)
+    add_web_parser(commands)
     return parser
 
 
@@ -323,6 +325,9 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.command == "memecoin":
         run_memecoin(parser, args)
+        return
+    if args.command == "web":
+        run_web(parser, args)
         return
     if args.command == "record":
         _run_record(parser, args)

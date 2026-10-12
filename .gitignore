@@ -26,3 +26,6 @@ dist/
 .idea/
 .vscode/
 logs/
+
+# Web frontend dependencies
+web/node_modules/
