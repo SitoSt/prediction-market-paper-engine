@@ -39,8 +39,9 @@ class World:
     run_id: str | None
 
 
-def build_world(directory: Path, *, with_run: bool = True, name: str = "memecoin") -> World:
-    """A feed written row by row, an operator replay stored in the same database (when asked) and a `.backup` copy."""
+def build_world(directory: Path, *, with_run: bool = True, name: str = "memecoin", forget: str | None = None) -> World:
+    """A feed written row by row, an operator replay stored in the same database (when asked) and a `.backup` copy.
+    `forget` names a strategy whose signals are deleted from the run afterwards (to get an inexact conciliation)."""
     live = directory / f"{name}.db"
     db = Database.open(live)
     write_series(db, POOLS, range(SLOTS), price=moves)
@@ -55,6 +56,8 @@ def build_world(directory: Path, *, with_run: bool = True, name: str = "memecoin
         target = Database.open(live)                          # a second connection writes the run next to the feed
         replay_range(settings, db, target, run_id=run_id, start=start, end=end)
         target.close()
+    if forget is not None:
+        db.connection.execute("DELETE FROM operator_signals WHERE strategy = ?", (forget,))
     backup = directory / f"{name}.backup"
     db.backup(backup)
     db.close()
