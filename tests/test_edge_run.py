@@ -1,5 +1,6 @@
 """The whole evaluation on a small synthetic feed: pass A with its cache, pass B, rug draws, pairs, conciliation."""
 
+import json
 import shutil
 from decimal import Decimal
 
@@ -173,14 +174,24 @@ def test_an_original_that_changes_while_it_runs_is_an_error(feed_world, tmp_path
 
 # ------------------------------------------------------------------------------------------------- cache robustness
 
-@pytest.mark.parametrize("damage", ["truncated", "missing_key", "not_a_dict", "bad_entry"])
+def bad_decimal(text):
+    """The manifest with a record whose Decimal field is not a number (still valid JSON)."""
+    data = json.loads(text)
+    record = json.loads(data["entries"][0]["record"])
+    record["price_usd"] = "not-a-number"
+    data["entries"][0]["record"] = json.dumps(record)
+    return json.dumps(data)
+
+
+@pytest.mark.parametrize("damage", ["truncated", "missing_key", "not_a_dict", "bad_entry", "bad_decimal"])
 def test_a_damaged_manifest_is_a_cache_miss_and_the_result_equals_a_clean_run(feed_world, tmp_path, damage):
     scratch = tmp_path / "s"
     clean = run_evaluation(feed_world.settings, feed_world.backup, scratch, options(feed_world))
     manifest = next(scratch.glob("pass-a-*.json"))
     text = manifest.read_text()
     manifest.write_text({"truncated": text[: len(text) // 2], "missing_key": "{}", "not_a_dict": "[1, 2]",
-                         "bad_entry": text.replace('"n_candidates": ', '"n_candidates_": ', 1)}[damage])
+                         "bad_entry": text.replace('"n_candidates": ', '"n_candidates_": ', 1),
+                         "bad_decimal": bad_decimal(text)}[damage])
     redo = run_evaluation(feed_world.settings, feed_world.backup, scratch, options(feed_world))
     assert not redo.cache_hit and redo.entries == clean.entries and redo.pairs == clean.pairs
     assert redo.series_sha256 == clean.series_sha256

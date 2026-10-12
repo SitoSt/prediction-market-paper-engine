@@ -161,7 +161,7 @@ def _cached(manifest_path: Path, series_path: Path, options: EvalOptions) -> tup
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         expected = manifest["series_sha256"]
-    except (ValueError, KeyError, TypeError):                     # JSONDecodeError and UnicodeDecodeError included
+    except (ValueError, KeyError, TypeError, ArithmeticError):    # JSON/Unicode decode errors, bad Decimal text
         return None
     series = SeriesStore(series_path, batch=options.series_batch)
     try:
@@ -169,7 +169,7 @@ def _cached(manifest_path: Path, series_path: Path, options: EvalOptions) -> tup
             entries = tuple(_entry_from_json(item) for item in manifest["entries"])
             return (CollectResult(entries, manifest["rows_added"], manifest["first_snapshot_id"],
                                   manifest["last_snapshot_id"], manifest["late_rows"]), series)
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, ArithmeticError):    # decimal.InvalidOperation is an ArithmeticError
         pass
     except BaseException:
         series.close()
