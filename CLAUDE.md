@@ -1,10 +1,21 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Guía para Claude Code (claude.ai/code) en este repositorio. Aquí solo viven las reglas operativas, los comandos y la arquitectura mínima; todo lo demás está en Obsidian.
+
+## Base de conocimiento: Obsidian (leer primero)
+
+**La fuente de verdad del desarrollo es el vault J-Project de Obsidian**, carpeta `Producto Jota/prediction-market-paper-engine/`, ficha `prediction-market-paper-engine` (mapa de todo lo demás). Acceso con el MCP `obsidian` y la skill `obsidian-j-project` (Obsidian abierto con el vault Jota-Project; si el MCP no responde, avisa al usuario y no reintentes en bucle).
+
+1. **Antes de tocar nada**: lee con `vault_read` la ficha `Producto Jota/prediction-market-paper-engine/prediction-market-paper-engine.md` y `PE Roadmap.md` (estado, próximo paso, pendientes). Busca con `search_simple` o `search_query` (`frontmatter.repo == "prediction-market-paper-engine"`) antes de asumir que algo no existe. Lee también `CLAUDE.md` y `IA y reglas/Guia-MCP-Obsidian.md` del vault.
+2. **Todo lo que no es código va al vault, no a este repo**: specs, planes de ejecución, investigación, conclusiones, decisiones, notas, handoff y estado. Esto **sustituye** la ruta por defecto de las skills (`superpowers:brainstorming`, `writing-plans`, etc. escriben en `docs/superpowers/...`: aquí se redirige al vault). Rutas: specs en `Notas/Specs/PE Spec - <Tema>`, planes en `Notas/Planes/PE Plan - <Tema>`, investigación en `Notas/Investigación/`, decisiones en `Decisiones/PE Decisión - <Tema>`, fases en `Fases/PE Fase N - <Nombre>`, ideas en `Ideas/PE Idea - <Tema>`. Prefijo `PE`, propiedad `repo: prediction-market-paper-engine` en toda nota.
+3. **No crear ficheros nuevos en `docs/`.** El repo guarda código, tests, config y fixtures. `docs/` es el archivo histórico previo a la migración (git conserva el original de todo).
+4. **Excepción: los preregistros** (`docs/research/memecoin-go-no-go.md`, `docs/research/agent-loop-preregistration.md` y el futuro preregistro v2) se quedan en git: el commit fechado antes de mirar datos es su prueba de que no se ajustaron después. El vault solo resume sus criterios y enlaza el fichero.
+5. **Al terminar una sesión**: actualiza la nota que toque (Roadmap, Fase, decisiones) y añade una línea en `Diario/Diarias/YYYY-MM-DD.md` (`Actividad IA`). Persiste todo antes de terminar.
+6. El servidor Ubuntu donde correrá el operador **no tiene acceso al vault** (el MCP solo funciona en el Mac con la app abierta): lo que un agente de servidor necesite debe estar en el código, la config o este fichero.
 
 ## Proyecto
 
-`prediction-engine`: recolector y simulador **solo paper** de datos públicos de Polymarket (Python 3.12+). Mide si existe ventaja ejecutable tras comisiones, profundidad, latencia y fills parciales. **No debe** contener modo live, signing de órdenes, claves privadas, wallets ni endpoints de trading real. Las carteras de 50 € y 100 € son escenarios paper; "no-go" o "seguir recogiendo datos" es un resultado válido. Ninguna estrategia se da por rentable.
+`prediction-engine`: recolector y simulador **solo paper** de datos públicos de Polymarket y de meme coins de Solana (Python 3.12+). Mide si existe ventaja ejecutable tras comisiones, profundidad, latencia y fills parciales. **No debe** contener modo live, signing de órdenes, claves privadas, wallets ni endpoints de trading real. Las carteras de 50 € y 100 € (y los 0,2 SOL del operador v2) son escenarios paper; "no-go" o "seguir recogiendo datos" es un resultado válido. Ninguna estrategia se da por rentable.
 
 ## Comandos
 
@@ -16,33 +27,26 @@ python3 -m pytest tests/test_service.py::test_x   # un test
 ruff check src tests
 prediction-engine record [--config config/example.toml] [--data-dir DIR] [--resume RUN_ID]
 prediction-engine status [--run-id RUN_ID]        # lectura solo-lectura de la SQLite
+prediction-engine strategies                      # lista las estrategias registradas
+prediction-engine memecoin collect|replay|report|compare
+prediction-engine web [--demo [replay|synthetic]] [--data-dir DIR] [--port 8765] [--allow-origin URL]   # interfaz web de SOLO lectura
+(cd web && npm ci && npm run build)  # regenera src/prediction_engine/web/static/ (versionado; no editar a mano); `npm test` ahí = tests del frontend
 ```
 
-`replay --from/--to` (ISO-8601 con zona; `--data-dir`, `--run-id`, `--speed`) escribe `DATA_DIR/<run-id>.db` sin tocar `paper.db`. `report --run-id` (busca en `paper.db` y en `<run-id>.db`) imprime el informe JSON; `--sensitivity-latency-ms a,b --from --to` añade replays por latencia. Sin instalar el paquete: `PYTHONPATH=src python3 -m prediction_engine ...`.
+`replay --from/--to` (ISO-8601 con zona; `--data-dir`, `--run-id`, `--speed`) escribe `DATA_DIR/<run-id>.db` sin tocar `paper.db`. `report --run-id` (busca en `paper.db` y en `<run-id>.db`) imprime el informe JSON; `--sensitivity-latency-ms a,b --from --to` añade replays por latencia. Sin instalar el paquete: `PYTHONPATH=src python3 -m prediction_engine ...`. Flujo completo de investigación y `compare`: nota `PE Guía de uso` del vault.
 
-## Estado y documentos que mandan
+Verifica siempre ejecutando la suite (estado a 12-oct-2026: 1246 tests verdes de Python y 558 del frontend en `web/`; `ruff` con 3 avisos preexistentes en `config.py` y `database.py`: no añadir más).
 
-Lee **`docs/HANDOFF.md`** (sección "ESTADO ACTUAL") antes de tocar nada: el desarrollo sigue un plan por tareas con revisión de spec y calidad. Orden de precedencia ante contradicciones: petición humana actual > `docs/superpowers/specs/2026-10-08-paper-market-engine-design.md` > `docs/superpowers/plans/2026-10-08-paper-market-engine.md`. `PROMP.md` es la petición original. Los reportes en `.superpowers/sdd/` documentan la ejecución del plan.
+## Reglas vigentes que afectan a cualquier agente
 
-Estado (9-oct-2026): Tasks 1–13 implementadas; Task 10 con sus arreglos de calidad aplicados (pendiente re-revisión acotada). Hecho el 9-oct: realismo de paper (consumo de liquidez + latencia diferida), redescubrimiento de mercados con reintentos, registro/comparador de estrategias (`strategies_user/`, `docs/research/`). Pendiente: verificar `docker build` y la conexión en vivo. Suite verde (534); `ruff` tiene 3 avisos preexistentes (`config.py`, `database.py`) — no añadir más. Verifica ejecutando la suite.
-
-## Meme coins (paper, solo lectura): fusionado en `main` el 9-oct-2026
-
-La V1 de investigación de meme coins y el motor v2 (plan A, fusionado el 11-oct-2026) están en `main` (735 tests verdes, `ruff` con los 3 avisos de siempre; 695 antes del motor v2). `main` se subió a `origin/main` (GitHub) el 9-oct-2026 con confirmación del usuario; cualquier `git push` posterior también requiere su confirmación explícita. Léelo: `docs/superpowers/specs/2026-10-09-memecoin-research-env-design.md`, el plan del mismo día, `docs/superpowers/reviews/2026-10-09-memecoin-final-review.md` (rulings y menores diferidos), `docs/research/memecoin.md` (cómo usarlo), `docs/research/memecoin-viability-2026-10-09.md` (evidencia externa) y `docs/research/memecoin-go-no-go.md` (criterios fijados **antes** de mirar datos: no se ajustan después).
-
-Comandos: `prediction-engine memecoin collect|replay|report|compare`. Paquete `src/prediction_engine/memecoin/`; datos en `data/memecoin.db` (migración v7). Línea nula: `random_eligible`. La tasa de rug es una **suposición**. Una entrada por pool y ejecución.
-
-**Recolector V1 de pools nuevos: PARADO desde el 11-oct-2026** (el usuario lo pidió: no debe correr en su Mac; lo ejecutará en su servidor Ubuntu cuando lo tenga). No hay proceso, ni `caffeinate`, ni launchd/cron, ni fichero PID. No lo relances en el Mac sin que el usuario lo pida. Comando (referencia): `PYTHONPATH=src nohup python3 -m prediction_engine memecoin collect --data-dir data` (parar limpio con `kill -INT <pid>`). Recogió 106 115 snapshots entre el 9 y el 11-oct (universo de pools nuevos, solo prueba de humo, ver "Estado de datos"); los ficheros siguen en `data/memecoin.db` y `logs/memecoin-collect.log` (ignorados por git). Ojo: ese recolector es del universo que se descartó el 11-oct (pools recién creados); el plan B lo sustituye por un feed de tokens consolidados (Jupiter + GeckoTerminal).
-
-Spike del 10-oct-2026 sobre obtener datos de Solana sin recolectarlos (OHLCV de GeckoTerminal hecho; ruta on-chain/BigQuery pendiente): `docs/research/memecoin-data-sources-spike-2026-10-10.md`.
-
-Capa de agentes (fusionada en `main` el 11-oct-2026): spec `docs/superpowers/specs/2026-10-11-agent-loop-paper-design.md`, plan `docs/superpowers/plans/2026-10-11-agent-loop-paper-rules-provider.md` y criterios fijados en `docs/research/agent-loop-preregistration.md`. `rules` es determinista, así que el replay recalcula el veredicto y no guarda juicios; solo se guardan en `meme_judgments` para proveedores LLM (plan 2).
-
-Roadmap y próximo punto (11-oct-2026): `docs/ROADMAP.md`. Próximo: operador paper en directo v2 con universo de monedas consolidadas y 0,2 SOL (Enmienda 2 del consejo, 11-oct; spec `docs/superpowers/specs/2026-10-11-live-paper-operator-v2-design.md`, aprobado por el usuario el 11-oct-2026; destino: servidor Ubuntu 24/7; el Mac es solo desarrollo). Plan A (motor v2: `memecoin/plan.py`, `memecoin/engine_v2.py`, ajustes `plan_*`/`capital_sol`/`operator_rug_rate`...) está **fusionado en `main`** (plan `docs/superpowers/plans/2026-10-11-operator-v2-plan-a-engine.md`, revisión y decisiones en `docs/superpowers/reviews/2026-10-11-plan-a-engine-review.md`); aún no está cableado en replay/operador (plan C). **Siguiente: plan B (feed y vigilancia)**: punto de partida en `docs/superpowers/plan-b-kickoff.md`. Interfaz web: por planificar (la especifica el usuario).
-
-Estado de datos: lo recogido hasta el 11-oct-2026 solo vale como prueba de humo (el Mac se durmió ~25 de 41 h, el tope de 300 pools dejó sin vigilar a los pools nuevos y no existe bootstrap): el consejo del 11-oct (`docs/research/council/2026-10-11-decision-record.md`) decidió un recolector v2 y un simulador v2 con nuevo corte; las 4 semanas y 500 entradas se cuentan desde ese corte. Evalúa solo con los criterios de `docs/research/memecoin-go-no-go.md` (500+ entradas, 4+ semanas). Hasta entonces ninguna conclusión de rentabilidad es válida; "no-go / seguir recogiendo datos" es un resultado legítimo. Polymarket está bloqueado en España por la DGOJ desde el 26-may-2026 (bloqueo de TLS por dominio en la red del usuario): el recolector de Polymarket no arranca desde allí.
-
-Reglas de trabajo que pidió el usuario: usar subagentes donde de verdad paralelicen, persistir todo (memoria, `docs/HANDOFF.md`, este fichero) antes de terminar, y no hacer `git push` ni publicar sin su confirmación explícita. `strategies_user/Post_X.md` es un post de X que pegó el usuario (sin versionar; es publicidad, no una especificación).
+- **Recolector V1 de meme coins PARADO** desde el 11-oct-2026 por petición del usuario: no debe correr en su Mac (lo ejecutará en su servidor Ubuntu). No lo relances sin que lo pida; no hay proceso, `caffeinate`, launchd, cron ni fichero PID. Parada limpia, si algún día corre: `kill -INT <pid>`.
+- **Polymarket está bloqueado en España** (DGOJ, 26-may-2026, bloqueo TLS por dominio): el recolector de Polymarket no arranca desde la red del usuario.
+- **Datos**: `data/` y `logs/` están ignorados por git. Lo recogido hasta el 11-oct-2026 es solo prueba de humo; las 4 semanas y 500 entradas del go/no-go cuentan desde el nuevo corte del operador v2. Hasta entonces ninguna conclusión de rentabilidad es válida. Inventario en la nota `PE Estado de datos`.
+- **Los criterios go/no-go se fijaron antes de mirar datos y no se ajustan después.**
+- **`git push` y cualquier publicación requieren confirmación expresa del usuario** (`main` se subió a `origin/main` el 9-oct con su confirmación; el resto, no).
+- `strategies_user/Post_X.md` es un post de X pegado por el usuario (sin versionar): es publicidad, no una especificación.
+- Reglas de trabajo del usuario: usar subagentes donde de verdad paralelicen; explicar en español sencillo y con pocas cifras; las decisiones de mercado y estrategia las propone un consejo de agentes con asesor, no el usuario.
+- Orden de precedencia ante contradicciones: petición humana actual > spec de diseño del motor > plan. Las enmiendas del 11-oct mandan sobre lo decidido el 10-oct.
 
 ## Arquitectura
 
@@ -52,14 +56,20 @@ Pipeline determinista de un solo consumidor, orquestado por `service.py` (`Recor
 
 `replay/` no tiene pipeline propio: `ReplayRunner` abre una sesión offline de `RecordService` (`begin_offline_session`/`ingest`) y le alimenta eventos y precios de referencia ordenados por recepción; así record y replay comparten lógica. Los ids de oportunidad/intent de las estrategias se derivan del contenido (sin reloj) para que replay y resume los reconozcan.
 
+El paquete `src/prediction_engine/memecoin/` (datos en `data/memecoin.db`, migración v7) contiene el recolector, el simulador, el motor v2 (`plan.py`, `engine_v2.py`) y la capa de agentes; línea nula `random_eligible`; una entrada por pool y ejecución; la tasa de rug es una **suposición**. Diseño en las notas `PE Spec - ...` del vault.
+
 Piezas clave:
 - `domain/`: modelos Pydantic estrictos; dinero/cantidades siempre `Decimal` (guardado como texto en SQLite), timestamps UTC tz-aware (se rechazan naive). Comisión desconocida es `UnknownFee`, nunca cero implícito.
 - `risk/`: orden fijo de comprobaciones (kill switch → pérdidas → mercado/fee → frescura de feeds → edge → límites → libro/liquidez). `RiskReason` son códigos estables persistidos verbatim. `[risk] minimum_net_edge` es el gate autoritativo (el de `[strategy]` solo criba). El kill switch no se resetea a mitad de run.
-- `storage/`: SQLite con migraciones versionadas (actualmente v6), WAL; fills/posiciones idempotentes por fill id; raw events: `iter_replay` ordena por recepción + id de inserción (el orden del pipeline en vivo). Aritmética con contexto Decimal explícito de 50 dígitos, `ROUND_HALF_EVEN`, independiente del contexto global.
-- `config.py`: configuración estricta, solo `mode = "paper"`; secretos opcionales del feed de referencia vía variables de entorno (`.env.example`) como `SecretStr`. Ejemplo comentado en `config/example.toml`.
+- `storage/`: SQLite con migraciones versionadas, WAL; fills/posiciones idempotentes por fill id; raw events: `iter_replay` ordena por recepción + id de inserción (el orden del pipeline en vivo). Aritmética con contexto Decimal explícito de 50 dígitos, `ROUND_HALF_EVEN`, independiente del contexto global.
+- `config.py`: configuración estricta, solo `mode = "paper"`; secretos opcionales vía variables de entorno (`.env.example`) como `SecretStr`. Ejemplo comentado en `config/example.toml`.
+
+## Interfaz web (solo lectura)
+
+`prediction-engine web` sirve en `127.0.0.1:8765` los datos grabados (WebSocket + `/api/health` + `/api/snapshot`). En el servidor se abre con un túnel (`ssh -L 8765:127.0.0.1:8765 <servidor>`; si el puerto local es otro, `--allow-origin http://localhost:PUERTO`). `--demo` repite snapshots grabados con apertura inmutable (no crea ficheros) y `--demo synthetic` genera datos inventados, siempre etiquetados. No se expone fuera de loopback sin autenticación. `src/prediction_engine/web/` no puede importar `execution/`, `service.py` ni `risk/`, ni contener SQL de escritura: lo vigila `tests/test_web_guardrails.py`. El estático (`src/prediction_engine/web/static/`) está versionado y se regenera desde `web/`; el servidor no tiene Node. La vista 3D carga `three` bajo demanda (trozo aparte en `static/assets/`) y se verifica a mano en Chrome. Diseño en el vault: `PE Spec - Interfaz web en tiempo real`.
 
 ## Convenciones del repo
 
 - TDD: test en rojo primero, luego implementación; commits pequeños en el estilo existente (inglés, imperativo, p. ej. "Harden record service contracts and tests").
-- La documentación de handoff/plan/specs está en español; el código, comentarios y mensajes de commit en inglés.
+- Código, comentarios y mensajes de commit en inglés; la documentación del vault, en español.
 - Datos grabados en `data/` (ignorado salvo `.gitkeep`); fixtures de proveedores en `tests/fixtures/`.
