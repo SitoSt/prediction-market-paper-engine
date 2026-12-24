@@ -157,7 +157,7 @@ def test_meme_snapshots_become_asset_ticks(tmp_path):
     assert delta.poll() == [] and delta.skipped == 1
 
 
-def test_snapshots_from_other_sources_are_skipped_and_counted_until_they_are_supported(tmp_path):
+def test_unparseable_dexscreener_snapshots_are_skipped_and_counted(tmp_path):
     database = make_database(tmp_path, "memecoin.db")
     database.connection.execute(
         "INSERT INTO meme_snapshots(network, pool_address, source, received_timestamp, raw_json) "

@@ -17,8 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from prediction_engine.memecoin.normalize import SOURCE as GECKO_SOURCE
-from prediction_engine.memecoin.normalize import parse_pool
+from prediction_engine.memecoin.normalize import parse_snapshot
 
 from .messages import InvalidWireValue, Message, Mode, decimal_text, parse_timestamp
 from .readers import open_readonly, table_names
@@ -30,8 +29,56 @@ RETRY_MAX_SECONDS = 30
 
 STAGES = ("sources", "book", "strategy", "risk", "execution", "ledger")
 
-Builder = Callable[[sqlite3.Row], dict[str, Any]]
+# Rows the operator's feed writes into meme_snapshots that are bookkeeping, not pool observations.
+FEED_CONTROL_SOURCES = frozenset({"dexscreener_request", "verification", "watch_state"})
+NAME_MISS_RETRY_SECONDS = 30
+
+Builder = Callable[..., dict[str, Any]]  # (row) or, for specs with `names=True`, (row, names)
 When = Callable[[sqlite3.Row], str | None]
+
+
+class NotAnAsset(ValueError):
+    """A snapshot row that is feed bookkeeping: it only pulses the pipeline and is not counted as skipped."""
+
+
+class PoolNames:
+    """Readable names for pool addresses, taken from the latest recorded snapshot of each pool."""
+
+    def __init__(self, connection: sqlite3.Connection, clock: Callable[[], datetime]):
+        self._connection = connection
+        self._clock = clock
+        self._hits: dict[str, str] = {}
+        self._misses: dict[str, datetime] = {}
+
+    def label(self, pool_address: str) -> str:
+        """The pool's name, or its address when no snapshot names it yet (retried every 30 s)."""
+        if pool_address in self._hits:
+            return self._hits[pool_address]
+        now = self._clock()
+        missed = self._misses.get(pool_address)
+        if missed is not None and now - missed < timedelta(seconds=NAME_MISS_RETRY_SECONDS):
+            return pool_address
+        name = self._lookup(pool_address)
+        if name is None:
+            self._misses[pool_address] = now
+            return pool_address
+        self._misses.pop(pool_address, None)
+        self._hits[pool_address] = name
+        return name
+
+    def _lookup(self, pool_address: str) -> str | None:
+        try:
+            row = self._connection.execute(
+                "SELECT source, raw_json, received_timestamp FROM meme_snapshots WHERE network = 'solana' "
+                "AND pool_address = ? AND source NOT IN ('dexscreener_request', 'verification', 'watch_state') "
+                "ORDER BY received_timestamp DESC, snapshot_id DESC LIMIT 1", (pool_address,),
+            ).fetchone()
+            if row is None:
+                return None
+            snapshot = parse_snapshot(row["source"], json.loads(row["raw_json"]), "solana", parse_timestamp(row["received_timestamp"]))
+        except (sqlite3.Error, ValueError, TypeError):
+            return None
+        return snapshot.name if snapshot is not None and snapshot.name else None
 
 
 def fields(*names: str, money: tuple[str, ...] = (), flags: tuple[str, ...] = ()) -> Builder:
@@ -59,9 +106,11 @@ def _column(name: str) -> When:
 
 
 def build_asset_tick(row: sqlite3.Row) -> dict[str, Any]:
-    if row["source"] != GECKO_SOURCE:
-        raise InvalidWireValue(f"snapshot source {row['source']!r} is not supported yet")
-    snapshot = parse_pool(json.loads(row["raw_json"]), row["network"], parse_timestamp(row["received_timestamp"]), GECKO_SOURCE)
+    if row["source"] in FEED_CONTROL_SOURCES:
+        raise NotAnAsset(row["source"])
+    snapshot = parse_snapshot(
+        row["source"], json.loads(row["raw_json"]), row["network"], parse_timestamp(row["received_timestamp"]),
+    )
     if snapshot is None:
         raise InvalidWireValue(f"unusable snapshot {row['snapshot_id']}")
     return {
@@ -76,11 +125,10 @@ def build_asset_tick(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def build_meme_trade(row: sqlite3.Row) -> dict[str, Any]:
-    trade = json.loads(row["trade_json"])
+def _trade_data(run_id: str, trade: dict[str, Any], **extra: Any) -> dict[str, Any]:
     price = trade.get("price_usd")
     return {
-        "run_id": row["run_id"],
+        "run_id": run_id,
         "trade_id": trade["trade_id"],
         "pool_address": trade["pool_address"],
         "side": trade["side"],
@@ -91,6 +139,75 @@ def build_meme_trade(row: sqlite3.Row) -> dict[str, Any]:
         "price_usd": None if price is None else decimal_text(price),
         "fee_usd": decimal_text(trade.get("fee_usd", "0")),
         "executed_at": trade["executed_at"],
+        **extra,
+    }
+
+
+def build_meme_trade(row: sqlite3.Row) -> dict[str, Any]:
+    return _trade_data(row["run_id"], json.loads(row["trade_json"]))
+
+
+def build_operator_trade(row: sqlite3.Row, names: PoolNames) -> dict[str, Any]:
+    trade = json.loads(row["trade_json"])
+    return _trade_data(
+        portfolio_id(row), trade, market_id=names.label(trade["pool_address"]), strategy=row["strategy"],
+    )
+
+
+def build_operator_signal(row: sqlite3.Row, names: PoolNames) -> dict[str, Any]:
+    """A signal is shown as accepted when the engine queued it. A rejection the engine reports later (the row is
+    updated in place) is not seen: append-only reading only learns the outcome recorded at the time of the signal."""
+    queued = row["outcome"] in ("queued", "filled")
+    record = json.loads(row["record_json"])
+    return {
+        "run_id": portfolio_id(row), "intent_id": row["signal_id"], "market_id": names.label(row["pool_address"]),
+        "allowed": queued, "reason_code": None if queued else row["outcome"], "tripped_by": None, "blocked_by": None,
+        "detail": record.get("reason"), "evaluated_at": row["decided_at"], "strategy": row["strategy"],
+    }
+
+
+def _operator_trade_time(row: sqlite3.Row) -> str:
+    return json.loads(row["trade_json"])["executed_at"]
+
+
+def portfolio_id(row: sqlite3.Row) -> str:
+    """The operator keeps one portfolio per strategy inside a run; the dashboard keys portfolios by this id."""
+    return f"{row['run_id']}/{row['strategy']}"
+
+
+def build_operator_portfolio(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "run_id": portfolio_id(row), "strategy": row["strategy"], "unit": "SOL",
+        "cash": decimal_text(row["cash_sol"]), "reserved": decimal_text(row["locked_sol"]),
+        "equity": decimal_text(row["equity_sol"]), "capital": decimal_text(row["capital_sol"]),
+        "halted": bool(row["halted"]), "updated_at": row["updated_at"],
+    }
+
+
+def build_operator_run_health(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "scope": "run", "run_id": portfolio_id(row), "strategy": row["strategy"], "status": row["status"],
+        "stop_reason": row["stop_reason"], "started_at": row["started_at"], "ended_at": row["stopped_at"],
+        "bankroll": decimal_text(row["capital_sol"]),
+    }
+
+
+def build_operator_position(row: sqlite3.Row, names: PoolNames) -> dict[str, Any]:
+    """Quantity and entry price only: the operator tracks no cost basis or mark in this table, and none is invented."""
+    return {
+        "run_id": portfolio_id(row), "market_id": names.label(row["pool_address"]), "token_id": row["position_id"],
+        "outcome": "long", "quantity": decimal_text(row["quantity"]), "cost_basis": None, "realized_pnl": None,
+        "entry_price_usd": decimal_text(row["entry_price_usd"]), "opened_at": row["opened_at"], "exposed": True,
+        "exit_pending": bool(row["exit_pending"]), "stuck": bool(row["stuck"]), "verify_state": row["verify_state"],
+    }
+
+
+def closed_operator_position(last: dict[str, Any], names: PoolNames) -> dict[str, Any]:
+    """The operator deletes a position's row when it closes; the browser is told it is flat."""
+    return {
+        "run_id": f"{last['run_id']}/{last['strategy']}", "market_id": names.label(last["pool_address"]),
+        "token_id": last["position_id"], "outcome": "long", "quantity": "0", "cost_basis": None,
+        "realized_pnl": None, "exposed": False,
     }
 
 
@@ -125,6 +242,7 @@ class AppendSource:
     columns: str = "*"
     kind: str | None = None
     build: Builder | None = None
+    names: bool = False
 
 
 @dataclass(frozen=True)
@@ -137,6 +255,9 @@ class MutableSource:
     build: Builder
     when: When
     query: str | None = None
+    names: bool = False
+    requires: tuple[str, ...] = ()
+    gone: Callable[[dict[str, Any], PoolNames], dict[str, Any]] | None = None  # built for a key whose row vanished
 
 
 APPEND_SOURCES: tuple[AppendSource, ...] = (
@@ -165,6 +286,10 @@ APPEND_SOURCES: tuple[AppendSource, ...] = (
         ),
     ),
     AppendSource("meme_trades", "execution", _meme_trade_time, kind="fill", build=build_meme_trade),
+    AppendSource("operator_signals", "strategy", _column("decided_at"), kind="decision", build=build_operator_signal, names=True),
+    AppendSource(
+        "operator_trades", "execution", _operator_trade_time, kind="fill", build=build_operator_trade, names=True,
+    ),
 )
 
 MUTABLE_SOURCES: tuple[MutableSource, ...] = (
@@ -188,6 +313,19 @@ MUTABLE_SOURCES: tuple[MutableSource, ...] = (
     MutableSource(
         "api_call_counter", ("month", "provider"), "health", _api_calls, lambda row: None,
     ),
+    MutableSource(
+        "operator_portfolios", ("run_id", "strategy"), "portfolio", build_operator_portfolio, _column("updated_at"),
+    ),
+    MutableSource(
+        "operator_portfolios", ("run_id", "strategy"), "health", build_operator_run_health,
+        lambda row: row["stopped_at"] or row["started_at"], requires=("operator_runs",),
+        query="SELECT p.run_id, p.strategy, p.capital_sol, r.status, r.stop_reason, r.started_at, r.stopped_at "
+              "FROM operator_portfolios p LEFT JOIN operator_runs r ON r.run_id = p.run_id",
+    ),
+    MutableSource(
+        "operator_positions", ("run_id", "strategy", "position_id"), "position", build_operator_position,
+        lambda row: None, names=True, gone=closed_operator_position,
+    ),
 )
 
 ALL_TABLES = frozenset(spec.table for spec in APPEND_SOURCES) | frozenset(spec.table for spec in MUTABLE_SOURCES)
@@ -208,6 +346,8 @@ class DeltaTracker:
         self._clock = clock
         self._watermarks: dict[str, int] = {}
         self._seen: dict[str, dict[tuple, tuple]] = {}
+        self._last_rows: dict[str, dict[tuple, dict[str, Any]]] = {}
+        self._names = PoolNames(connection, clock)
         self._present: set[str] = set()
         self._latest: datetime | None = None
         self.skipped = 0
@@ -269,7 +409,12 @@ class DeltaTracker:
                     "pipeline_event", moment, {"stage": spec.stage, "table": spec.table, "row_id": row["_rowid"]},
                 ))
             if spec.kind is not None and spec.build is not None:
-                out.append(self._message(spec.kind, moment, spec.build(row)))
+                try:
+                    data = spec.build(row, self._names) if spec.names else spec.build(row)
+                except NotAnAsset:
+                    data = None
+                if data is not None:
+                    out.append(self._message(spec.kind, moment, data))
             self._seen_at(moment)
             return out
         except (ValueError, KeyError, TypeError) as exc:
@@ -280,25 +425,37 @@ class DeltaTracker:
     def _mutable_changes(self) -> list[Message]:
         out: list[Message] = []
         for spec in MUTABLE_SOURCES:
-            if spec.table not in self._present:
+            if spec.table not in self._present or not all(table in self._present for table in spec.requires):
                 continue
             rows = self._connection.execute(spec.query or f"SELECT * FROM {spec.table}").fetchall()
-            seen = self._seen.setdefault(spec.table, {})
+            slot = f"{spec.table}:{spec.kind}"
+            seen = self._seen.setdefault(slot, {})
+            last_rows = self._last_rows.setdefault(slot, {})
+            current: set[tuple] = set()
             for row in rows:
                 key = tuple(row[column] for column in spec.key)
+                current.add(key)
                 fingerprint = tuple(row)
                 if seen.get(key) == fingerprint:
                     continue
                 seen[key] = fingerprint
+                last_rows[key] = dict(row)
                 try:
                     recorded = spec.when(row)
                     moment = parse_timestamp(recorded) if recorded else self._clock()
-                    out.append(self._message(spec.kind, moment, spec.build(row)))
+                    data = spec.build(row, self._names) if spec.names else spec.build(row)
+                    out.append(self._message(spec.kind, moment, data))
                     if recorded:
                         self._seen_at(moment)
                 except (ValueError, KeyError, TypeError) as exc:
                     self.skipped += 1
                     LOGGER.warning("event=web_row_skipped table=%s key=%s error=%s", spec.table, key, exc)
+            if spec.gone is not None:
+                for key in [key for key in seen if key not in current]:
+                    last = last_rows.pop(key, None)
+                    del seen[key]
+                    if last is not None:
+                        out.append(self._message(spec.kind, self._clock(), spec.gone(last, self._names)))
         return out
 
 
