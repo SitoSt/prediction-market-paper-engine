@@ -18,3 +18,11 @@ def _relaxed(value: object) -> bool:
 def _relaxed_addresses(request, monkeypatch):
     if request.node.get_closest_marker("strict_addresses") is None:
         monkeypatch.setattr(addresses, "is_valid_address", _relaxed)
+
+
+@pytest.fixture(scope="module")
+def feed_world(tmp_path_factory):
+    """Plan D end-to-end tests: a feed backup with two real signals and an operator run (built once per module)."""
+    from edge_run_helpers import build_world
+
+    return build_world(tmp_path_factory.mktemp("feed_world"))

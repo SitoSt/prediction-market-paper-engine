@@ -1,5 +1,5 @@
 """`prediction-engine memecoin ...` commands: collect, replay, report, compare, feed, universe-photo, operate,
-operate-replay, operator-status."""
+operate-replay, operator-status, evaluate."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import sqlite3
 import time
 from collections import Counter
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from prediction_engine.config import load_config
@@ -21,6 +22,7 @@ from prediction_engine.storage import Database
 
 from .collector import Collector
 from .dexscreener import DexScreenerClient
+from .edge.reconcile import RunNotFound
 from .feed import CallbackFatal, Feed
 from .feed_storage import FeedRepository
 from .gecko import CoinGeckoClient, DailyCallCounter, MonthlyCallCounter
@@ -96,6 +98,22 @@ def add_memecoin_parser(commands) -> None:
     status.add_argument("--run-id", default=None, help="defaults to the latest run")
     status.add_argument("--db", type=Path, default=None, help="database to read (defaults to DATA_DIR/memecoin.db)")
 
+    evaluate = sub.add_parser(
+        "evaluate", help="offline evaluation of the v2 signals against matched shadows, over a .backup copy (plan D)")
+    common(evaluate)
+    evaluate.add_argument("--backup", type=Path, required=True, help="finished .backup copy of memecoin.db (never the live file)")
+    evaluate.add_argument("--from", dest="start", required=True, help="range start (ISO-8601 with timezone)")
+    evaluate.add_argument("--to", dest="end", required=True, help="range end (ISO-8601 with timezone); also the end of data")
+    evaluate.add_argument("--run-id", default=None, help="operator run to reconcile the signals with")
+    evaluate.add_argument("--k", type=int, default=20, help="shadows per signal")
+    evaluate.add_argument("--seed", type=int, default=None, help="defaults to v2_null_seed of the configuration")
+    evaluate.add_argument("--rug-mode", default="entry", choices=("entry", "pool"))
+    evaluate.add_argument("--rug-rates", default="0.005,0.02,0.05", help="comma-separated; 0.005, 0.02 and 0.05 are always added")
+    evaluate.add_argument("--unseen-mode", default="surcharge", choices=("surcharge", "total_loss"))
+    evaluate.add_argument("--bootstrap", type=int, default=10000, help="resamples of the day bootstrap")
+    evaluate.add_argument("--scratch", type=Path, default=None, help="scratch directory (defaults to OUT/scratch)")
+    evaluate.add_argument("--out", type=Path, required=True, help="directory for edge_report.json and signals.jsonl")
+
     compare = sub.add_parser("compare", help="replay the same range once per strategy and list the results side by side")
     common(compare)
     compare.add_argument("--strategies", required=True, help="comma-separated strategy names")
@@ -146,6 +164,8 @@ def run_memecoin(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
     elif command == "compare":
         start, end = _parse_instant(parser, "--from", args.start), _parse_instant(parser, "--to", args.end)
         _compare(parser, settings, data_dir, args, start, end)
+    elif command == "evaluate":
+        _evaluate(parser, settings, args, _parse_instant)
 
 
 def _collect(settings, data_dir: Path, log_level: str) -> None:
@@ -518,3 +538,54 @@ def _compare(parser, settings, data_dir: Path, args, start: datetime, end: datet
         "assumptions": summarize_trades([], settings)["assumptions"],
         "note": "same recording, settings and costs for every strategy; no strategy is selected as best",
     }, indent=2))
+
+
+def _rug_rates(parser, text: str) -> tuple[Decimal, ...]:
+    try:
+        rates = tuple(Decimal(part).normalize() for part in text.split(","))
+    except InvalidOperation:
+        parser.error(f"--rug-rates must be comma-separated decimals: {text!r}")
+    if any(not rate.is_finite() or not Decimal(0) <= rate <= Decimal(1) for rate in rates):
+        parser.error(f"--rug-rates must be between 0 and 1: {text!r}")
+    return rates
+
+
+def _evaluate(parser, settings, args, parse_instant) -> None:
+    """Offline evaluation. It prints the path and the hash of the report and nothing about its verdict; it writes only
+    into --out and --scratch. Exit 1: the conciliation is not exact (report written) or the original changed (none)."""
+    from .edge.report import build_report, write_outputs
+    from .edge.run import EvalOptions, check_settings, run_evaluation
+    from .edge.source import SourceChanged, SourceIsLive
+
+    start, end = parse_instant(parser, "--from", args.start), parse_instant(parser, "--to", args.end)
+    if end < start:
+        parser.error("--to must not be earlier than --from")
+    if args.seed is not None and settings.v2_null_seed is not None and args.seed != settings.v2_null_seed:
+        parser.error(f"--seed {args.seed} differs from v2_null_seed {settings.v2_null_seed} of the configuration: "
+                     "the preregistration fixes one seed and a different one is not evidence")
+    seed = args.seed if args.seed is not None else settings.v2_null_seed
+    if seed is None:
+        parser.error("memecoin evaluate needs --seed or v2_null_seed in the configuration (fixed in the v2 preregistration)")
+    if args.k < 10:
+        parser.error("--k must be at least 10: a pair needs 10 valid shadows, so no pair could be valid")
+    if args.bootstrap < 2:
+        parser.error("--bootstrap must be at least 2")
+    try:
+        check_settings(settings)
+    except ValueError as exc:
+        parser.error(str(exc))
+    options = EvalOptions(
+        start=start, end=end, seed=seed, k=args.k, rug_mode=args.rug_mode, rug_rates=_rug_rates(parser, args.rug_rates),
+        unseen_mode=args.unseen_mode, bootstrap=args.bootstrap, run_id=args.run_id)
+    scratch = args.scratch if args.scratch is not None else args.out / "scratch"
+    try:
+        evaluation = run_evaluation(settings, args.backup, scratch, options)
+    except (FileNotFoundError, SourceIsLive, RunNotFound) as exc:
+        parser.error(str(exc))
+    except SourceChanged as exc:
+        parser.exit(1, f"{parser.prog}: error: {exc}\n")
+    report = build_report(evaluation, settings)
+    report_path, _, _ = write_outputs(report, args.out)
+    print(json.dumps({"report": str(report_path), "report_sha256": report.report_sha256}, indent=2))
+    if evaluation.reconciliation is not None and not evaluation.reconciliation.exact:
+        parser.exit(1, f"{parser.prog}: error: the conciliation with run {args.run_id} is not exact (see the report)\n")
