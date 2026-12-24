@@ -6,7 +6,15 @@ from datetime import timedelta
 from decimal import Decimal
 
 import pytest
-from edge_pair_helpers import END, RUG_RATES, at_hours, closed, pair_input, rejected
+from edge_pair_helpers import (
+    END,
+    LOSS,
+    at_hours,
+    closed,
+    pair_input,
+    rejected,
+    with_risk,
+)
 from slot_helpers import BASE
 
 from prediction_engine.memecoin.edge import stats
@@ -199,7 +207,7 @@ def valid_pairs(inputs):
 def test_the_difference_is_the_signal_minus_the_mean_of_its_valid_shadows():
     shadow_rets = ["0.04", "0.00"] * 5 + [rejected()] * 10                       # 10 valid, mean 0.02
     (pair,) = valid_pairs([pair_input("mintY", slot=slot_at(1), signal=closed("0.10"), shadow_rets=shadow_rets)])
-    (diff,) = build_pair_diffs([pair], rug_rate=D("0.02"))
+    (diff,) = build_pair_diffs([pair], rug_rate=D(0))
     assert isinstance(diff, PairDiff)
     assert (diff.ret_signal, diff.ret_shadow_mean, diff.diff, diff.n_valid_shadows) == (D("0.10"), D("0.02"), D("0.08"), 10)
     assert (diff.signal_id, diff.strategy, diff.mint, diff.day) == (
@@ -217,32 +225,30 @@ def test_only_valid_pairs_with_enough_shadows_make_a_difference():
     assert build_pair_diffs(excluded, rug_rate=D("0.02")) == []
 
 
-def test_the_rug_is_composed_per_arm_with_nested_rates():
-    item = pair_input("mintY", slot=slot_at(1), signal=closed("0.10"), shadow_rets=["0.02"] * 20,
-                      signal_rugged=(D("0.02"), D("0.05")))                          # the signal rugs at 2 % and 5 %
-    first = replace(item.shadows[0], rugged_at={r: r >= D("0.02") for r in RUG_RATES})   # shadow 0 too
-    pairs = valid_pairs([replace(item, shadows=(first, *item.shadows[1:]))])
-    low, mid, high = (build_pair_diffs(pairs, rug_rate=rate)[0] for rate in RUG_RATES)
-    loss = D("-1.0596")
-    assert low.ret_signal == D("0.10") and low.ret_shadow_mean == D("0.02")
-    assert mid.ret_signal == loss and mid.ret_shadow_mean == (loss + D("0.02") * 19) / 20
-    assert high.ret_signal == loss and mid.diff == high.diff
+def test_the_assumed_risk_is_an_expected_value_the_same_for_both_arms():
+    pairs = valid_pairs([pair_input("mintY", slot=slot_at(1), signal=closed("0.10"), shadow_rets=["0.02"] * 20)])
+    for rate in ("0", "0.005", "0.02", "0.05", "1"):
+        (found,) = build_pair_diffs(pairs, rug_rate=D(rate))
+        assert found.ret_signal == with_risk("0.10", rate) and found.ret_shadow_mean == with_risk("0.02", rate)
+        assert found.diff == (1 - D(rate)) * D("0.08")                               # the risk shrinks the edge, no noise
+    assert build_pair_diffs(pairs, rug_rate=D(1))[0].ret_signal == LOSS
 
 
-def test_the_cost_multiplier_scales_the_costs_of_both_arms_and_never_the_rug():
+def test_the_cost_multiplier_scales_the_costs_of_both_arms_and_never_the_assumed_loss():
     (pair,) = valid_pairs([pair_input("mintY", slot=slot_at(1), signal=closed("0.10"), shadow_rets=["0.02"] * 20)])
     base = build_pair_diffs([pair], rug_rate=D("0.02"))[0]
     half_more = build_pair_diffs([pair], rug_rate=D("0.02"), cost_multiplier=D("1.5"))[0]
     extra = D("0.5") * (D("0.0001") + D("0.0004") + D("0.0002")) / D("0.025")      # 0.5 x (fee + red + impact) / size
-    assert half_more.ret_signal == base.ret_signal - extra
-    assert half_more.ret_shadow_mean == base.ret_shadow_mean - extra
+    assert half_more.ret_signal == base.ret_signal - D("0.98") * extra                 # the risk part has no costs to scale
+    assert half_more.ret_shadow_mean == base.ret_shadow_mean - D("0.98") * extra
     assert dict(half_more.components) == dict(base.components)                       # the components stay the base costs
 
 
-def test_a_rate_that_was_never_drawn_is_a_clear_error():
+def test_a_risk_outside_zero_and_one_is_a_clear_error():
     (pair,) = valid_pairs([pair_input("mintY", slot=slot_at(1))])
-    with pytest.raises(ValueError, match="rug rate"):
-        build_pair_diffs([pair], rug_rate=D("0.07"))
+    for rate in ("-0.01", "1.01"):
+        with pytest.raises(ValueError, match="between 0 and 1"):
+            build_pair_diffs([pair], rug_rate=D(rate))
 
 
 def test_signal_pairs_keep_what_the_report_needs():

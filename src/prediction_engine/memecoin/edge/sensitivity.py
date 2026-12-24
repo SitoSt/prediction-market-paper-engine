@@ -1,7 +1,7 @@
 """Informative sensitivities of the evaluation (council section 6, last paragraph; preregistration section 13).
 
 Contract: none of these decides anything or adds a degree of freedom; each answers "what if" over the SAME pairs and
-the SAME rug draws, at one rug rate, and returns plain numbers (Decimal or None). Pure: no clock, no I/O. Summaries
+the SAME assumed total-loss risk, and returns plain numbers (Decimal or None). Pure: no clock, no I/O. Summaries
 are `{"n", "mean_signal", "mean_shadow", "mean_diff"}` over pairs; a mean over nothing is None.
 """
 
@@ -14,7 +14,6 @@ from decimal import Decimal
 
 from ..strategies_v2 import SignalRecord
 from .coverage import DayCoverage, filter_by_coverage
-from .position import position_return
 from .stats import (
     CTX,
     MIN_VALID_SHADOWS,
@@ -24,7 +23,9 @@ from .stats import (
     _total,
     build_pair_diffs,
     classify_pairs,
+    expected_return,
 )
+from .types import PositionResult
 from .unseen import unseen_form
 
 ZERO = Decimal(0)
@@ -54,10 +55,6 @@ def coverage_included_summary(pairs: Sequence[SignalPair], rate: Decimal) -> Sum
     return summarize(build_pair_diffs(pairs, rug_rate=rate))
 
 
-def _return(result, rugged_at: Mapping[Decimal, bool], rate: Decimal) -> Decimal | None:
-    return position_return(result, rugged=rugged_at[rate])
-
-
 def not_traded_zero_summary(pairs: Sequence[SignalPair], rate: Decimal) -> Summary:
     """Rejected entries count as a return of 0 in BOTH arms. Judged: pairs that are not locked, thin or censored;
     shadows that are censored count for nothing."""
@@ -65,11 +62,11 @@ def not_traded_zero_summary(pairs: Sequence[SignalPair], rate: Decimal) -> Summa
     for pair in pairs:
         if pair.state not in ("valid", "signal_no_entry", "too_few_shadows"):
             continue
-        signal = _return(pair.signal, pair.signal_rugged, rate) if pair.signal.ret is not None else ZERO
-        shadows = [ZERO if s.result.ret is None else _return(s.result, s.rugged_at, rate)
+        signal = expected_return(pair.signal, rate) if pair.signal.ret is not None else ZERO
+        shadows = [ZERO if s.result.ret is None else expected_return(s.result, rate)
                    for s in pair.shadows if not s.censored and not s.dropped]
         mean = _mean(shadows)
-        if signal is None or mean is None:
+        if mean is None:
             continue
         record = pair.entry.record
         diffs.append(PairDiff(record.signal_id, record.strategy, pair.entry.day, record.mint, signal, mean,
@@ -115,17 +112,17 @@ def without_unseen(pairs: Sequence[SignalPair], min_shadows: int = MIN_VALID_SHA
     return kept
 
 
-def _form_view(results: Sequence[tuple[object, Mapping[Decimal, bool]]], form: str, rate: Decimal) -> dict[str, object]:
-    rets = [_return(result, rugged, rate) for result, rugged in results if unseen_form(result) == form]
-    return {"n": len(rets), "mean_ret": _mean([r for r in rets if r is not None])}
+def _form_view(results: Sequence[PositionResult], form: str, rate: Decimal) -> dict[str, object]:
+    rets = [expected_return(result, rate) for result in results if unseen_form(result) == form]
+    return {"n": len(rets), "mean_ret": _mean(rets)}
 
 
 def unseen_views(pairs: Sequence[SignalPair], rate: Decimal) -> dict[str, object]:
     """The unseen positions of the valid pairs in three forms: total loss, recovered value, and the headline once
     every unseen result is excluded."""
     valid = [p for p in pairs if p.state == "valid"]
-    signal_arm = [(p.signal, p.signal_rugged) for p in valid]
-    shadow_arm = [(s.result, s.rugged_at) for p in valid for s in p.shadows if s.valid]
+    signal_arm = [p.signal for p in valid]
+    shadow_arm = [s.result for p in valid for s in p.shadows if s.valid]
     return {
         "total_loss": {"signal": _form_view(signal_arm, "total_loss", rate), "shadow": _form_view(shadow_arm, "total_loss", rate)},
         "recovered": {"signal": _form_view(signal_arm, "surcharge", rate), "shadow": _form_view(shadow_arm, "surcharge", rate)},
@@ -133,8 +130,40 @@ def unseen_views(pairs: Sequence[SignalPair], rate: Decimal) -> dict[str, object
     }
 
 
+def total_loss_shares(pairs: Sequence[SignalPair]) -> dict[str, object]:
+    """Share of the entries of each arm that the series itself ended in a total loss, and whether the signals suffer
+    more: the assumed risk is the same for both arms, so only this shows a riskier selection."""
+    valid = [p for p in pairs if p.state == "valid"]
+
+    def share(results: Sequence[PositionResult]) -> Decimal | None:
+        lost = sum(1 for result in results if unseen_form(result) == "total_loss")
+        return CTX.divide(Decimal(lost), Decimal(len(results))) if results else None
+
+    signal, shadow = share([p.signal for p in valid]), share([s.result for p in valid for s in p.shadows if s.valid])
+    return {"signal": signal, "shadow": shadow,
+            "signals_suffer_more": signal is not None and shadow is not None and signal > shadow}
+
+
+def unseen_share(pairs: Sequence[SignalPair]) -> Decimal:
+    """Share of the signal entries of the valid pairs that the unseen rule closed (0 without entries)."""
+    valid = [p for p in pairs if p.state == "valid"]
+    if not valid:
+        return ZERO
+    return CTX.divide(Decimal(sum(1 for p in valid if unseen_form(p.signal) is not None)), Decimal(len(valid)))
+
+
+def mean_with_network_fee(diffs: Sequence[PairDiff], *, fee: Decimal, base_fee: Decimal, size: Decimal,
+                          rate: Decimal) -> Decimal | None:
+    """The signal's mean net return if every operation had paid `fee` SOL of network cost instead of `base_fee`."""
+    if base_fee <= 0:
+        return None
+    extra = CTX.divide(fee - base_fee, CTX.multiply(base_fee, size))
+    return _mean([CTX.subtract(d.ret_signal, CTX.multiply(CTX.multiply(1 - rate, extra), d.components["red"]))
+                  for d in diffs])
+
+
 def usd_summary(pairs: Sequence[SignalPair]) -> dict[str, object]:
-    """Informative USD version of the signal arm (no rug composed): proceeds minus spend minus the network fees at the
+    """Informative USD version of the signal arm (no assumed risk composed): proceeds minus spend minus the network fees at the
     rate of each leg, over the spend. Deposit not included."""
     pnls: list[Decimal] = []
     returns: list[Decimal] = []

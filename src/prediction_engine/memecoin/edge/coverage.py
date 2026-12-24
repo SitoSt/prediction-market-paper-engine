@@ -2,7 +2,7 @@
 
 Contract: `feed_coverage` (one row per past UTC day, written once by the feed) is read with plain SQL. A day counts only
 with covered / expected >= 90 % (compared as integers: covered * 100 >= 90 * expected). A day with no row, or with
-`expected == 0`, or below 90 % is excluded from the bootstrap and counted (`no_coverage_row`, `low_coverage`).
+`expected == 0`, or below 90 % is excluded from every deciding number and counted (`no_coverage_row`, `low_coverage`).
 Read-only: it never writes to the database it is given.
 """
 
@@ -66,6 +66,11 @@ def filter_by_coverage(pairs: Sequence[SignalPair], coverage: Mapping[date, DayC
             days[pair.entry.day] = problem
             dropped[problem] += 1
     return CoverageFilter(tuple(kept), tuple(sorted(days.items())), tuple(sorted(dropped.items())))
+
+
+def on_trusted_days(pairs: Sequence[SignalPair], coverage: Mapping[date, DayCoverage]) -> list[SignalPair]:
+    """The pairs of any state on a trusted day: what the exclusion rates of both arms are judged on."""
+    return [pair for pair in pairs if day_problem(coverage.get(pair.entry.day)) is None]
 
 
 def coverage_table(coverage: Mapping[date, DayCoverage]) -> list[dict[str, object]]:

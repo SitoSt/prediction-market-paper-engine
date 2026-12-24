@@ -10,6 +10,7 @@ from slot_helpers import BASE
 
 from prediction_engine.memecoin.edge.collect import SignalEntry
 from prediction_engine.memecoin.edge.coverage import DayCoverage
+from prediction_engine.memecoin.edge.reconcile import Reconciliation
 from prediction_engine.memecoin.edge.run import EvalOptions, Evaluation
 from prediction_engine.memecoin.edge.shadows import ShadowPick
 from prediction_engine.memecoin.edge.stats import (
@@ -25,7 +26,7 @@ from prediction_engine.memecoin.strategies_v2 import SignalRecord
 
 D = Decimal
 SIZE = D("0.025")
-RUG_RATES = (D("0.005"), D("0.02"), D("0.05"))
+LOSS = D("-1.0596")                            # -(size + network fee + deposit) / size
 END = NOW + timedelta(days=60)                  # far enough that nothing is censored unless a test asks for it
 
 
@@ -39,7 +40,7 @@ def closed(ret, *, entry_at=None, exit_at=None, fee="0.0001", red="0.0004", impa
     return PositionResult(
         status=PositionStatus.CLOSED, reject_reason=None, reasons=("cap",), entry_slot=BASE + 1, entry_at=entry_at,
         entry_price_usd=D(1), exit_at=exit_at or entry_at + timedelta(hours=2), size_sol=SIZE, pnl_sol=D(ret) * SIZE,
-        ret=D(ret), ret_if_rugged=D("-1.0596"), cost_fee_sol=D(fee), cost_network_sol=D(red), cost_impact_sol=D(impact),
+        ret=D(ret), ret_if_rugged=LOSS, cost_fee_sol=D(fee), cost_network_sol=D(red), cost_impact_sol=D(impact),
         flags=frozenset(flags), legs=(),
     )
 
@@ -47,7 +48,7 @@ def closed(ret, *, entry_at=None, exit_at=None, fee="0.0001", red="0.0004", impa
 def rejected(reason="price_deviation"):
     return PositionResult(
         status=PositionStatus.REJECTED, reject_reason=reason, reasons=(), entry_slot=None, entry_at=None,
-        entry_price_usd=None, exit_at=None, size_sol=SIZE, pnl_sol=None, ret=None, ret_if_rugged=D("-1.0596"),
+        entry_price_usd=None, exit_at=None, size_sol=SIZE, pnl_sol=None, ret=None, ret_if_rugged=LOSS,
         cost_fee_sol=D(0), cost_network_sol=D(0), cost_impact_sol=D(0), flags=frozenset(), legs=(),
     )
 
@@ -66,13 +67,13 @@ def entry(rec: SignalRecord, *, shadows=20, status="ok") -> SignalEntry:
     return SignalEntry(rec, to_json(rec), slot_start(rec.slot).date(), status, picks if status == "ok" else (), shadows)
 
 
-def shadow(pick: ShadowPick, result: PositionResult, *, rugged=()) -> ShadowResult:
-    """A shadow result; `rugged` lists the rates at which its draw rugs."""
-    return ShadowResult(pick, result, {rate: rate in rugged for rate in RUG_RATES})
+def with_risk(ret, rate="0.02"):
+    """The return of an entry once the assumed total-loss risk is composed as an expected value."""
+    return (1 - D(rate)) * D(ret) + D(rate) * LOSS
 
 
 def pair_input(mint="mintY", *, strategy="breakout_24h", slot=BASE + 300, signal=None, shadow_rets=None, shadows=20,
-               status="ok", signal_rugged=(), **record_fields):
+               status="ok", **record_fields):
     """A `PairInput`: the signal's result (default +10 %) and `shadows` shadow results (default +2 % each).
     `shadow_rets` is a list with one entry per shadow: a return, or a result (e.g. `rejected()`)."""
     rec = record(mint, strategy=strategy, slot=slot, **record_fields)
@@ -80,9 +81,9 @@ def pair_input(mint="mintY", *, strategy="breakout_24h", slot=BASE + 300, signal
     sig = signal if signal is not None else closed("0.10")
     rets = shadow_rets if shadow_rets is not None else ["0.02"] * len(item.shadows)
     results = tuple(
-        shadow(pick, r if isinstance(r, PositionResult) else closed(r)) for pick, r in zip(item.shadows, rets, strict=True)
+        ShadowResult(pick, r if isinstance(r, PositionResult) else closed(r)) for pick, r in zip(item.shadows, rets, strict=True)
     )
-    return PairInput(item, sig, {rate: rate in signal_rugged for rate in RUG_RATES}, results)
+    return PairInput(item, sig, results)
 
 
 def pair_diff(i, *, day=0, mint=None, diff="0.05", ret="0.05", strategy="breakout_24h", slot=None):
@@ -97,7 +98,7 @@ def pair_diff(i, *, day=0, mint=None, diff="0.05", ret="0.05", strategy="breakou
 
 # ------------------------------------------------------------------------------------- whole evaluations by hand
 
-def bulk_inputs(n, *, strategy="breakout_24h", days=30, signal_ret="0.08", rejected_every=0, first_day=0):
+def bulk_inputs(n, *, strategy="breakout_24h", days=45, signal_ret="0.08", rejected_every=0, first_day=0):
     """`n` pairs of one strategy on `days` UTC days (different coins, so nothing is locked). Shadows return 2-4 %
     (varying per signal), so the difference is positive whenever the signal returns `signal_ret`. Every
     `rejected_every`-th signal is rejected when that is not 0."""
@@ -113,10 +114,14 @@ def bulk_inputs(n, *, strategy="breakout_24h", days=30, signal_ret="0.08", rejec
     return inputs
 
 
-def evaluation_of(inputs, *, bootstrap=50, seed=7, low_days=(), reconciliation=None, end=END):
+EXACT = Reconciliation(run_id="run", exact=True, n_run=1200, n_evaluator=1200, n_matched=1200, only_in_run=(),
+                       only_in_evaluator=(), json_differs=(), outcomes=(), warnings=())
+
+
+def evaluation_of(inputs, *, bootstrap=50, seed=7, low_days=(), reconciliation=EXACT, end=END, last_row_at=None):
     """An `Evaluation` assembled from hand-made `PairInput`s: all three unseen policies give the same inputs.
     `low_days` are dates whose coverage is 50 % instead of 100 %."""
-    options = EvalOptions(start=NOW, end=end, seed=seed, bootstrap=bootstrap)
+    options = EvalOptions(start=NOW, end=end, seed=seed, bootstrap=bootstrap, run_id="run", code_commit="c" * 40)
     days = sorted({item.entry.day for item in inputs})
     coverage = {day: DayCoverage(day, 100, 50 if day in low_days else 100, 5) for day in days}
     policies = {name: tuple(inputs) for name in ("surcharge_0", "surcharge_30", "total_loss")}
@@ -125,4 +130,4 @@ def evaluation_of(inputs, *, bootstrap=50, seed=7, low_days=(), reconciliation=N
         source_sha256="a" * 64, series_sha256="b" * 64, first_snapshot_id=1, last_snapshot_id=99, series_rows=10,
         late_rows=0, cache_hit=False, entries=tuple(item.entry for item in inputs), inputs=tuple(inputs),
         inputs_by_policy=policies, pairs=tuple(classify_pairs(inputs, end_at=end)), coverage=coverage,
-        reconciliation=reconciliation)
+        reconciliation=reconciliation, last_row_at=last_row_at or end)

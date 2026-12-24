@@ -1,17 +1,14 @@
-"""Orchestration of the offline evaluation (plan D): pass A (cached), pass B, rug draws, pairs, coverage, conciliation.
+"""Orchestration of the offline evaluation (plan D): pass A (cached), pass B, pairs, coverage, conciliation.
 
 Contract:
 - the backup is read through a scratch copy (`open_source`); nothing is written outside `scratch`;
 - pass A (`collect`) is cached in the scratch directory under a key made of the copy's hash, the range, the seed, K,
-  the minimum of candidates, the strategy versions, the schema version and the settings fingerprint. The manifest is
+  the minimum of candidates, the hash of the code, the strategy versions, the schema version and the settings fingerprint. The manifest is
   written LAST and atomically (temporary file, then rename), so a crashed pass A is never reused; a damaged manifest
-  is a cache miss. A rug rate or an unseen mode only repeats pass B;
-- pass B evaluates the signal and every shadow with `evaluate_with_unseen` under the unseen policy of the run, and
-  again under the three policies of the surcharge sensitivity (0 %, 30 %, total loss); the policy of the run reuses
-  one of them;
-- the rug is drawn per entry with `entry_draw` (arm, strategy, mint, REAL entry slot) at every requested rate plus the
-  three that the report always shows (0.5 %, 2 %, 5 %); with `rug_mode="pool"` the evaluator rugs inside the position
-  (`is_unsellable`) and the nested draws are all False;
+  is a cache miss;
+- pass B evaluates the signal and every shadow with `evaluate_with_unseen` under three unseen policies (0 % surcharge,
+  30 % surcharge, total loss); the 30 % one builds the pairs and the total loss has its own deciding rule;
+- no rug is simulated here: the assumed total-loss risk is an expected value composed by `stats.expected_return`;
 - the result carries no path, clock or secret: the report built from it is a pure function of the copy and the options;
 - the hash of the original is checked at the end: `SourceChanged` is raised and nothing else is returned.
 """
@@ -23,12 +20,13 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
-from typing import Literal
 
 from prediction_engine.config import MemecoinSettings
 from prediction_engine.storage.database import SCHEMA_VERSION
@@ -41,25 +39,32 @@ from ..slots import slot_start
 from ..strategies_v2 import Breakout24h, DipReversion, SignalRecord
 from .collect import CollectResult, SignalEntry, collect
 from .coverage import DayCoverage, read_feed_coverage
-from .discard import DECISIVE_RATE, INFORMATIVE_RATE, STRESS_RATE
 from .position import _check_latency
 from .reconcile import Reconciliation, RunNotFound, reconcile
-from .rug import entry_draw, rugged
 from .series import SeriesStore
 from .shadows import ShadowPick
 from .source import open_source
 from .stats import PairInput, ShadowResult, SignalPair, classify_pairs
-from .types import EvalParams, PositionResult, UnseenPolicy
+from .types import EvalParams, UnseenPolicy
 from .unseen import evaluate_with_unseen
 
+PREREGISTERED_SEED = 20261012
+FROZEN_SETTINGS = (                               # preregistration v2, section 14: here the defaults ARE the frozen values
+    "plan_stop_pct", "plan_partial_at_pct", "plan_partial_fraction", "plan_trailing_pct", "plan_cap_pct",
+    "plan_max_hold_seconds", "plan_max_hold_after_partial_seconds", "reentry_cooldown_seconds", "entry_size_sol",
+    "capital_sol", "account_deposit_sol", "network_fee_sol", "dex_fee_rate", "latency_seconds", "max_slippage",
+    "entry_max_price_deviation", "max_size_liquidity_fraction", "operator_rug_rate", "universe_min_liquidity_usd",
+    "reference_max_age_seconds", "coverage_max_age_seconds", "dense_sample_seconds", "sparse_sample_seconds",
+)
+FROZEN_OVERRIDES = {"universe_min_holders": 1000}  # preregistered, but off by default in the configuration
 PASS_A_VERSION = "pass-a-1"                       # bump when pass A changes what it writes
-FIXED_RATES = (INFORMATIVE_RATE, DECISIVE_RATE, STRESS_RATE)
 POLICIES = {                                      # the three unseen policies, by name
     "surcharge_0": UnseenPolicy(mode="surcharge", surcharge=Decimal(0)),
     "surcharge_30": UnseenPolicy(mode="surcharge"),
     "total_loss": UnseenPolicy(mode="total_loss"),
 }
-MAIN_POLICY = {"surcharge": "surcharge_30", "total_loss": "total_loss"}
+MAIN_POLICY = "surcharge_30"
+LOSS_POLICY = "total_loss"                         # decides too: rule `unseen_loss`
 
 
 @dataclass(frozen=True)
@@ -69,18 +74,10 @@ class EvalOptions:
     seed: int
     k: int = 20
     min_candidates: int = 10
-    rug_mode: Literal["entry", "pool"] = "entry"
-    rug_rates: tuple[Decimal, ...] = FIXED_RATES
-    unseen_mode: Literal["surcharge", "total_loss"] = "surcharge"
     bootstrap: int = 10000
     run_id: str | None = None
+    code_commit: str | None = None                # commit of the evaluator, as the command found it
     series_batch: int = 1000                      # write-speed knob of the scratch series: never changes the content
-
-    @property
-    def rates(self) -> tuple[Decimal, ...]:
-        """Every rate drawn: the requested ones plus the three the report always shows, ascending, one spelling each
-        (0.050 and 0.05 are the same key, so the report text never depends on how a rate was typed)."""
-        return tuple(sorted({rate.normalize() for rate in (*self.rug_rates, *FIXED_RATES)}))
 
 
 @dataclass(frozen=True)
@@ -96,11 +93,12 @@ class Evaluation:
     late_rows: int
     cache_hit: bool                               # informative: never part of the report
     entries: tuple[SignalEntry, ...]
-    inputs: tuple[PairInput, ...]                 # pass B under the policy of the run
+    inputs: tuple[PairInput, ...]                 # pass B under the 30 % surcharge
     inputs_by_policy: dict[str, tuple[PairInput, ...]]
     pairs: tuple[SignalPair, ...]                 # `inputs` after the pair rules
     coverage: dict[date, DayCoverage]
     reconciliation: Reconciliation | None
+    last_row_at: datetime | None                  # the newest feed row of the copy: tells a stale copy
 
 
 # ---------------------------------------------------------------------------------------------------------- pass A
@@ -136,10 +134,20 @@ def strategy_versions() -> tuple[tuple[str, str], ...]:
     return ((Breakout24h.name, Breakout24h.version), (DipReversion.name, DipReversion.version))
 
 
+@lru_cache(maxsize=1)
+def code_sha256() -> str:
+    """Hash of the package's sources: a pass A cached by other code, committed or not, is never reused."""
+    digest = hashlib.sha256()
+    package = Path(__file__).resolve().parents[2]
+    for path in sorted(package.rglob("*.py")):
+        digest.update(str(path.relative_to(package)).encode() + b"\0" + path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
 def pass_a_key(source_sha256: str, settings: MemecoinSettings, options: EvalOptions) -> str:
     parts = {"v": PASS_A_VERSION, "copy": source_sha256, "from": options.start.isoformat(), "to": options.end.isoformat(),
              "seed": options.seed, "k": options.k, "min_candidates": options.min_candidates,
-             "versions": strategy_versions(), "schema": SCHEMA_VERSION, "settings": settings_fingerprint(settings)}
+             "versions": strategy_versions(), "code": code_sha256(), "schema": SCHEMA_VERSION, "settings": settings_fingerprint(settings)}
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -207,18 +215,10 @@ def run_pass_a(settings: MemecoinSettings, source, scratch: Path, source_sha256:
 
 def eval_params(settings: MemecoinSettings, options: EvalOptions, policy: UnseenPolicy) -> EvalParams:
     sim = replace(SimConfig.from_settings(settings), rug_rate=usd(settings.operator_rug_rate))
-    return EvalParams(settings=settings, sim=sim, rug_mode=options.rug_mode, unseen=policy, end_at=options.end)
+    return EvalParams(settings=settings, sim=sim, rug_mode="entry", unseen=policy, end_at=options.end)
 
 
-def _draws(options: EvalOptions, arm: str, strategy: str, mint: str, result: PositionResult) -> dict[Decimal, bool]:
-    if options.rug_mode == "pool" or result.entry_slot is None:
-        return dict.fromkeys(options.rates, False)
-    draw = entry_draw(options.seed, arm, strategy, mint, result.entry_slot)
-    return {rate: rugged(draw, rate) for rate in options.rates}
-
-
-def evaluate_inputs(series: SeriesStore, entries: Sequence[SignalEntry], params: EvalParams, options: EvalOptions,
-                    ) -> tuple[PairInput, ...]:
+def evaluate_inputs(series: SeriesStore, entries: Sequence[SignalEntry], params: EvalParams) -> tuple[PairInput, ...]:
     """Pass B for every signal: its own position and one per shadow, all anchored on the signal's slot and decision."""
     inputs: list[PairInput] = []
     for entry in entries:
@@ -227,9 +227,8 @@ def evaluate_inputs(series: SeriesStore, entries: Sequence[SignalEntry], params:
         shadows = []
         for pick in entry.shadows:
             result = evaluate_with_unseen(series, pick.pool_address, record.slot, record.decided_at, record.reason, params)
-            shadows.append(ShadowResult(pick, result, _draws(options, "shadow", record.strategy, pick.mint, result)))
-        inputs.append(PairInput(entry, signal, _draws(options, "signal", record.strategy, record.mint, signal),
-                                tuple(shadows)))
+            shadows.append(ShadowResult(pick, result))
+        inputs.append(PairInput(entry, signal, tuple(shadows)))
     return tuple(inputs)
 
 
@@ -238,6 +237,51 @@ def evaluate_inputs(series: SeriesStore, entries: Sequence[SignalEntry], params:
 def check_settings(settings: MemecoinSettings) -> None:
     """Refuse settings the evaluator cannot replicate (a latency outside (0, 300) s) before anything is opened."""
     _check_latency(settings)
+
+
+def check_preregistered(settings: MemecoinSettings) -> None:
+    """Refuse a configuration that is not the preregistered one: another seed or another frozen value is another test."""
+    if settings.v2_null_seed != PREREGISTERED_SEED:
+        raise ValueError(f"v2_null_seed must be the preregistered {PREREGISTERED_SEED}, not {settings.v2_null_seed}")
+    defaults = MemecoinSettings()
+    frozen = {**{name: getattr(defaults, name) for name in FROZEN_SETTINGS}, **FROZEN_OVERRIDES}
+    changed = [f"{name} (must be {value})" for name, value in frozen.items() if getattr(settings, name) != value]
+    if changed:
+        raise ValueError(f"settings differ from the preregistered values: {', '.join(changed)}")
+
+
+def code_commit() -> str | None:
+    """The git commit of this code, with `-dirty` when its files changed, or None outside a git checkout."""
+    here = Path(__file__).resolve().parent
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(here), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    try:
+        commit = git("rev-parse", "HEAD")
+        root = git("rev-parse", "--show-toplevel")
+        return commit + ("-dirty" if git("-C", root, "status", "--porcelain", "--", "src", "pyproject.toml") else "")
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+class AccountingFault(RuntimeError):
+    """The run's `no_trade` portfolio is not exactly its capital: its accounting cannot be trusted, nothing is evaluated."""
+
+
+def _check_no_trade(database, run_id: str) -> None:
+    connection = database.connection
+    row = connection.execute("SELECT capital_sol, cash_sol, equity_sol FROM operator_portfolios WHERE run_id = ? AND "
+                             "strategy = 'no_trade'", (run_id,)).fetchone()
+    trades = connection.execute("SELECT COUNT(*) FROM operator_trades WHERE run_id = ? AND strategy = 'no_trade'",
+                                (run_id,)).fetchone()[0]
+    if row is None or trades or not Decimal(row[0]) == Decimal(row[1]) == Decimal(row[2]):
+        raise AccountingFault(f"the no_trade portfolio of run {run_id} is missing or moved: the evaluation stops")
+
+
+def _last_row_at(database) -> datetime | None:
+    row = database.connection.execute("SELECT MAX(received_timestamp) FROM meme_snapshots").fetchone()
+    return None if row[0] is None else datetime.fromisoformat(row[0])
 
 
 def _find_run(database, run_id: str):
@@ -259,12 +303,14 @@ def run_evaluation(settings: MemecoinSettings, backup: Path, scratch: Path, opti
     opened = open_source(backup, scratch)
     series: SeriesStore | None = None
     try:
-        if options.run_id is not None and _find_run(opened.database, options.run_id) is None:
-            raise RunNotFound(options.run_id)                      # refuse before spending a pass on it
+        if options.run_id is not None:                             # refuse before spending a pass on it
+            if _find_run(opened.database, options.run_id) is None:
+                raise RunNotFound(options.run_id)
+            _check_no_trade(opened.database, options.run_id)
         result, series, hit = run_pass_a(settings, opened.database, Path(scratch), opened.original_sha256, options)
-        by_policy = {name: evaluate_inputs(series, result.entries, eval_params(settings, options, policy), options)
+        by_policy = {name: evaluate_inputs(series, result.entries, eval_params(settings, options, policy))
                      for name, policy in POLICIES.items()}
-        inputs = by_policy[MAIN_POLICY[options.unseen_mode]]
+        inputs = by_policy[MAIN_POLICY]
         reconciliation = None
         if options.run_id is not None:
             reconciliation = reconcile(result.entries, OperatorStore(opened.database), options.run_id,
@@ -276,6 +322,7 @@ def run_evaluation(settings: MemecoinSettings, backup: Path, scratch: Path, opti
             series_rows=result.rows_added, late_rows=result.late_rows, cache_hit=hit, entries=result.entries,
             inputs=inputs, inputs_by_policy=by_policy, pairs=tuple(classify_pairs(inputs, end_at=options.end)),
             coverage=read_feed_coverage(opened.database), reconciliation=reconciliation,
+            last_row_at=_last_row_at(opened.database),
         )
         opened.verify_unchanged()
         return evaluation

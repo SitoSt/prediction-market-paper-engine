@@ -69,7 +69,7 @@ class PositionResult:
     size_sol: Decimal                 # entry_size_sol
     pnl_sol: Decimal | None           # NO-rug path: sum(sells usd_net / sol_usd - n_sells*network) - size - network [+ deposit on a normal close]
     ret: Decimal | None               # pnl_sol / size_sol
-    ret_if_rugged: Decimal            # -(size + network + deposit) / size (constant; the rug is composed with rugged())
+    ret_if_rugged: Decimal            # -(size + network + deposit) / size (constant; the assumed risk is composed by stats.expected_return)
     cost_fee_sol: Decimal             # sum(fee_sol) over all legs (for the x1.5 cost)
     cost_network_sol: Decimal         # sum(network_sol)
     cost_impact_sol: Decimal          # sum(impact_sol)

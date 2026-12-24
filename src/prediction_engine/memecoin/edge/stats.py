@@ -1,11 +1,12 @@
-"""Pairs, day-block bootstrap and minimum detectable effect of the offline evaluation (plan D).
+"""Pairs, day-block statistics and minimum detectable effect of the offline evaluation (plan D).
 
 Pairs: the signal arm is locked per (strategy, mint), one engine per strategy like the operator (no overlap, and 24 h
 after the exit); a pair is valid with at least `min_shadows` valid shadows (never replaced); entries without 48 h of data after them are censored in both arms.
 A pair gets exactly one state, tested in this order: locked, thin_universe, signal_no_entry, censored,
 too_few_shadows, valid. Bootstrap: the block is the UTC day of the signal slot; the statistic is `sum(diff) / n_entries` over the resampled
 days (weighted by entries). Days are picked with sha256, never with a PRNG, so the result is bit-for-bit
-reproducible and independent of input order. Decimal precision 50, ROUND_HALF_EVEN. No clock, no I/O.
+reproducible and independent of input order; it is a published control and decides nothing (the t limits of
+`discard.py`, built on `day_ratio`, do). The assumed total-loss risk is an expected value, never a draw. Decimal precision 50, ROUND_HALF_EVEN. No clock, no I/O.
 """
 
 from __future__ import annotations
@@ -27,8 +28,6 @@ if TYPE_CHECKING:
 
 CTX = Context(prec=50, rounding=ROUND_HALF_EVEN)
 BOOTSTRAP_TAG = "bootstrap-v2"
-MDE_PICK_TAG = "mde-v2"
-MDE_LABEL = "mde"                                  # plays the role of the strategy in the resampling hash
 INCONCLUSIVE_MDE = Decimal("0.03")
 CENSOR_WINDOW = timedelta(hours=48)               # an entry needs 48 h of data after it (council section 5)
 LOCK_AFTER_EXIT = timedelta(hours=24)             # the engine's re-entry cooldown, per strategy and coin (section 3)
@@ -45,7 +44,7 @@ class PairDiff:
     strategy: str
     day: date
     mint: str
-    ret_signal: Decimal                          # return in SOL = pnl_sol / size_sol (rug composed at the requested rate)
+    ret_signal: Decimal                          # return in SOL = pnl_sol / size_sol (assumed total-loss risk composed at the requested rate)
     ret_shadow_mean: Decimal                     # mean of the valid shadows (never replaced)
     diff: Decimal                                # ret_signal - ret_shadow_mean
     n_valid_shadows: int
@@ -110,38 +109,34 @@ def _total(values: Sequence[Decimal]) -> Decimal:
     return total
 
 
-def mde_from_shadows(
-    shadow_returns: Mapping[str, Sequence[Sequence[Decimal]]], *, seed: int, bootstrap: int = 10000,
-    power_factor: Decimal = Decimal("3.1"),
-) -> Decimal:
-    """MDE ~ power_factor * SE of the day-bootstrapped mean pseudo-difference (council section 7).
+def day_ratio(by_day: Mapping[date, Sequence[Decimal]]) -> tuple[Decimal, Decimal] | None:
+    """(sum(values) / n, its linearised standard error between UTC-day blocks). None with fewer than two days.
 
-    Takes ONLY shadow returns (ISO day -> per signal, the returns of its shadows): the signal's own returns cannot
-    be passed by design. Pseudo-difference of a signal = one shadow minus the mean of the others; the shadow is
-    picked by hash from the signal's canonical position, so the input order does not matter. Signals with fewer
-    than two shadows are skipped.
-    """
-    day_sums: list[Decimal] = []
-    day_counts: list[int] = []
-    for day in sorted(shadow_returns):
-        signals = sorted(tuple(sorted(s)) for s in shadow_returns[day] if len(s) >= 2)
-        total = Decimal(0)
-        for position, rets in enumerate(signals):
-            digest = hashlib.sha256(f"{seed}|{MDE_PICK_TAG}|{day}|{position}".encode()).digest()
-            picked = int.from_bytes(digest[:8], "big") % len(rets)
-            others = _total(rets[:picked] + rets[picked + 1:])
-            total = CTX.add(total, CTX.subtract(rets[picked], CTX.divide(others, Decimal(len(rets) - 1))))
-        if signals:
-            day_sums.append(total)
-            day_counts.append(len(signals))
-    if not day_sums:
-        raise ValueError("mde_from_shadows needs at least one signal with two or more shadows")
-    ratios = _resampled_ratios(day_sums, day_counts, seed=seed, label=MDE_LABEL, resamples=bootstrap)
-    if len(ratios) < 2:
-        raise ValueError("bootstrap must be >= 2 to estimate a standard error")
-    mean = CTX.divide(_total(ratios), Decimal(len(ratios)))
-    var = CTX.divide(_total([CTX.power(CTX.subtract(r, mean), 2) for r in ratios]), Decimal(len(ratios) - 1))
-    return CTX.multiply(power_factor, CTX.sqrt(var))
+    Positions live 24 to 48 h, so neighbouring days share the market's moves: the covariance between consecutive
+    calendar days is added to the variance when it is positive, and never subtracted. The order does not matter."""
+    blocks = {day: (_total(sorted(values)), len(values)) for day, values in by_day.items() if values}
+    if len(blocks) < 2:
+        return None
+    n = Decimal(sum(count for _, count in blocks.values()))
+    ratio = CTX.divide(_total([blocks[day][0] for day in sorted(blocks)]), n)
+    errors = {day: CTX.subtract(blocks[day][0], CTX.multiply(ratio, Decimal(blocks[day][1]))) for day in sorted(blocks)}
+    own = _total([CTX.power(error, 2) for error in errors.values()])
+    shared = _total([CTX.multiply(error, errors[day + timedelta(days=1)]) for day, error in errors.items()
+                     if day + timedelta(days=1) in errors])
+    spread = CTX.add(own, CTX.multiply(Decimal(2), max(shared, Decimal(0))))
+    k = Decimal(len(blocks))
+    return ratio, CTX.sqrt(CTX.divide(CTX.multiply(k, spread), CTX.multiply(k - 1, CTX.power(n, 2))))
+
+
+def mde_from_shadows(
+    shadow_returns: Mapping[str, Sequence[Decimal]], *, power_factor: Decimal = Decimal("3.1"),
+) -> Decimal | None:
+    """MDE of the NET return ~ power_factor * standard error by days (preregistration v2, section 11).
+
+    Takes ONLY shadow returns (ISO day -> the net return of the first valid shadow of each signal): the signal's own
+    returns cannot be passed by design. None with fewer than two days."""
+    found = day_ratio({date.fromisoformat(day): values for day, values in shadow_returns.items()})
+    return None if found is None else CTX.multiply(power_factor, found[1])
 
 
 def is_inconclusive(mde: Decimal, limit: Decimal = INCONCLUSIVE_MDE) -> bool:
@@ -160,7 +155,6 @@ def is_censored(entry_at: datetime, end_at: datetime) -> bool:
 class ShadowResult:
     pick: ShadowPick
     result: PositionResult
-    rugged_at: Mapping[Decimal, bool]            # rate -> the nested entry draw rugs at that rate
     censored: bool = False                       # set by `classify_pairs`: entered less than 48 h before the end
     dropped: bool = False                        # set by a sensitivity that leaves this shadow out (e.g. unseen ones)
 
@@ -176,7 +170,6 @@ class PairInput:
     """What pass B produced for one signal, before the pair rules (lock, validity, censoring) are applied."""
     entry: SignalEntry
     signal: PositionResult
-    signal_rugged: Mapping[Decimal, bool]
     shadows: tuple[ShadowResult, ...]
 
 
@@ -184,7 +177,6 @@ class PairInput:
 class SignalPair:
     entry: SignalEntry
     signal: PositionResult
-    signal_rugged: Mapping[Decimal, bool]
     shadows: tuple[ShadowResult, ...]
     state: State
     exclusion_reason: str | None                 # reject code of the signal arm, or the state's name; None when valid
@@ -229,7 +221,7 @@ def classify_pairs(
                 state, reason = "too_few_shadows", "too_few_shadows"
             else:
                 state, reason = "valid", None
-        pairs.append(SignalPair(item.entry, signal, item.signal_rugged, shadows, state, reason, n_valid))
+        pairs.append(SignalPair(item.entry, signal, shadows, state, reason, n_valid))
     return pairs
 
 
@@ -280,13 +272,15 @@ def exclusion_stats(pairs: Sequence[SignalPair]) -> ExclusionStats:
                           signal_rate, shadow_rate, gap, gap is not None and gap > BIAS_LIMIT)
 
 
-def _return(result: PositionResult, rugged_at: Mapping[Decimal, bool], rate: Decimal, multiplier: Decimal) -> Decimal:
-    if rate not in rugged_at:
-        raise ValueError(f"rug rate {rate} was not drawn: the pairs carry {sorted(rugged_at)}")
-    value = position_return(result, rugged=rugged_at[rate], cost_multiplier=multiplier)
+def expected_return(result: PositionResult, rate: Decimal, cost_multiplier: Decimal = Decimal(1)) -> Decimal:
+    """`(1 - rate) * return + rate * total loss`: the assumed total-loss risk as an expected value, the same for both
+    arms. The cost multiplier scales the legs' costs and never the loss."""
+    if not 0 <= rate <= 1:
+        raise ValueError(f"the assumed total-loss risk must be between 0 and 1: {rate}")
+    value = position_return(result, rugged=False, cost_multiplier=cost_multiplier)
     if value is None:
         raise ValueError("a valid pair arm has no return")
-    return value
+    return CTX.add(CTX.multiply(1 - rate, value), CTX.multiply(rate, result.ret_if_rugged))
 
 
 def build_pair_diffs(
@@ -294,13 +288,13 @@ def build_pair_diffs(
     min_shadows: int = MIN_VALID_SHADOWS,
 ) -> list[PairDiff]:
     """One `PairDiff` per valid pair with at least `min_shadows` valid shadows: the signal's return minus the mean of
-    its valid shadows, the rug composed at `rug_rate` and the legs' costs scaled by `cost_multiplier` in BOTH arms."""
+    its valid shadows, with the assumed total-loss risk `rug_rate` and the legs' costs scaled by `cost_multiplier` in BOTH arms."""
     diffs: list[PairDiff] = []
     for pair in pairs:
         if pair.state != "valid" or pair.n_valid_shadows < min_shadows:
             continue
-        ret_signal = _return(pair.signal, pair.signal_rugged, rug_rate, cost_multiplier)
-        shadow_rets = [_return(s.result, s.rugged_at, rug_rate, cost_multiplier) for s in pair.shadows if s.valid]
+        ret_signal = expected_return(pair.signal, rug_rate, cost_multiplier)
+        shadow_rets = [expected_return(s.result, rug_rate, cost_multiplier) for s in pair.shadows if s.valid]
         mean = CTX.divide(_total(shadow_rets), Decimal(len(shadow_rets)))
         record = pair.entry.record
         diffs.append(PairDiff(

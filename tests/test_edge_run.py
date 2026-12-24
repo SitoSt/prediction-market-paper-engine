@@ -1,17 +1,22 @@
 """The whole evaluation on a small synthetic feed: pass A with its cache, pass B, rug draws, pairs, conciliation."""
 
 import json
+import re
 import shutil
-from decimal import Decimal
+import sqlite3
+from pathlib import Path
 
 import pytest
 from edge_run_helpers import SEED, only_files, without_operator_tables
 
+from prediction_engine.config import MemecoinSettings, load_config
+from prediction_engine.memecoin.edge import run as run_module
 from prediction_engine.memecoin.edge.reconcile import RunNotFound
-from prediction_engine.memecoin.edge.rug import entry_draw, rugged
 from prediction_engine.memecoin.edge.run import (
-    FIXED_RATES,
+    AccountingFault,
     EvalOptions,
+    check_preregistered,
+    code_commit,
     pass_a_key,
     record_from_json,
     run_evaluation,
@@ -19,8 +24,6 @@ from prediction_engine.memecoin.edge.run import (
 from prediction_engine.memecoin.edge.source import SourceChanged, SourceIsLive
 from prediction_engine.memecoin.edge.stats import PAIR_STATES
 from prediction_engine.memecoin.operator_storage import to_json
-
-D = Decimal
 
 
 def options(feed_world, **kwargs):
@@ -51,44 +54,63 @@ def test_the_pairs_are_valid_not_vacuously_and_every_state_is_a_known_one(first)
     assert all(p.signal.ret is not None and p.signal.exit_at is not None for p in valid)
 
 
-def test_the_rug_is_drawn_per_entry_from_the_real_entry_slot_at_every_rate(first, feed_world):
-    _, ev = first
-    assert set(ev.pairs[0].signal_rugged) == set(FIXED_RATES)
-    pair = ev.pairs[0]
-    draw = entry_draw(SEED, "signal", pair.entry.record.strategy, pair.entry.record.mint, pair.signal.entry_slot)
-    assert pair.signal_rugged == {rate: rugged(draw, rate) for rate in FIXED_RATES}
-    shadow = pair.shadows[0]
-    sdraw = entry_draw(SEED, "shadow", pair.entry.record.strategy, shadow.pick.mint, shadow.result.entry_slot)
-    assert shadow.rugged_at == {rate: rugged(sdraw, rate) for rate in FIXED_RATES}
-
-
-def test_extra_rates_are_added_to_the_three_fixed_ones_and_pool_mode_draws_nothing(feed_world, tmp_path):
-    ev = run_evaluation(feed_world.settings, feed_world.backup, tmp_path, options(feed_world, rug_rates=(D("0.1"),), rug_mode="pool"))
-    assert set(ev.pairs[0].signal_rugged) == {D("0.005"), D("0.02"), D("0.05"), D("0.1")}
-    assert not any(any(s.rugged_at.values()) for p in ev.pairs for s in p.shadows)
-    assert not any(p.signal_rugged[D("0.1")] for p in ev.pairs)
-
-
-def test_the_rates_are_normalised_so_their_text_has_one_spelling(feed_world):
-    rates = options(feed_world, rug_rates=(D("0.050"), D("0.10"), D("0.1"))).rates
-    assert [format(rate, "f") for rate in rates] == ["0.005", "0.02", "0.05", "0.1"]
-
-
-def test_the_unseen_policies_are_all_evaluated_and_the_run_uses_one_of_them(first, feed_world, tmp_path):
+def test_the_unseen_policies_are_all_evaluated_and_the_pairs_use_the_surcharge(first):
     _, ev = first
     assert set(ev.inputs_by_policy) == {"surcharge_0", "surcharge_30", "total_loss"}
     assert ev.inputs is ev.inputs_by_policy["surcharge_30"]
-    total = run_evaluation(feed_world.settings, feed_world.backup, tmp_path, options(feed_world, unseen_mode="total_loss"))
-    assert total.inputs is total.inputs_by_policy["total_loss"]
+
+
+def frozen(**changes):
+    return MemecoinSettings(**{"v2_null_seed": 20261012, "universe_min_holders": 1000, **changes})
+
+
+def test_the_example_configuration_is_the_preregistered_one():
+    check_preregistered(load_config(Path(__file__).parents[1] / "config" / "example.toml").memecoin)
+
+
+def test_a_no_trade_portfolio_that_moved_or_is_missing_stops_the_evaluation(feed_world, tmp_path):
+    for n, sql in enumerate(("UPDATE operator_portfolios SET cash_sol = '0.1999' WHERE strategy = 'no_trade'",
+                             "DELETE FROM operator_portfolios WHERE strategy = 'no_trade'")):
+        copy = tmp_path / f"{n}.backup"
+        shutil.copyfile(feed_world.backup, copy)
+        connection = sqlite3.connect(copy)
+        assert connection.execute(sql).rowcount == 1
+        connection.commit()
+        connection.close()
+        with pytest.raises(AccountingFault, match="no_trade"):
+            run_evaluation(feed_world.settings, copy, tmp_path / f"s{n}", options(feed_world))
+
+
+def test_the_cache_of_pass_a_is_not_reused_by_other_code(first, feed_world, monkeypatch):
+    scratch, ev = first
+    monkeypatch.setattr(run_module, "code_sha256", lambda: "other code")
+    assert not run_evaluation(feed_world.settings, feed_world.backup, scratch, options(feed_world)).cache_hit
+    assert ev.last_row_at is not None
+
+
+def test_the_preregistered_configuration_is_the_only_one_accepted():
+    check_preregistered(frozen())
+    for settings, name in ((MemecoinSettings(), "v2_null_seed"), (MemecoinSettings(v2_null_seed=1), "v2_null_seed"),
+                           (frozen(operator_rug_rate=0.01), "operator_rug_rate"),
+                           (frozen(plan_stop_pct=12), "plan_stop_pct"),
+                           (frozen(sparse_sample_seconds=3000), "sparse_sample_seconds"),
+                           (frozen(universe_min_holders=None), "universe_min_holders")):
+        with pytest.raises(ValueError, match=name):
+            check_preregistered(settings)
+
+
+def test_the_code_commit_is_a_hash_possibly_marked_dirty_or_nothing():
+    found = code_commit()
+    assert found is None or re.fullmatch(r"[0-9a-f]{40}(-dirty)?", found)
 
 
 def test_pass_a_is_cached_by_copy_range_seed_k_and_versions(first, feed_world):
     scratch, ev = first
-    again = run_evaluation(feed_world.settings, feed_world.backup, scratch, options(feed_world, rug_rates=(D("0.1"),)))
+    again = run_evaluation(feed_world.settings, feed_world.backup, scratch, options(feed_world, bootstrap=7))
     assert not ev.cache_hit and again.cache_hit                                      # only pass B was repeated
     assert again.entries == ev.entries and again.series_sha256 == ev.series_sha256
     key = pass_a_key(ev.source_sha256, feed_world.settings, options(feed_world))
-    assert key == pass_a_key(ev.source_sha256, feed_world.settings, options(feed_world, rug_rates=(D("0.1"),), bootstrap=7))
+    assert key == pass_a_key(ev.source_sha256, feed_world.settings, options(feed_world, bootstrap=7))
     assert key != pass_a_key(ev.source_sha256, feed_world.settings, options(feed_world, seed=1))
     assert key != pass_a_key(ev.source_sha256, feed_world.settings, options(feed_world, k=15))
     assert key != pass_a_key(ev.source_sha256, feed_world.settings, options(feed_world, min_candidates=5))

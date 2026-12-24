@@ -19,11 +19,14 @@ from prediction_engine.memecoin.edge.coverage import DayCoverage
 from prediction_engine.memecoin.edge.sensitivity import (
     coverage_included_summary,
     liquidity_key,
+    mean_with_network_fee,
     move_key,
     no_lock_summary,
     not_traded_zero_summary,
     summarize,
     tercile_summaries,
+    total_loss_shares,
+    unseen_share,
     unseen_views,
     usd_summary,
     without_unseen,
@@ -32,7 +35,7 @@ from prediction_engine.memecoin.edge.stats import CTX, build_pair_diffs, classif
 from prediction_engine.memecoin.edge.types import LegResult
 
 D = Decimal
-RATE = D("0.02")
+RATE = D(0)                                      # the assumed risk has its own tests: here plain returns
 
 
 def at_slot(hours):
@@ -143,3 +146,24 @@ def test_the_usd_version_is_computed_at_fifty_digits_not_at_the_global_context()
     pnl = CTX.subtract(CTX.subtract(D("4.50"), fee), CTX.add(D("3.75"), fee))
     assert found["mean_pnl_usd"] == pnl
     assert found["mean_return_usd"] == CTX.divide(pnl, D("3.75"))
+
+
+def test_the_share_of_unseen_signal_entries():
+    unseen = closed("0.04", flags={"unseen_surcharge"})
+    pairs = classify_pairs([pair_input(f"m{i}", slot=at_slot(i + 1), signal=unseen if i == 0 else None) for i in range(4)], end_at=END)
+    assert unseen_share(pairs) == D("0.25") and unseen_share([]) == 0
+
+
+def test_a_dearer_network_fee_is_charged_once_per_operation():
+    item = pair_diff(0, ret="0.10")                                                 # 0.0004 SOL of network fees: two operations
+    found = mean_with_network_fee([item], fee=D("0.001"), base_fee=D("0.0002"), size=D("0.025"), rate=D("0.02"))
+    assert found == D("0.10") - D("0.98") * 2 * D("0.0008") / D("0.025")
+    assert mean_with_network_fee([], fee=D("0.001"), base_fee=D("0.0002"), size=D("0.025"), rate=D(0)) is None
+
+
+def test_the_real_total_losses_are_compared_between_the_arms():
+    lost = closed("-1.0596", flags={"unseen_total_loss"})
+    pairs = classify_pairs([pair_input(f"m{i}", slot=at_slot(i + 1), signal=lost if i == 0 else None,
+                                       shadow_rets=[lost] * 2 + ["0.02"] * 18) for i in range(4)], end_at=END)
+    assert total_loss_shares(pairs) == {"signal": D("0.25"), "shadow": D("0.1"), "signals_suffer_more": True}
+    assert total_loss_shares([]) == {"signal": None, "shadow": None, "signals_suffer_more": False}

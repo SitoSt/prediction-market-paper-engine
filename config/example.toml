@@ -96,15 +96,15 @@ max_size_liquidity_fraction = 0.01
 halt_drawdown = 0.2
 network_fee_sol = 0.0002           # sensitivity 0.00046; measured on one quiet day
 account_deposit_sol = 0.00149      # token-account deposit, locked and returned on full close
-operator_rug_rate = 0.02           # ASSUMPTION (E6): share of v2 entries drawn unsellable; sensitivity 0.005 and 0.05
-# v2_null_seed = <set in the v2 preregistration commit>   # random_eligible_v2 refuses to build without it
+operator_rug_rate = 0.02           # ASSUMPTION (E6): share of v2 entries drawn unsellable; the v2 evaluation composes it as an expected value
+v2_null_seed = 20261012            # v2 preregistration; memecoin evaluate refuses any other
 # operator v2 feed (plan B; Solana only; a-priori starting values, never swept)
 # API keys never go in this file: put JUPITER_API_KEY and COINGECKO_DEMO_API_KEY in `.env` (see .env.example).
 # universe_refresh_seconds = 21600                            # Seconds between Jupiter universe photos (a collapsed photo retries after 1 h)
 # universe_min_age_days = 14                                  # A token passes only if its first pool is at least this old
 # universe_min_liquidity_usd = 50000                          # A token passes only with at least this Jupiter liquidity
 # universe_min_volume_24h_usd = 100000                        # A token passes only with at least this 24h volume (buys + sells)
-# universe_min_holders = <undecided>                          # UNDECIDED, off by default (unset = no holder rule; holders are still stored)
+universe_min_holders = 1000                                   # v2 preregistration (unset = no holder rule); memecoin evaluate refuses any other
 # universe_excluded_tags = ["stable", "lst", ...]             # Tokens carrying any of these Jupiter tags never enter the universe
 # universe_excluded_mints = ["So11111111111111111111111111111111111111112"]  # Mints that never enter the universe
 # reference_sol_pool = "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2"  # SOL/USDC pool whose price is the recorded SOL/USD rate (base58 address)
