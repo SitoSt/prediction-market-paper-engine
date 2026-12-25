@@ -429,7 +429,8 @@ async def test_feed_survives_a_non_scalar_event_id_and_keeps_processing(event_id
 
 @pytest.mark.asyncio
 async def test_feed_survives_a_deeply_nested_frame_and_keeps_processing():
-    deep_frame = "[" * 5000 + "]" * 5000
+    # Deep enough to raise RecursionError on every CPython build: some 3.12 builds parse 5000 levels fine.
+    deep_frame = "[" * 100_000 + "]" * 100_000
     connection = ScriptedConnection([deep_frame, json.dumps(fixture("market_messages.json")[0])])
     websocket = ScriptedWebSocket([connection])
     market = Market(market_id="m", token_ids=["yes-token", "no-token"], outcomes=["Up", "Down"], title="BTC", rules="r", resolution_source="s", tick_size="0.01", minimum_size="1", status="open")

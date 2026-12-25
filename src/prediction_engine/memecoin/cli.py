@@ -1,5 +1,5 @@
 """`prediction-engine memecoin ...` commands: collect, replay, report, compare, feed, universe-photo, operate,
-operate-replay, operator-status."""
+operate-replay, operator-status, evaluate."""
 
 from __future__ import annotations
 
@@ -9,9 +9,10 @@ import json
 import logging
 import signal
 import sqlite3
+import sys
 import time
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from prediction_engine.config import load_config
@@ -21,6 +22,7 @@ from prediction_engine.storage import Database
 
 from .collector import Collector
 from .dexscreener import DexScreenerClient
+from .edge.reconcile import RunNotFound
 from .feed import CallbackFatal, Feed
 from .feed_storage import FeedRepository
 from .gecko import CoinGeckoClient, DailyCallCounter, MonthlyCallCounter
@@ -96,6 +98,19 @@ def add_memecoin_parser(commands) -> None:
     status.add_argument("--run-id", default=None, help="defaults to the latest run")
     status.add_argument("--db", type=Path, default=None, help="database to read (defaults to DATA_DIR/memecoin.db)")
 
+    evaluate = sub.add_parser(
+        "evaluate", help="offline evaluation of the v2 signals against matched shadows, over a .backup copy (v2 preregistration)")
+    common(evaluate)
+    evaluate.add_argument("--stage", required=True, choices=("check", "open"),
+                          help="check: weekly blind review, no signal returns; open: the single opening a check ordered")
+    evaluate.add_argument("--backup", type=Path, required=True, help="finished .backup copy of memecoin.db (never the live file)")
+    evaluate.add_argument("--from", dest="start", required=True, help="the cut (ISO-8601 with timezone)")
+    evaluate.add_argument("--to", dest="end", required=True, help="date of the review (ISO-8601 with timezone); also the end of data")
+    evaluate.add_argument("--run-id", required=True, help="operator run to reconcile the signals with")
+    evaluate.add_argument("--check", type=Path, default=None, help="blind_check.json that ordered the opening (stage open)")
+    evaluate.add_argument("--scratch", type=Path, default=None, help="scratch directory (defaults to OUT/scratch)")
+    evaluate.add_argument("--out", type=Path, required=True, help="directory for the documents of the stage")
+
     compare = sub.add_parser("compare", help="replay the same range once per strategy and list the results side by side")
     common(compare)
     compare.add_argument("--strategies", required=True, help="comma-separated strategy names")
@@ -146,6 +161,8 @@ def run_memecoin(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
     elif command == "compare":
         start, end = _parse_instant(parser, "--from", args.start), _parse_instant(parser, "--to", args.end)
         _compare(parser, settings, data_dir, args, start, end)
+    elif command == "evaluate":
+        _evaluate(parser, settings, data_dir, args, _parse_instant)
 
 
 def _collect(settings, data_dir: Path, log_level: str) -> None:
@@ -518,3 +535,77 @@ def _compare(parser, settings, data_dir: Path, args, start: datetime, end: datet
         "assumptions": summarize_trades([], settings)["assumptions"],
         "note": "same recording, settings and costs for every strategy; no strategy is selected as best",
     }, indent=2))
+
+
+def _evaluate(parser, settings, data_dir, args, parse_instant) -> None:
+    """Offline evaluation in two stages. `check` writes the blind review and says whether the opening is due; `open`
+    writes the report of that same copy, once. It never prints the verdict; it writes only into --out and --scratch,
+    plus the mark of the single opening in the data directory. Every option that could change the result is fixed by the preregistration.
+    Exit 1: the conciliation is not exact (documents written) or the original changed (none)."""
+    from .edge.discard import MAX_WEEKS
+    from .edge.report import (
+        REGISTRY_FILE,
+        OpeningRefused,
+        begin_opening,
+        build_check,
+        build_report,
+        load_check,
+        verify_same_evaluation,
+        write_check,
+        write_outputs,
+    )
+    from .edge.run import (
+        AccountingFault,
+        EvalOptions,
+        check_preregistered,
+        check_settings,
+        code_commit,
+        run_evaluation,
+    )
+    from .edge.source import SourceChanged, SourceIsLive
+
+    start, end = parse_instant(parser, "--from", args.start), parse_instant(parser, "--to", args.end)
+    if end < start:
+        parser.error("--to must not be earlier than --from")
+    if end - start > timedelta(weeks=MAX_WEEKS):
+        parser.error(f"--to is more than {MAX_WEEKS} weeks after --from: the window ends exactly at "
+                     f"{(start + timedelta(weeks=MAX_WEEKS)).isoformat()}")
+    if end > datetime.now(UTC):
+        parser.error("--to is in the future: a review covers what has already been recorded")
+    opening = args.stage == "open"
+    if opening != (args.check is not None):
+        parser.error("--check goes with --stage open, and only with it")
+    commit = code_commit()
+    try:
+        check_settings(settings)
+        check_preregistered(settings)
+        ordered = load_check(args.check) if opening else None
+    except ValueError as exc:
+        parser.error(str(exc))
+    if opening and (commit is None or commit.endswith("-dirty")):
+        parser.error("the opening needs the exact commit of the check: run it from a git checkout without uncommitted changes")
+    options = EvalOptions(start=start, end=end, seed=settings.v2_null_seed, run_id=args.run_id, code_commit=commit)
+    scratch = args.scratch if args.scratch is not None else args.out / "scratch"
+    try:
+        evaluation = run_evaluation(settings, args.backup, scratch, options)
+        if ordered is not None:
+            verify_same_evaluation(ordered, evaluation, settings)
+            begin_opening(data_dir / REGISTRY_FILE, ordered, args.out)
+    except OpeningRefused as exc:
+        parser.error(str(exc))
+    except (FileNotFoundError, SourceIsLive, RunNotFound) as exc:
+        parser.error(str(exc))
+    except (SourceChanged, AccountingFault) as exc:
+        parser.exit(1, f"{parser.prog}: error: {exc}\n")
+    if ordered is None:
+        check = build_check(evaluation, settings)
+        check_path, _ = write_check(check, args.out)
+        print(json.dumps({"check": str(check_path), "check_sha256": check.check_sha256, "open_now": check.open_now}, indent=2))
+    else:
+        report = build_report(evaluation, settings, check_sha256=str(ordered["check_sha256"]))
+        report_path, _ = write_outputs(report, args.out)
+        print(json.dumps({"report": str(report_path), "report_sha256": report.report_sha256}, indent=2))
+    for warning in evaluation.reconciliation.warnings if evaluation.reconciliation is not None else ():
+        print(f"{parser.prog}: warning: {warning}", file=sys.stderr)
+    if evaluation.reconciliation is None or not evaluation.reconciliation.exact:
+        parser.exit(1, f"{parser.prog}: error: the conciliation with run {args.run_id} is not exact (see the document)\n")

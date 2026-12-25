@@ -40,12 +40,12 @@ CSP = (
 class _QuietExpectedTraffic(logging.Filter):
     """Moves three routine websockets log lines out of the default output, without touching the library.
 
-    * Plain HTTP answers (static files, JSON) are reported by websockets as "connection rejected (200 OK)"
-      at INFO; they are normal traffic here, so they drop to DEBUG.
-    * A request whose method is not GET (HEAD, POST...) is refused by websockets' request parser before
-      `process_request` runs, so it cannot be answered with a 405 from here; the library logs it at ERROR
-      with a traceback as "opening handshake failed". That is expected noise for a read-only server, so it
-      drops to DEBUG without the traceback.
+    * Plain HTTP answers (static files, JSON) are reported by websockets at INFO as "connection rejected
+      (200 OK)", or "HTTP response sent (200 OK)" since 17; they are normal traffic here, so they drop to DEBUG.
+    * A request whose method is not GET (HEAD, POST...) is refused. Older websockets do it in their request
+      parser, before `process_request` runs, and log it at ERROR with a traceback as "opening handshake
+      failed"; since 17 it reaches `process_request`, which answers 405. Both are expected noise for a
+      read-only server, so they drop to DEBUG without the traceback.
     * A client that connects and closes without sending anything (port probe, browser preconnect) is logged
       the same way with an EOFError cause; it drops to DEBUG too. Every other handshake failure keeps its level.
     """
@@ -53,8 +53,8 @@ class _QuietExpectedTraffic(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         message = record.msg if isinstance(record.msg, str) else ""
         demote = False
-        if message.startswith("connection rejected") and record.args and isinstance(record.args[0], int):
-            demote = record.args[0] < 400
+        if message.startswith(("connection rejected", "HTTP response sent")) and record.args and isinstance(record.args[0], int):
+            demote = record.args[0] < 400 or record.args[0] == HTTPStatus.METHOD_NOT_ALLOWED
         elif message == "opening handshake failed" and record.exc_info:
             cause = getattr(record.exc_info[1], "__cause__", None)
             if isinstance(cause, ValueError) and "unsupported HTTP method" in str(cause):
@@ -278,6 +278,11 @@ class WebServer:
             self._clients.discard(queue)
 
     def _process_request(self, connection: ServerConnection, request: Request) -> Response | None:
+        # websockets < 17 has no `Request.method`: its parser already refused anything but GET.
+        if getattr(request, "method", "GET") != "GET":
+            refused = _response(HTTPStatus.METHOD_NOT_ALLOWED, b"", "text/plain; charset=utf-8")
+            refused.headers["Allow"] = "GET"
+            return refused
         path = request.path.split("?", 1)[0]
         if "\x00" in path:
             return _response(HTTPStatus.NOT_FOUND, b"not found", "text/plain; charset=utf-8")

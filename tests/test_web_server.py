@@ -144,15 +144,24 @@ def test_static_files_are_served_and_path_traversal_is_blocked(tmp_path):
     assert encoded.startswith(b"HTTP/1.1 404")
 
 
+def assert_method_refused(response):
+    # websockets < 17 drops the connection in its parser; from 17 on the server answers an empty 405.
+    if response:
+        head, _, content = response.partition(b"\r\n\r\n")
+        assert head.startswith(b"HTTP/1.1 405"), response[:60]
+        assert b"allow: get" in head.lower() and content == b""
+
+
 def test_there_is_no_way_to_write_through_the_server():
     async def body(port, server):
         post = await raw_http(port, b"POST /api/snapshot HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         put = await raw_http(port, b"PUT /api/health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         delete = await raw_http(port, b"DELETE /api/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-        return post, put, delete
+        upgrade = await raw_http(port, b"POST /ws HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        return post, put, delete, upgrade
 
     for response in serve_and_run([FakeSource()], body):
-        assert not response.startswith(b"HTTP/1.1 2"), response[:60]
+        assert_method_refused(response)
 
 
 def test_websocket_rejects_foreign_origins_and_accepts_listed_ones():
@@ -395,9 +404,9 @@ def test_html_responses_carry_a_csp_and_framing_headers_but_other_files_do_not(t
     assert b"content-security-policy" not in script.split(b"\r\n\r\n", 1)[0].lower()
 
 
-def test_unsupported_methods_close_the_connection_without_an_error_log(caplog):
-    # websockets parses the request line before process_request runs and only accepts GET, so HEAD/POST
-    # cannot be answered with a 405 from here; the connection is dropped. It must not log at ERROR.
+def test_unsupported_methods_are_refused_without_an_error_log(caplog):
+    # Dropped by the library's parser or answered with a 405, depending on the websockets version. Either
+    # way it is expected traffic for a read-only server: nothing at INFO or above about the request.
     async def body(port, server):
         head = await raw_http(port, b"HEAD / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         post = await raw_http(port, b"POST /api/snapshot HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -406,7 +415,8 @@ def test_unsupported_methods_close_the_connection_without_an_error_log(caplog):
     with caplog.at_level(logging.INFO, logger="prediction_engine.web.ws"):
         responses = serve_and_run([FakeSource()], body)
     for response in responses:
-        assert not response.startswith(b"HTTP/1.1 2")
+        assert_method_refused(response)
+    assert not [r for r in caplog.records if "(405" in r.getMessage()]
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
 
 
@@ -438,9 +448,10 @@ def test_static_gets_log_at_debug_not_info(caplog, tmp_path):
 
     with caplog.at_level(logging.INFO, logger="prediction_engine.web.ws"):
         serve_and_run([FakeSource()], body, static_dir=static)
-    assert not [r for r in caplog.records if "connection rejected" in r.getMessage()]
+    assert not [r for r in caplog.records if "(200" in r.getMessage()]
     caplog.clear()
     with caplog.at_level(logging.DEBUG, logger="prediction_engine.web.ws"):
         serve_and_run([FakeSource()], body, static_dir=static)
-    rejected = [r for r in caplog.records if "connection rejected (200" in r.getMessage()]
-    assert rejected and all(r.levelno == logging.DEBUG for r in rejected)
+    # "connection rejected (200 OK)" before websockets 17, "HTTP response sent (200 OK)" since.
+    answered = [r for r in caplog.records if "(200 OK)" in r.getMessage()]
+    assert answered and all(r.levelno == logging.DEBUG for r in answered)
